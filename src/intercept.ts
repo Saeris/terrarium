@@ -67,16 +67,17 @@ export const intercept = async ({
         { cause: error }
       );
     });
+    // A sandbox that isn't listening, such as the one a reference PDS reaches through a private control API, has no Jetstream port to pipe to.
     const reported = v.parse(
-      v.object({ local: v.object({ jetstream: v.string() }) }),
+      v.object({ local: v.optional(v.object({ jetstream: v.string() })) }),
       await healthy.json()
-    ).local.jetstream;
+    ).local?.jetstream;
     // At the host this process reached the sandbox by: one it reports for itself may be an address only it can use, such as 0.0.0.0.
-    const jetstreamUrl = new URL(reported);
+    const jetstreamUrl = reported === undefined ? undefined : new URL(reported);
 
-    jetstreamUrl.hostname = sandbox.hostname;
-
-    const local = { jetstream: jetstreamUrl.href };
+    if (jetstreamUrl) {
+      jetstreamUrl.hostname = sandbox.hostname;
+    }
 
     const forward = async (request: Request): Promise<Response> => {
       const headers = new Headers(request.headers);
@@ -130,7 +131,7 @@ export const intercept = async ({
             )
           ]
         : []),
-      ...[...JETSTREAM_HOSTS].flatMap((host) =>
+      ...[...(jetstreamUrl ? JETSTREAM_HOSTS : [])].flatMap((host) =>
         [SUBSCRIBE, SUBSCRIBE_EVENTS].map((path) =>
           ws
             .link(`wss://${host}${path}`)
@@ -139,7 +140,7 @@ export const intercept = async ({
               const upstream = new WebSocket(
                 new URL(
                   `${client.url.pathname}${client.url.search}`,
-                  local.jetstream
+                  jetstreamUrl
                 )
               );
 

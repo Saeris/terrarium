@@ -231,11 +231,26 @@ terrarium jetstream                   # what's switched on
 
 ### Atproto spaces
 
-Every account's PDS hosts [spaces](https://atproto.com), the alpha of permissioned data: Cirrus 0.20.1, carrying the 2026-11-24 alpha, which the reference PDS has published too. Each account's DID document names its `#atproto_kem` key, which syncers verify its spaces' data against. Cirrus's own conformance suite, [`@getcirrus/space-conformance`](https://www.npmjs.com/package/@getcirrus/space-conformance), passes against an account's PDS, every check but one that waits out a real registration's lifetime.
+Every account's PDS hosts [spaces](https://atproto.com), the alpha of permissioned data: Cirrus 0.20.1, carrying the 2026-11-24 alpha, and [the reference PDS](#the-reference-pds) at the same alpha. Each account's DID document names its `#atproto_kem` key, which syncers verify its spaces' data against. Cirrus's own conformance suite, [`@getcirrus/space-conformance`](https://www.npmjs.com/package/@getcirrus/space-conformance), passes against an account on either, every check but one that waits out a real registration's lifetime, and one where the reference PDS's alpha answers differently.
 
 What the protocol calls back has to be reachable from the space's host: a syncer's webhook (`authorizeSpaceSync`), a managed space's managing app (`checkAccess`, named as `did:web:<host>#<service>`), an OAuth client's metadata. Put the app inside the sandbox at a `.internal` host, with `terrarium.mount` in the same process, the [Miniflare](#on-cloudflare-workers-with-miniflare) adapters for a Worker, or [`terrarium apps add`](#on-a-lan) for a dev server anywhere on the network, and serve its did:web document there.
 
 Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth.
+
+### The reference PDS
+
+An account can be on the reference PDS instead, `@atproto/pds`, the code bsky.social runs: for an app that must behave exactly as it would there, and for testing spaces between two implementations. It's an optional peer dependency, at the same spaces alpha as Cirrus's:
+
+```bash
+vp add -D @atproto/pds@0.0.0-spaces-alpha-20261124235736
+terrarium accounts create bob --engine reference        # or createAccount({ name: "bob", engine: "reference" })
+```
+
+Its native `better-sqlite3` has to be built at install: allow it in your package manager if it holds install scripts back (Yarn's `dependenciesMeta`, pnpm's `onlyBuiltDependencies`).
+
+The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
+
+Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
 
 ### On a LAN
 
@@ -278,19 +293,19 @@ A seed file is a list of records, or an object with a `records` list. `$type` de
 
 The CLI is a thin client for the running sandbox's control API on `http://127.0.0.1:2580`, which `curl` can use as well:
 
-| Request                                         | Does                                                        |
-| ----------------------------------------------- | ----------------------------------------------------------- |
-| `GET /accounts`                                 | Every account                                               |
-| `POST /accounts` `{ name, handle?, password? }` | A new account on its own PDS                                |
-| `GET /accounts/:name`                           | One account                                                 |
-| `POST /accounts/:name/records`                  | Seed records, as in a seed file                             |
-| `GET /jetstream`                                | Which faults are switched on                                |
-| `POST /jetstream/pause`, `/jetstream/resume`    | Hold events back, then release them                         |
-| `POST /jetstream/ignore/:name`, `/heed/:name`   | Stop, then start, carrying an account                       |
-| `GET /apps`, `POST /apps` `{ host, url }`       | Apps elsewhere on the LAN, put inside the sandbox           |
-| `DELETE /apps/:host`                            | Take an app out                                             |
-| `GET /proxy`                                    | The proxy's port, and what Chrome needs to trust it         |
-| `GET /health`                                   | The PLC and Jetstream URLs, and how many accounts there are |
+| Request                                                  | Does                                                        |
+| -------------------------------------------------------- | ----------------------------------------------------------- |
+| `GET /accounts`                                          | Every account                                               |
+| `POST /accounts` `{ name, handle?, password?, engine? }` | A new account, on its own Cirrus or the reference PDS       |
+| `GET /accounts/:name`                                    | One account                                                 |
+| `POST /accounts/:name/records`                           | Seed records, as in a seed file                             |
+| `GET /jetstream`                                         | Which faults are switched on                                |
+| `POST /jetstream/pause`, `/jetstream/resume`             | Hold events back, then release them                         |
+| `POST /jetstream/ignore/:name`, `/heed/:name`            | Stop, then start, carrying an account                       |
+| `GET /apps`, `POST /apps` `{ host, url }`                | Apps elsewhere on the LAN, put inside the sandbox           |
+| `DELETE /apps/:host`                                     | Take an app out                                             |
+| `GET /proxy`                                             | The proxy's port, and what Chrome needs to trust it         |
+| `GET /health`                                            | The PLC and Jetstream URLs, and how many accounts there are |
 
 ### Without an interceptor
 
@@ -338,7 +353,6 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 ## 🚧 Not yet
 
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
-- **The reference PDS** as a second engine, for accounts that must behave exactly like bsky.social's, and for testing spaces between two implementations.
 - **Node's own DNS.** `_atproto` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 

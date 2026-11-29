@@ -129,6 +129,13 @@ const app = command(
         description('Its password (default "password")'),
         schema(v.optional(v.string()))
       ),
+      option(
+        name("engine"),
+        description(
+          'Its PDS: "cirrus" (the default), a Cirrus of its own, or "reference", the reference PDS every account on it shares (install @atproto/pds to use it)'
+        ),
+        schema(v.optional(v.picklist(["cirrus", "reference"])))
+      ),
       url
     )
   ),

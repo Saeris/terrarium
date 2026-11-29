@@ -1,0 +1,127 @@
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import * as v from "valibot";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { REFERENCE_HOST } from "../engines/reference";
+import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+
+/**
+ * The reference PDS is what bsky.social runs, so an account on it behaves exactly as one there would, and two implementations of spaces can be tested against each other. It has to be a real member of the sandbox: its accounts resolve like any other, are seeded the same way, reach Jetstream, and it reaches everything else in the sandbox at the network's addresses, as it would on the network.
+ */
+
+const NOTE = "dev.terrarium.test.note";
+const BUILT = existsSync(
+  fileURLToPath(new URL("../../dist/reference-child.mjs", import.meta.url))
+);
+
+const documentSchema = v.object({
+  alsoKnownAs: v.array(v.string()),
+  verificationMethod: v.array(v.object({ id: v.string() })),
+  service: v.array(v.object({ serviceEndpoint: v.string() }))
+});
+
+describe("an account on the reference PDS", () => {
+  let terrarium: Terrarium;
+  let alice: Account;
+  let bob: Account;
+
+  const get = async (url: string): Promise<Response> =>
+    terrarium.fetch(new Request(url));
+
+  beforeAll(async () => {
+    if (!BUILT) {
+      throw new Error(
+        "dist/reference-child.mjs is missing: build with `vp pack` before testing the reference PDS."
+      );
+    }
+
+    terrarium = await createTerrarium();
+    alice = await terrarium.createAccount({ name: "alice" });
+    bob = await terrarium.createAccount({ name: "bob", engine: "reference" });
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium.dispose();
+  });
+
+  it("is a did:plc on the reference PDS's host, which it shares, as bsky.social's accounts share theirs", async () => {
+    const carol = await terrarium.createAccount({
+      name: "carol",
+      engine: "reference"
+    });
+    const document = v.parse(
+      documentSchema,
+      await (await get(`${terrarium.plcUrl}/${bob.did}`)).json()
+    );
+
+    expect(bob).toMatchObject({
+      engine: "reference",
+      handle: "bob.reference.test",
+      endpoint: `https://${REFERENCE_HOST}`
+    });
+    expect(carol.endpoint).toBe(bob.endpoint);
+    expect(document.alsoKnownAs).toEqual(["at://bob.reference.test"]);
+    expect(document.service[0]?.serviceEndpoint).toBe(bob.endpoint);
+    // The reference PDS makes its accounts' #atproto_kem keys itself, for spaces.
+    expect(document.verificationMethod.map(({ id }) => id)).toContain(
+      `${bob.did}#atproto_kem`
+    );
+  });
+
+  it("is seeded like any other account, and read back by anyone", async () => {
+    await terrarium.seed("bob", [
+      {
+        collection: NOTE,
+        rkey: "hello",
+        record: { text: "from the reference PDS" }
+      }
+    ]);
+
+    const read = await get(
+      `${bob.endpoint}/xrpc/com.atproto.repo.getRecord?repo=${bob.did}&collection=${NOTE}&rkey=hello`
+    );
+
+    expect(read.status).toBe(200);
+    await expect(read.json()).resolves.toMatchObject({
+      value: { text: "from the reference PDS" }
+    });
+  });
+
+  it("reaches Jetstream, as its relay would carry it", async () => {
+    const heard = new Promise<string>((resolve) => {
+      const stop = terrarium.jetstream.subscribe(
+        { wantedDids: [bob.did], wantedCollections: [NOTE] },
+        (event) => {
+          if (event.kind === "commit" && event.commit.rkey === "jetstream") {
+            stop();
+            resolve(event.commit.rkey);
+          }
+        }
+      );
+    });
+
+    await terrarium.seed("bob", [
+      { collection: NOTE, rkey: "jetstream", record: { text: "heard" } }
+    ]);
+    await expect(heard).resolves.toBe("jetstream");
+  }, 30_000);
+
+  it("finds a Cirrus account in the sandbox at the network's addresses, as it would on the network", async () => {
+    const resolved = await get(
+      `${bob.endpoint}/xrpc/com.atproto.identity.resolveHandle?handle=${alice.handle}`
+    );
+
+    expect(resolved.status).toBe(200);
+    await expect(resolved.json()).resolves.toEqual({ did: alice.did });
+  });
+
+  it("won't take a handle it can't vouch for itself", async () => {
+    await expect(
+      terrarium.createAccount({
+        name: "site",
+        handle: "example.com",
+        engine: "reference"
+      })
+    ).rejects.toThrow(/under \.reference\.test/u);
+  });
+});

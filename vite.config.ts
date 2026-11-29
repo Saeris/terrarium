@@ -22,7 +22,9 @@ export default defineConfig({
       "src/miniflare.ts",
       "src/wrangler.ts",
       "src/register.ts",
-      "src/vite.ts"
+      "src/vite.ts",
+      // Not imported: started as a process of its own by the reference PDS engine.
+      "src/reference-child.ts"
     ],
     clean: true,
     format: [`esm`],

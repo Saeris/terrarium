@@ -1,0 +1,283 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as v from "valibot";
+import { WebSocket } from "ws";
+
+/**
+ * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs.
+ *
+ * It runs on Node with SQLite, in a process of its own preloaded with `@saeris/terrarium/register`: that keeps its requests, and the interception that catches them, out of the process the sandbox is in. Optional: install `@atproto/pds` at the spaces alpha to use it.
+ */
+
+/** Where every account on the reference PDS lives. */
+export const REFERENCE_HOST = "reference.terrarium.test";
+
+/** The domain its accounts' handles are under, as bsky.social's are under `.bsky.social`: it answers for these itself, and looks every other handle up as anyone would. */
+export const REFERENCE_HANDLE_DOMAIN = "reference.test";
+
+/** The alpha of `@atproto/pds` this engine is written against, the same spaces alpha as Cirrus 0.20's. */
+export const REFERENCE_VERSION = "0.0.0-spaces-alpha-20261124235736";
+
+const find = (name: string): string => {
+  const found = [`../../dist/${name}`, `./${name}`, `../${name}`]
+    .map((path) => fileURLToPath(new URL(path, import.meta.url)))
+    .find((path) => existsSync(path));
+
+  if (found === undefined) {
+    throw new Error(
+      `${name} is missing: build Terrarium with \`vp pack\` before using the reference PDS.`
+    );
+  }
+
+  return found;
+};
+
+/** What the reference PDS keeps secret, kept with the sandbox so a restart keeps every session and identity. */
+export interface ReferenceSecrets {
+  readonly jwtSecret: string;
+  readonly adminPassword: string;
+  /** The secp256k1 key it signs its accounts' PLC operations with, hex. */
+  readonly rotationKey: string;
+}
+
+export interface ReferenceOptions {
+  readonly secrets: ReferenceSecrets;
+  /** The port it listens on. It also answers there for clients nothing intercepts. */
+  readonly port: number;
+  /** A control API its interception forwards the sandbox's addresses to. */
+  readonly control: string;
+  /** Where to keep its databases and blobs. A temporary directory, removed on dispose, when left out. */
+  readonly dir?: string | undefined;
+}
+
+export interface ReferenceEngine {
+  /** Send a request to the PDS, as if it arrived at its hostname. */
+  fetch(request: Request): Promise<Response>;
+  /** Open its firehose. */
+  upgrade(url: string): Promise<WebSocket>;
+  /** Where it really listens: Terrarium's own traffic, which an interceptor must let through. */
+  readonly runtime: string;
+  dispose(): Promise<void>;
+}
+
+/** A port nothing is listening on, for the PDS to take. */
+export const freePort = async (): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const probe = createServer();
+
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+
+      probe.close(() => {
+        resolve(port);
+      });
+    });
+  });
+
+/** Headers that describe one hop, not the request. */
+const HOP_BY_HOP = new Set([
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "upgrade",
+  "host"
+]);
+
+/** A request on to the PDS's port, saying the host and scheme it was addressed to, which `fetch` won't let a caller set. */
+const forward = async (request: Request, port: number): Promise<Response> => {
+  const url = new URL(request.url);
+  const headers: Record<string, string> = {};
+
+  for (const [name, value] of request.headers) {
+    if (!HOP_BY_HOP.has(name)) {
+      headers[name] = value;
+    }
+  }
+
+  headers["host"] = url.host;
+  headers["x-forwarded-proto"] = "https";
+
+  const body =
+    request.method === "GET" || request.method === "HEAD"
+      ? undefined
+      : Buffer.from(await request.arrayBuffer());
+
+  return new Promise((resolve, reject) => {
+    const asking = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        method: request.method,
+        path: `${url.pathname}${url.search}`,
+        headers: {
+          ...headers,
+          ...(body !== undefined && { "content-length": String(body.length) })
+        }
+      },
+      (incoming) => {
+        const chunks: Buffer[] = [];
+
+        incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+        incoming.on("end", () => {
+          const answer = new Headers();
+
+          for (const [name, value] of Object.entries(incoming.headers)) {
+            for (const each of [value ?? []].flat()) {
+              answer.append(name, each);
+            }
+          }
+
+          const status = incoming.statusCode ?? 502;
+          const empty =
+            status === 204 || status === 304 || request.method === "HEAD";
+
+          resolve(
+            new Response(empty ? null : Buffer.concat(chunks), {
+              status,
+              headers: answer
+            })
+          );
+        });
+        incoming.on("error", reject);
+      }
+    );
+
+    asking.on("error", reject);
+    asking.end(body);
+  });
+};
+
+const readySchema = v.object({ ready: v.literal(true) });
+
+/** How much of the reference PDS's own logging to show, for finding out why it refused something: `TERRARIUM_REFERENCE_LOG=info`, for one. */
+const LOG_LEVEL = process.env["TERRARIUM_REFERENCE_LOG"];
+
+export const startReference = async ({
+  secrets,
+  port,
+  control,
+  dir
+}: ReferenceOptions): Promise<ReferenceEngine> => {
+  const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-reference-")));
+
+  await mkdir(join(data, "blobs"), { recursive: true });
+
+  const child: ChildProcess = spawn(
+    process.execPath,
+    [
+      "--import",
+      pathToFileURL(find("register.mjs")).href,
+      find("reference-child.mjs")
+    ],
+    {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        TERRARIUM_URL: control,
+        // Nothing it does leaves the sandbox: a request to anywhere else is refused, and says so on stderr.
+        TERRARIUM_UNOWNED: "refuse",
+        PDS_HOSTNAME: REFERENCE_HOST,
+        PDS_PORT: String(port),
+        PDS_DATA_DIRECTORY: data,
+        PDS_BLOBSTORE_DISK_LOCATION: join(data, "blobs"),
+        PDS_JWT_SECRET: secrets.jwtSecret,
+        PDS_ADMIN_PASSWORD: secrets.adminPassword,
+        PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX: secrets.rotationKey,
+        PDS_DID_PLC_URL: "https://plc.directory",
+        PDS_SERVICE_HANDLE_DOMAINS: `.${REFERENCE_HANDLE_DOMAIN}`,
+        PDS_INVITE_REQUIRED: "false",
+        PDS_DEV_MODE: "true",
+        // Its requests never reach the network, so there's nothing to protect, and the sandbox's addresses would look private.
+        PDS_DISABLE_SSRF_PROTECTION: "true",
+        PDS_RATE_LIMITS_ENABLED: "false",
+        PDS_CRAWLERS: "",
+        // Its logs, at the level `TERRARIUM_REFERENCE_LOG` names, on this process's stderr; none without it.
+        LOG_ENABLED: String(LOG_LEVEL !== undefined),
+        ...(LOG_LEVEL !== undefined && { LOG_LEVEL })
+      }
+    }
+  );
+  const stderr: string[] = [];
+
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr.push(chunk.toString("utf8"));
+
+    if (LOG_LEVEL !== undefined) {
+      process.stderr.write(chunk);
+    }
+  });
+
+  let ready = false;
+  const exited = new Promise<number | null>((resolve) => {
+    child.once("exit", resolve);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    // Read to the end, not just to the ready line: a pipe nobody reads fills up and stops the PDS mid-write.
+    const lines = createInterface({ input: child.stdout ?? process.stdin });
+
+    lines.on("line", (line) => {
+      const said: unknown = line.trim().startsWith("{") ? JSON.parse(line) : {};
+
+      if (!ready && v.is(readySchema, said)) {
+        ready = true;
+        resolve();
+      } else if (LOG_LEVEL !== undefined) {
+        process.stderr.write(`${line}\n`);
+      }
+    });
+    child.once("exit", (code) => {
+      if (!ready) {
+        reject(
+          new Error(
+            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${stderr.join("")}`
+          )
+        );
+      }
+    });
+  });
+
+  return {
+    runtime: `http://127.0.0.1:${String(port)}`,
+    fetch: async (request) => forward(request, port),
+    async upgrade(url) {
+      const { pathname, search } = new URL(url);
+      const socket = new WebSocket(
+        `ws://127.0.0.1:${String(port)}${pathname}${search}`
+      );
+
+      await new Promise<void>((resolve, reject) => {
+        socket.once("open", () => {
+          resolve();
+        });
+        socket.once("error", reject);
+      });
+
+      return socket;
+    },
+    async dispose() {
+      // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; made to if it doesn't.
+      child.stdin?.end();
+
+      const timeout = setTimeout(() => {
+        child.kill();
+      }, 5000);
+
+      await exited;
+      clearTimeout(timeout);
+
+      if (dir === undefined) {
+        await rm(data, { recursive: true, force: true, maxRetries: 5 });
+      }
+    }
+  };
+};

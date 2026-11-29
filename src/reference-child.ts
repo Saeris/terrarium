@@ -1,0 +1,67 @@
+/**
+ * The reference PDS (`@atproto/pds`), in a process of its own that `@saeris/terrarium/register` points at the sandbox: every request it makes to the network's addresses reaches the sandbox instead, and anything else is refused. Configured entirely by its `PDS_*` environment, as the PDS's own distribution is. Says it's ready with one line of JSON on stdout.
+ *
+ * Not part of the public API: `src/engines/reference.ts` starts it.
+ */
+
+import { registerHooks } from "node:module";
+
+/** The two modules that make a path from a DID, whose colons Windows won't have in a file name. */
+const NAMES_PATHS_BY_DID =
+  /\/@atproto\/pds\/dist\/(?:actor-store\/actor-store|disk-blobstore)\.js$/u;
+
+/** Their `path`, with each DID (or `did:key`) written with underscores for colons. The same every time, so a restart finds what it wrote. */
+const WINDOWS_PATH = `data:text/javascript,${encodeURIComponent(
+  `import path from "node:path"; export default { ...path, join: (...parts) => path.join(...parts.map((part) => typeof part === "string" && part.startsWith("did:") ? part.replaceAll(":", "_") : part)) };`
+)}`;
+
+// The reference PDS keeps each account under a directory named after its DID, which works everywhere it's deployed, but not on Windows.
+if (process.platform === "win32") {
+  registerHooks({
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+
+      if (!NAMES_PATHS_BY_DID.test(url) || loaded.source === undefined) {
+        return loaded;
+      }
+
+      const source =
+        typeof loaded.source === "string"
+          ? loaded.source
+          : new TextDecoder().decode(loaded.source);
+
+      return {
+        ...loaded,
+        source: source.replace(
+          "import path from 'node:path';",
+          `import path from '${WINDOWS_PATH}';`
+        )
+      };
+    }
+  });
+}
+
+const { PDS, envToCfg, envToSecrets, readEnv } =
+  await import("@atproto/pds").catch((error: unknown) => {
+    throw new Error(
+      `The reference PDS isn't installed: add @atproto/pds at the spaces alpha Terrarium supports (${String(error)}).`,
+      { cause: error }
+    );
+  });
+
+const env = readEnv();
+const pds = await PDS.create(envToCfg(env), envToSecrets(env));
+
+await pds.start();
+console.log(JSON.stringify({ ready: true }));
+
+const stop = async (): Promise<void> => {
+  await pds.destroy();
+  process.exit(0);
+};
+
+process.once("SIGTERM", () => void stop());
+process.once("SIGINT", () => void stop());
+// Gone with the sandbox that started it, even if that one died without saying so.
+process.stdin.on("end", () => void stop());
+process.stdin.resume();

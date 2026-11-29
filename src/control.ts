@@ -7,7 +7,7 @@ import type { Terrarium } from "./terrarium";
  * The control API: how the CLI, a test or an agent asks a running sandbox for accounts and fills them with records. Plain JSON over HTTP, so `curl` works as well as the CLI.
  *
  * - `GET /accounts`: every account, with its DID, handle, PDS URL and password.
- * - `POST /accounts` `{ name, handle?, password? }`: a new account on its own PDS.
+ * - `POST /accounts` `{ name, handle?, password?, engine? }`: a new account, on its own Cirrus or on the reference PDS.
  * - `GET /accounts/:name`
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
@@ -27,7 +27,8 @@ export interface ControlOptions {
 const newAccountSchema = v.object({
   name: v.string(),
   handle: v.optional(v.string()),
-  password: v.optional(v.string())
+  password: v.optional(v.string()),
+  engine: v.optional(v.picklist(["cirrus", "reference"]))
 });
 
 const seedRecordSchema = v.object({
