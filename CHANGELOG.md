@@ -4,6 +4,23 @@
 
 
 
+
+## 0.5.0
+<sub>2026-11-29</sub>
+
+- [#9](https://github.com/Saeris/terrarium/pull/9)  *(minor)* Thanks [@Saeris](https://github.com/Saeris)!
+  The sandbox on a LAN, for a room full of laptops developing against one sandbox.
+
+  - `terrarium start` also runs a proxy for browsers (six above the control API's port: 2586). It answers the sandbox's hosts with certificates from an authority Terrarium makes once and keeps, and tunnels everything else untouched.
+  - `terrarium browser [page] --url http://<host>:2580` starts Chrome (or Edge, Brave, Chromium) on that proxy, trusting those certificates, in a profile of its own: PDS sign-in pages and `.internal` apps load in a real browser, on any machine, with nothing installed. The authority's certificate is at the proxy's `/ca.pem` for anyone who'd rather install it.
+  - `terrarium apps add myapp.internal http://<laptop>:5173` puts an app running on someone's laptop inside the sandbox, where every PDS reaches it (OAuth client metadata, managing apps, syncer webhooks) and so does every browser on the proxy. Apps are kept with the sandbox's state.
+  - A process preloaded with `@saeris/terrarium/register` (or run with `terrarium run`) can use a sandbox on another machine: Jetstream is reached at the sandbox's own address, and `TERRARIUM_UNOWNED=refuse` no longer refuses the sandbox itself. When the sandbox can't be reached for a request, the process gets a 502 XRPC error (`UpstreamFailure`) naming the sandbox, the request and the socket's error, where it used to get a bare "fetch failed".
+  - A sandbox started on `0.0.0.0` gives its local addresses (an account's `local`, and the PLC directory and Jetstream in `/health`) at the address the caller reached the control API by, which a laptop can use, instead of `0.0.0.0`.
+- [#9](https://github.com/Saeris/terrarium/pull/9)  *(minor)* Thanks [@Saeris](https://github.com/Saeris)!
+  Atproto spaces on every account's PDS. Cirrus is now 0.20.1, which carries the 2026-11-24 spaces alpha (the one the reference PDS has published too), and runs with spaces on. Each account has a P-256 `#atproto_kem` key in its DID document, which syncers verify its spaces' data against; an account made by an earlier Terrarium gets one when the sandbox starts, published as an update to its DID document, so it keeps its DID. Cirrus's own conformance suite (`@getcirrus/space-conformance`) passes against an account's PDS, with its syncer inbox and foreign identities mounted in the sandbox as apps.
+- [#9](https://github.com/Saeris/terrarium/pull/9)  *(minor)* Thanks [@Saeris](https://github.com/Saeris)!
+  The reference PDS as a second engine. `createAccount({ name, engine: "reference" })` (or `terrarium accounts create bob --engine reference`, or `engine` in the Vite plugin's accounts) puts an account on `@atproto/pds` at the 2026-11-24 spaces alpha, an optional peer dependency: the code bsky.social runs, for apps that must behave exactly as they would there, and for testing spaces between two implementations. Its accounts share `https://reference.terrarium.test`, with handles under `.reference.test`. It runs in a process of its own, preloaded to reach the sandbox at the network's addresses and to refuse anything else, in-process sandboxes and `terrarium start` alike. Cirrus's conformance suite passes against it but for one check its alpha answers differently: a `deleteRecord` in a missing space answers 200, not `SpaceNotFound`. On Windows it keeps each account under its DID with underscores for colons, which Windows won't have in a file name. `TERRARIUM_REFERENCE_LOG=<level>` shows its logs.
+
 ## 0.4.1
 <sub>2026-11-25</sub>
 
