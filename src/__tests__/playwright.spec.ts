@@ -17,6 +17,7 @@ import { createTerrarium, type Account, type Terrarium } from "../terrarium";
  */
 
 const NOTE = "dev.terrarium.test.note";
+const ROOM = "dev.terrarium.test.room";
 
 describe("terrarium inside a Playwright browser", () => {
   let terrarium: Terrarium;
@@ -278,7 +279,8 @@ describe("terrarium inside a Playwright browser", () => {
           client_id: `${app}/client-metadata.json`,
           client_name: "Example",
           redirect_uris: [`${app}/callback`],
-          scope: `atproto repo:${NOTE}`
+          // Her own notes, and rooms of notes (atproto spaces) she may make.
+          scope: `atproto repo:${NOTE} space:${ROOM}?collection=${NOTE}&manage=create`
         },
         actorResolver: new LocalActorResolver({
           handleResolver: new WellKnownHandleResolver({ fetch: sandboxFetch }),
@@ -345,6 +347,57 @@ describe("terrarium inside a Playwright browser", () => {
       );
 
       expect(created.status).toBe(200);
+    });
+
+    it("grants the spaces the app asked for, and only those, as the network's PDSes do", async () => {
+      const page = await context.newPage();
+
+      await page.goto(`${app}/sign-in`);
+      await signIn(page, alice);
+
+      const session = await client.restore(alice.did);
+      const createSpace = async (spaceType: string): Promise<Response> =>
+        session.handle("/xrpc/com.atproto.space.createSpace", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            spaceType,
+            policy: { $type: "com.atproto.memberspace.policy" }
+          })
+        });
+
+      const room = await createSpace(ROOM);
+
+      // With what it said, so a refusal reads as one.
+      expect({
+        status: room.status,
+        said: await room.clone().text()
+      }).toMatchObject({ status: 200 });
+
+      const { space } = (await room.json()) as { space: string };
+      const note = await session.handle(
+        "/xrpc/com.atproto.space.createRecord",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            space,
+            repo: alice.did,
+            collection: NOTE,
+            record: { $type: NOTE, text: "in a room" }
+          })
+        }
+      );
+
+      expect(note.status).toBe(200);
+
+      // A space of a type her grant doesn't name is refused, so an app learns here which scopes it needs.
+      const other = await createSpace("dev.terrarium.test.other");
+
+      expect(other.status).toBe(403);
+      await expect(other.json()).resolves.toMatchObject({
+        error: "InsufficientScope"
+      });
     });
 
     it("says why the PDS refused, rather than waiting on a page that never moves", async () => {
