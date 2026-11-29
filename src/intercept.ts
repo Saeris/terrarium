@@ -89,13 +89,33 @@ export const intercept = async ({
           ? undefined
           : await request.arrayBuffer();
 
-      // To a local address no handler claims, so Mock Service Worker lets it through to the sandbox.
-      return fetch(`${control}/_proxy`, {
-        method: request.method,
-        headers,
-        redirect: "manual",
-        ...(body !== undefined && { body })
-      });
+      try {
+        // To a local address no handler claims, so Mock Service Worker lets it through to the sandbox.
+        return await fetch(`${control}/_proxy`, {
+          method: request.method,
+          headers,
+          redirect: "manual",
+          ...(body !== undefined && { body })
+        });
+      } catch (error) {
+        const cause =
+          error instanceof Error && error.cause instanceof Error
+            ? error.cause
+            : error;
+        const why =
+          cause instanceof Error
+            ? `${"code" in cause ? `${String(cause.code)}: ` : ""}${cause.message}`
+            : String(cause);
+
+        // "fetch failed" alone says neither where nor why. As an XRPC error, a PDS making the request passes the message on.
+        return Response.json(
+          {
+            error: "UpstreamFailure",
+            message: `Terrarium couldn't reach the sandbox at ${control} for ${request.url} (${why}).`
+          },
+          { status: 502 }
+        );
+      }
     };
 
     const server = setupServer(
