@@ -103,6 +103,10 @@ export const openBrowser = async ({
     );
   }
 
+  if (!existsSync(binary)) {
+    throw new Error(`There's no browser at ${binary}.`);
+  }
+
   const directory =
     profile ??
     join(

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
 import { text } from "node:stream/consumers";
 import {
   argument,
@@ -301,6 +302,18 @@ const start = async (flags: Flags): Promise<void> => {
       );
     }
 
+    // On every address this machine has: say which ones the rest of the room can use.
+    if (options.host === "0.0.0.0") {
+      const addresses = Object.values(networkInterfaces())
+        .flat()
+        .filter((each) => each?.family === "IPv4" && !each.internal)
+        .map((each) => `http://${each?.address ?? ""}:${String(options.port)}`);
+
+      log.info(
+        `From other machines, use one of these as --url (or TERRARIUM_URL):\n${addresses.join("\n")}`
+      );
+    }
+
     outro("Ctrl+C to stop");
   } else {
     console.log(
@@ -422,9 +435,14 @@ if (!result.ok) {
     case "/browser": {
       const { url: control, chrome, profile, page } = result.model;
 
-      console.log(
-        JSON.stringify(await openBrowser({ control, chrome, profile, page }))
-      );
+      try {
+        console.log(
+          JSON.stringify(await openBrowser({ control, chrome, profile, page }))
+        );
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
       break;
     }
     case "/health": {
