@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import type { Apps } from "./apps";
 import type { Proxy } from "./proxy";
-import type { Terrarium } from "./terrarium";
+import type { Account, Terrarium } from "./terrarium";
 
 /**
  * The control API: how the CLI, a test or an agent asks a running sandbox for accounts and fills them with records. Plain JSON over HTTP, so `curl` works as well as the CLI.
@@ -141,18 +141,41 @@ const proxy = async (
   );
 };
 
+/**
+ * A sandbox listening on every interface has its local ports at 0.0.0.0, which is nowhere to a client on another laptop (or, on Windows, on this one). Each is given at the host the caller reached the control API by instead, which is one they can reach.
+ */
+const reachableBy = (request: Request): ((address: string) => string) => {
+  const host = request.headers.get("host");
+  const hostname = host === null ? null : new URL(`http://${host}`).hostname;
+
+  return (address) =>
+    hostname === null
+      ? address
+      : address.replace(/^([a-z]+:\/\/)0\.0\.0\.0(?=:)/u, `$1${hostname}`);
+};
+
 export const control =
   (terrarium: Terrarium, { apps, proxy: browsers }: ControlOptions = {}) =>
   async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     const [, area, name, sub] = pathname.split("/");
+    const reachable = reachableBy(request);
+    const shown = (account: Account): Account =>
+      account.local === undefined
+        ? account
+        : { ...account, local: reachable(account.local) };
 
     try {
       if (area === "health") {
         return json({
           plc: terrarium.plcUrl,
           jetstream: terrarium.jetstreamUrl,
-          ...(terrarium.local && { local: terrarium.local }),
+          ...(terrarium.local && {
+            local: {
+              plc: reachable(terrarium.local.plc),
+              jetstream: reachable(terrarium.local.jetstream)
+            }
+          }),
           accounts: terrarium.accounts().length
         });
       }
@@ -194,12 +217,14 @@ export const control =
       if (name === undefined || name === "") {
         return request.method === "POST"
           ? json(
-              await terrarium.createAccount(
-                v.parse(newAccountSchema, await request.json())
+              shown(
+                await terrarium.createAccount(
+                  v.parse(newAccountSchema, await request.json())
+                )
               ),
               201
             )
-          : json(terrarium.accounts());
+          : json(terrarium.accounts().map(shown));
       }
 
       const account = terrarium.account(name);
@@ -215,7 +240,7 @@ export const control =
         );
       }
 
-      return json(account);
+      return json(shown(account));
     } catch (error) {
       return problem(error);
     }

@@ -242,6 +242,30 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     expect(answer.spki).toHaveLength(2);
   });
 
+  it("gives another laptop local addresses it can reach, rather than the 0.0.0.0 it listens on", async () => {
+    const health = (await (await fetch(`${control}/health`)).json()) as {
+      local: { plc: string; jetstream: string };
+    };
+    const account = (await (
+      await fetch(`${control}/accounts/alice`)
+    ).json()) as {
+      local: string;
+    };
+
+    expect(health.local).toEqual({
+      plc: `http://${lanAddress ?? ""}:24582`,
+      jetstream: `ws://${lanAddress ?? ""}:24584/subscribe`
+    });
+    expect(account.local).toBe(`http://${lanAddress ?? ""}:24600`);
+
+    // And her PDS answers there, as `curl` from that laptop would find it.
+    const described = await fetch(
+      `${account.local}/xrpc/com.atproto.server.describeServer`
+    );
+
+    expect(described.status).toBe(200);
+  });
+
   it("passes everything it doesn't answer through untouched", async () => {
     // Something else on the network: whatever goes into the tunnel comes back out of it as it was, not decrypted and re-signed.
     const echo = createTcpServer((socket) => socket.pipe(socket));
