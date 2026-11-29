@@ -235,7 +235,7 @@ Every account's PDS hosts [spaces](https://atproto.com), the alpha of permission
 
 What the protocol calls back has to be reachable from the space's host: a syncer's webhook (`authorizeSpaceSync`), a managed space's managing app (`checkAccess`, named as `did:web:<host>#<service>`), an OAuth client's metadata. Put the app inside the sandbox at a `.internal` host, with `terrarium.mount` in the same process, the [Miniflare](#on-cloudflare-workers-with-miniflare) adapters for a Worker, or [`terrarium apps add`](#on-a-lan) for a dev server anywhere on the network, and serve its did:web document there.
 
-Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth.
+Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth. An OAuth client asks for the spaces it works with by type, such as `space:com.example.room?collection=com.example.note&manage=create` to make rooms and write notes in them, and Cirrus refuses a space of any other type with `InsufficientScope`.
 
 ### The reference PDS
 
@@ -254,7 +254,7 @@ Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a
 
 ### On a LAN
 
-One machine runs the sandbox, and everyone else develops against it from their own laptops, as at a hackathon. Start it on an address the others can reach (its LAN address, or `0.0.0.0` for all of them), and let the control API's port, the PDS ports and the proxy's port (2586) through that machine's firewall:
+One machine runs the sandbox, and everyone else develops against it from their own laptops, as at a hackathon. Start it on an address the others can reach (its LAN address, or `0.0.0.0` for all of them), and let the control API's port (2580), Jetstream's (2584) and the proxy's (2586) through that machine's firewall. The PLC directory's port (2582) and the PDS ports (from 2600) matter only to clients nothing intercepts, such as `curl` at an account's `local` address, which the control API gives at the address its caller reached it by:
 
 ```bash
 terrarium start --host 0.0.0.0           # then the others use http://<its LAN address>:2580
@@ -268,7 +268,7 @@ terrarium apps add myapp.internal http://<this laptop>:5173   # every PDS reache
 terrarium browser https://myapp.internal                  # Chrome, through the sandbox's proxy
 ```
 
-`terrarium browser` starts Chrome (or Edge, Brave or Chromium; `--chrome` for another) on the sandbox's proxy, trusting the certificates it makes for the sandbox's hosts, in a profile of its own that it keeps between launches. PDS sign-in pages at `https://<name>.terrarium.test`, apps at `.internal` hosts, and Jetstream at Bluesky's addresses all load as they would on the network, and everything else goes through the proxy untouched. Nothing is installed on the laptop, and its everyday browser profile isn't touched. To use another browser, install the proxy's certificate authority from `http://<that address>:2586/ca.pem` and set that address as its HTTP and HTTPS proxy.
+`terrarium browser` starts Chrome (or Edge, Brave or Chromium; `--chrome` for another) on the sandbox's proxy, trusting the certificates it makes for the sandbox's hosts, in a profile of its own that it keeps between launches. PDS sign-in pages at `https://<name>.terrarium.test`, apps at `.internal` hosts, and Jetstream at Bluesky's addresses all load as they would on the network, and everything else goes through the proxy untouched. Nothing is installed on the laptop, and its everyday browser profile isn't touched. To use another browser, install the proxy's certificate authority from `http://<that address>:2586/ca.pem` and set that address as its HTTP and HTTPS proxy. `curl` takes the same two as `--cacert` and `--proxy`, and on Windows also `--ssl-no-revoke`, since the authority publishes no revocation list.
 
 The app is reached at its own address with the path and query it was asked for, and `x-forwarded-host` and `x-forwarded-proto` say what it was addressed to, so an app that builds URLs from its configuration should be configured as `https://myapp.internal`. An app at `localhost`, such as one using atproto OAuth's loopback client, is reached by the browser directly, as Chrome doesn't proxy loopback addresses.
 
