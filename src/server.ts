@@ -1,6 +1,10 @@
+import { join } from "node:path";
+import type { WebSocket } from "ws";
+import { createApps, type Apps } from "./apps";
 import { control } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { startProxy, type Proxy } from "./proxy";
 import { serve } from "./serve";
 import {
   createTerrarium,
@@ -15,6 +19,9 @@ import {
 
 export const DEFAULT_CONTROL_PORT = 2580;
 
+/** Where browsers on the LAN reach the sandbox, relative to the control API's port (2586 by default), so two sandboxes on one machine don't both reach for the same one. `terrarium browser` asks the control API which it is. */
+const PROXY_OFFSET = 6;
+
 export interface ServerOptions {
   readonly dir?: string;
   readonly host?: string;
@@ -23,6 +30,8 @@ export interface ServerOptions {
     readonly plc: number;
     readonly jetstream: number;
     readonly pds: number;
+    /** The proxy for browsers (default six above the control API's port: 2586). */
+    readonly proxy?: number;
   };
 }
 
@@ -33,6 +42,10 @@ export interface Server {
   readonly plcUrl: string;
   /** Jetstream on a local port, for clients nothing intercepts. Intercepted clients use Bluesky's own Jetstream addresses. */
   readonly jetstreamUrl: string;
+  /** The proxy for browsers, with what Chrome needs to trust its certificates. */
+  readonly proxy: Pick<Proxy, "url" | "spki" | "ca">;
+  /** Apps running elsewhere on the LAN, put inside the sandbox. */
+  readonly apps: Apps;
   readonly terrarium: Terrarium;
   close(): Promise<void>;
 }
@@ -58,7 +71,43 @@ export const startServer = async ({
     ports,
     listen: true
   });
-  const api = await serve(control(terrarium), { host, port });
+  const apps = await createApps(terrarium, {
+    file: dir === undefined ? undefined : join(dir, "apps.json")
+  });
+  /** A WebSocket to Jetstream, on its own port or through the proxy. */
+  const subscribe = (url: URL, socket: WebSocket): void => {
+    const connection = accept(terrarium.jetstream, url, {
+      send(frame) {
+        socket.send(frame);
+      },
+      close(code, reason) {
+        socket.close(code, reason);
+      }
+    });
+
+    if (!connection) {
+      socket.close(
+        1008,
+        `Jetstream subscribes at ${SUBSCRIBE} or ${SUBSCRIBE_EVENTS}.`
+      );
+
+      return;
+    }
+
+    socket.on("message", () => {
+      connection.receive();
+    });
+    socket.on("close", () => {
+      connection.close();
+    });
+  };
+  const proxy = await startProxy(terrarium, {
+    host,
+    port: ports.proxy ?? port + PROXY_OFFSET,
+    file: dir === undefined ? undefined : join(dir, "proxy.json"),
+    upgrade: subscribe
+  });
+  const api = await serve(control(terrarium, { apps, proxy }), { host, port });
   // Whatever host a client used, it's the PLC directory it asked for.
   const plc = await serve(
     async (request) => {
@@ -73,41 +122,23 @@ export const startServer = async ({
   const jetstream = await serve(async (request) => terrarium.fetch(request), {
     host,
     port: ports.jetstream,
-    upgrade(url, socket) {
-      const connection = accept(terrarium.jetstream, url, {
-        send(frame) {
-          socket.send(frame);
-        },
-        close(code, reason) {
-          socket.close(code, reason);
-        }
-      });
-
-      if (!connection) {
-        socket.close(
-          1008,
-          `Jetstream subscribes at ${SUBSCRIBE} or ${SUBSCRIBE_EVENTS}.`
-        );
-
-        return;
-      }
-
-      socket.on("message", () => {
-        connection.receive();
-      });
-      socket.on("close", () => {
-        connection.close();
-      });
-    }
+    upgrade: subscribe
   });
 
   return {
     url: api.url,
     plcUrl: plc.url,
     jetstreamUrl: `${jetstream.url.replace(/^http/u, "ws")}/subscribe`,
+    proxy,
+    apps,
     terrarium,
     async close() {
-      await Promise.all([api.close(), plc.close(), jetstream.close()]);
+      await Promise.all([
+        api.close(),
+        plc.close(),
+        jetstream.close(),
+        proxy.close()
+      ]);
       await terrarium.dispose();
     }
   };

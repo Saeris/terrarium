@@ -1,0 +1,136 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as v from "valibot";
+
+/**
+ * A browser on the sandbox, for a person rather than a test: Chrome (or another Chromium) started in a profile of its own, using the sandbox's proxy and trusting the certificates it makes, so `https://<name>.terrarium.test` sign-in pages and `.internal` apps load as they would on the network. Nothing is installed on the machine, and the person's everyday profile is untouched. The sandbox can be on another machine on the LAN.
+ */
+
+const candidates = (): string[] => {
+  const { PROGRAMFILES, LOCALAPPDATA } = process.env;
+  const x86 = process.env["PROGRAMFILES(X86)"];
+
+  if (process.platform === "win32") {
+    return [PROGRAMFILES, x86, LOCALAPPDATA]
+      .filter((root) => root !== undefined)
+      .flatMap((root) => [
+        join(root, "Google", "Chrome", "Application", "chrome.exe"),
+        join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+        join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+      ]);
+  }
+
+  if (process.platform === "darwin") {
+    return [
+      "Google Chrome.app/Contents/MacOS/Google Chrome",
+      "Chromium.app/Contents/MacOS/Chromium",
+      "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "Brave Browser.app/Contents/MacOS/Brave Browser"
+    ].map((app) => `/Applications/${app}`);
+  }
+
+  return [
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+    "brave-browser"
+  ].flatMap((binary) => [`/usr/bin/${binary}`, `/snap/bin/${binary}`]);
+};
+
+export interface BrowserOptions {
+  /** The sandbox's control API, on this machine or another. */
+  readonly control: string;
+  /** The browser to start. The first Chrome, Edge, Brave or Chromium found when left out. */
+  readonly chrome?: string | undefined;
+  /** Its profile directory, kept between launches so sign-ins survive. One per sandbox in the system's temporary directory when left out. */
+  readonly profile?: string | undefined;
+  /** The page to open. */
+  readonly page?: string | undefined;
+}
+
+export interface Launched {
+  readonly chrome: string;
+  readonly proxy: string;
+  readonly profile: string;
+}
+
+const proxySchema = v.object({
+  port: v.number(),
+  spki: v.array(v.string())
+});
+
+/** What puts a Chromium on the sandbox: its proxy, and trust in the certificates the proxy makes (by their keys' hashes, which Chrome honours only in a profile of its own). */
+export const chromeFlags = (
+  proxy: string,
+  spki: readonly string[]
+): string[] => [
+  `--proxy-server=${proxy}`,
+  `--ignore-certificate-errors-spki-list=${spki.join(",")}`
+];
+
+export const openBrowser = async ({
+  control,
+  chrome,
+  profile,
+  page
+}: BrowserOptions): Promise<Launched> => {
+  const response = await fetch(`${control}/proxy`).catch((error: unknown) => {
+    throw new Error(
+      `No sandbox at ${control} (${String(error)}). Start one with \`terrarium start\`, or pass --url.`,
+      { cause: error }
+    );
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `The sandbox at ${control} has no proxy for browsers: ${await response.text()}`
+    );
+  }
+
+  const { port, spki } = v.parse(proxySchema, await response.json());
+  const { hostname } = new URL(control);
+  const proxy = `http://${hostname}:${String(port)}`;
+  const binary = chrome ?? candidates().find((path) => existsSync(path));
+
+  if (binary === undefined) {
+    throw new Error(
+      "Found no Chrome, Edge, Brave or Chromium. Pass --chrome with the path to one, or set CHROME_PATH."
+    );
+  }
+
+  if (!existsSync(binary)) {
+    throw new Error(`There's no browser at ${binary}.`);
+  }
+
+  const directory =
+    profile ??
+    join(
+      tmpdir(),
+      "terrarium-browser",
+      `${hostname}-${String(port)}`.replaceAll(/[^\w.-]/gu, "-")
+    );
+
+  await mkdir(directory, { recursive: true });
+
+  const child = spawn(
+    binary,
+    [
+      // A profile of its own, which also keeps the sandbox out of the person's everyday one.
+      `--user-data-dir=${directory}`,
+      ...chromeFlags(proxy, spki),
+      "--no-first-run",
+      "--no-default-browser-check",
+      page ?? "about:blank"
+    ],
+    { detached: true, stdio: "ignore" }
+  );
+
+  child.unref();
+
+  return { chrome: binary, proxy, profile: directory };
+};

@@ -4,7 +4,7 @@ import * as v from "valibot";
 import type { Plugin, PluginOption } from "vite";
 import type { Unowned } from "./hosts";
 import type { ServerOptions } from "./server";
-import type { Account, SeedRecord } from "./terrarium";
+import type { Account, EngineName, SeedRecord } from "./terrarium";
 
 /**
  * What a project says about its sandbox: the accounts it needs, what's in them, and where it runs. Written as the Vite plugin's options (`@saeris/terrarium/vite`) in `vite.config.ts`, where `vite dev` and the CLI's `start` and `run` all read it.
@@ -16,6 +16,8 @@ export interface AccountConfig {
   /** `<name>.test` by default. Used when the account is made: one that's already there keeps the handle it has. */
   readonly handle?: string;
   readonly password?: string;
+  /** Its PDS: `"cirrus"` (the default) or `"reference"`, the reference PDS (`@atproto/pds`, which must be installed). Used when the account is made. */
+  readonly engine?: EngineName;
   /**
    * Written to its repo, as the account, every time the sandbox starts, so the config is what's there: a record whose rkey is already there is replaced. Each needs an rkey, since one without would be added again every time. A function is given the account, for records that name it, such as an at:// URI with its DID.
    */
@@ -39,6 +41,7 @@ const accountSchema = v.object({
   name: v.string(),
   did: v.string(),
   handle: v.string(),
+  engine: v.optional(v.picklist(["cirrus", "reference"]), "cirrus"),
   endpoint: v.string(),
   local: v.exactOptional(v.string()),
   password: v.string()

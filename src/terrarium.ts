@@ -1,8 +1,21 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { deriveDidFromGenesisOp, signOperation } from "@atcute/did-plc";
+import {
+  defs,
+  deriveDidFromGenesisOp,
+  normalizeOp,
+  signOperation
+} from "@atcute/did-plc";
 import * as v from "valibot";
-import { startCirrus, type CirrusEngine } from "./engines/cirrus";
+import { control } from "./control";
+import { startCirrus } from "./engines/cirrus";
+import {
+  freePort,
+  REFERENCE_HANDLE_DOMAIN,
+  REFERENCE_HOST,
+  startReference
+} from "./engines/reference";
 import {
   APPVIEW_HOSTS,
   dohAnswer,
@@ -21,8 +34,9 @@ import {
   type Jetstream,
   type JetstreamConnection
 } from "./jetstream";
-import { keyFrom, newKey } from "./keys";
+import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { createPlc } from "./plc";
+import { serve, type Listening } from "./serve";
 
 /**
  * The sandbox: a PLC directory, one Cirrus PDS per account, and a Jetstream fed by their firehoses, answering at the addresses the network uses. `plc.directory` is its PLC directory, Bluesky's Jetstream hosts are its Jetstream, and each account's DID document names its PDS at `https://<name>.terrarium.test`. A client under test keeps its real configuration; an interceptor (`./msw`, `./playwright`, or Miniflare's outbound service) hands `fetch` whatever `owns` says is Terrarium's.
@@ -65,7 +79,10 @@ const handleSchema = v.pipe(
   v.toLowerCase()
 );
 
-const storedAccountSchema = v.object({
+/** Which PDS an account is on: its own Cirrus, or the reference PDS every account on it shares. */
+export type EngineName = "cirrus" | "reference";
+
+const cirrusAccountSchema = v.object({
   name: nameSchema,
   did: v.string(),
   handle: v.string(),
@@ -74,10 +91,38 @@ const storedAccountSchema = v.object({
   /** The port the PDS also answers on when the sandbox runs as a server. */
   port: v.number(),
   password: v.string(),
+  /** Left out by a Terrarium from before the reference PDS. */
+  engine: v.optional(v.literal("cirrus")),
   /** The repo's signing key, hex: Cirrus's `SIGNING_KEY`. */
   signingKey: v.string(),
   /** The key that controls the DID at the PLC directory, hex. Terrarium holds it, so it can move an account or change its handle. */
-  rotationKey: v.string()
+  rotationKey: v.string(),
+  /** The `#atproto_kem` key, hex: Cirrus's `SPACES_KEM_KEY`, which syncers verify the account's spaces against. An account made before spaces gets one when the sandbox starts. */
+  kemKey: v.optional(v.string())
+});
+
+/** An account on the reference PDS, which holds its keys itself, as bsky.social does. */
+const referenceAccountSchema = v.object({
+  name: nameSchema,
+  did: v.string(),
+  handle: v.string(),
+  endpoint: v.string(),
+  port: v.number(),
+  password: v.string(),
+  engine: v.literal("reference")
+});
+
+const storedAccountSchema = v.union([
+  referenceAccountSchema,
+  cirrusAccountSchema
+]);
+
+/** What the reference PDS keeps secret, and the port it listens on, so a restart keeps every account on it. */
+const referenceSchema = v.object({
+  jwtSecret: v.string(),
+  adminPassword: v.string(),
+  rotationKey: v.string(),
+  port: v.number()
 });
 
 /** The state file's version: identities made by an earlier one name other addresses, so they're started afresh rather than migrated. */
@@ -85,16 +130,43 @@ const VERSION = 2;
 
 const stateSchema = v.object({
   version: v.literal(VERSION),
-  accounts: v.array(storedAccountSchema)
+  accounts: v.array(storedAccountSchema),
+  reference: v.optional(referenceSchema)
 });
 
+type State = v.InferOutput<typeof stateSchema>;
 type StoredAccount = v.InferOutput<typeof storedAccountSchema>;
+type CirrusAccount = v.InferOutput<typeof cirrusAccountSchema>;
+
+/** What the sandbox needs of a PDS, whichever implementation runs it. */
+interface Engine {
+  /** Send a request to the PDS, as if it arrived at its hostname. */
+  fetch(request: Request): Promise<Response>;
+  /** Open its firehose. */
+  upgrade(url: string): Promise<FirehoseSocket>;
+  /** The `authorization` header that writes to an account's repo, for seeding. */
+  authorization(account: StoredAccount): Promise<string>;
+  /** Where it really runs: Terrarium's own traffic, which an interceptor in this process must let through. */
+  readonly runtime: string;
+  dispose(): Promise<void>;
+}
+
+/** A firehose, as both workerd's WebSockets and `ws`'s deliver it. */
+interface FirehoseSocket {
+  addEventListener(
+    type: "message",
+    listener: (event: { readonly data: unknown }) => void
+  ): void;
+  addEventListener(type: "close", listener: () => void): void;
+}
 
 /** An account as callers see it: everything needed to use it, nothing that controls it. */
 export interface Account {
   readonly name: string;
   readonly did: string;
   readonly handle: string;
+  /** Which PDS it's on. */
+  readonly engine: EngineName;
   /** The PDS's URL, as its DID document names it. */
   readonly endpoint: string;
   /** The same PDS on a local port, when the sandbox runs as a server: for clients nothing intercepts, such as `curl`. */
@@ -124,6 +196,10 @@ export interface NewAccount {
    */
   readonly handle?: string | undefined;
   readonly password?: string | undefined;
+  /**
+   * Its PDS: `"cirrus"` (the default), a Cirrus of its own, or `"reference"`, the reference PDS (`@atproto/pds`, which must be installed), shared by every account on it at `https://reference.terrarium.test`, as bsky.social's accounts share theirs. Its handle is `<name>.reference.test` by default, under the domain that PDS vouches for itself, as bsky.social's are under `.bsky.social`.
+   */
+  readonly engine?: EngineName | undefined;
 }
 
 /** A record to put in an account's repo. `$type` defaults to the collection. */
@@ -186,7 +262,7 @@ const listedSchema = v.object({
 
 /** Which of these collections' records the account already has, as `collection/rkey`, so a seed knows what it replaces. */
 const existingKeys = async (
-  engine: CirrusEngine,
+  engine: Engine,
   account: StoredAccount,
   collections: ReadonlySet<string>
 ): Promise<Set<string>> => {
@@ -225,11 +301,11 @@ const existingKeys = async (
   return keys;
 };
 
-const readState = async (file: string): Promise<StoredAccount[]> => {
+const readState = async (file: string): Promise<State> => {
   const text = await readFile(file, "utf8").catch(() => undefined);
 
   if (text === undefined) {
-    return [];
+    return { version: VERSION, accounts: [] };
   }
 
   const state: unknown = JSON.parse(text);
@@ -241,7 +317,44 @@ const readState = async (file: string): Promise<StoredAccount[]> => {
     );
   }
 
-  return parsed.output.accounts;
+  return parsed.output;
+};
+
+const sessionSchema = v.object({ accessJwt: v.string() });
+const createdSchema = v.object({ did: v.string() });
+
+/** The reference PDS as an engine: one process for every account on it. Writes are made as the account, signed in with its password, since the reference PDS has no bearer token of its own for that. */
+const referenceEngine = async (
+  ...options: Parameters<typeof startReference>
+): Promise<Engine> => {
+  const engine = await startReference(...options);
+
+  return {
+    ...engine,
+    async authorization(account) {
+      const response = await engine.fetch(
+        new Request(
+          `${account.endpoint}/xrpc/com.atproto.server.createSession`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              identifier: account.did,
+              password: account.password
+            })
+          }
+        )
+      );
+
+      if (!response.ok) {
+        throw new Error(
+          `${account.handle} couldn't sign in on the reference PDS: ${await response.text()}`
+        );
+      }
+
+      return `Bearer ${v.parse(sessionSchema, await response.json()).accessJwt}`;
+    }
+  };
 };
 
 export const createTerrarium = async ({
@@ -257,9 +370,14 @@ export const createTerrarium = async ({
   }
 
   const plc = await createPlc(dir ? { file: join(dir, "plc.json") } : {});
-  const stored: StoredAccount[] = stateFile ? await readState(stateFile) : [];
-  /** Each account's PDS, by the host its DID document names. */
-  const engines = new Map<string, CirrusEngine>();
+  const state: State = stateFile
+    ? await readState(stateFile)
+    : { version: VERSION, accounts: [] };
+  const stored: StoredAccount[] = state.accounts;
+  /** Each account's PDS, by the host its DID document names. The reference PDS is one, at one host, for every account on it. */
+  const engines = new Map<string, Engine>();
+  /** The reference PDS, once an account needs it, and the private control API its interception forwards the sandbox's addresses to. */
+  let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
   const jetstream = createJetstream();
@@ -281,6 +399,7 @@ export const createTerrarium = async ({
       name: account.name,
       did: account.did,
       handle: account.handle,
+      engine: account.engine ?? "cirrus",
       endpoint: account.endpoint,
       ...(alias !== undefined && { local: alias }),
       password: account.password
@@ -288,17 +407,15 @@ export const createTerrarium = async ({
   };
 
   /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
-  const follow = async (
-    engine: CirrusEngine,
-    endpoint: string
-  ): Promise<void> => {
+  const follow = async (engine: Engine, endpoint: string): Promise<void> => {
     const socket = await engine.upgrade(
       `${endpoint}/xrpc/com.atproto.sync.subscribeRepos`
     );
 
-    socket.addEventListener("message", (event) => {
-      if (typeof event.data !== "string") {
-        jetstream.ingest(new Uint8Array(event.data));
+    socket.addEventListener("message", ({ data }) => {
+      // An ArrayBuffer from workerd, a Buffer from `ws`.
+      if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
+        jetstream.ingest(new Uint8Array(data));
       }
     });
     socket.addEventListener("close", () => {
@@ -313,10 +430,7 @@ export const createTerrarium = async ({
       return;
     }
 
-    await writeFile(
-      `${stateFile}.tmp`,
-      JSON.stringify({ version: VERSION, accounts: stored }, null, 2)
-    );
+    await writeFile(`${stateFile}.tmp`, JSON.stringify(state, null, 2));
     await rename(`${stateFile}.tmp`, stateFile);
   };
 
@@ -422,20 +536,136 @@ export const createTerrarium = async ({
     });
   };
 
+  /** Publish a `#atproto_kem` key for an account made before spaces, as `pds spaces kem --publish` does for a Cirrus: an update to its DID document, so it keeps its DID. */
+  const publishKemKey = async (account: CirrusAccount): Promise<string> => {
+    const kemKey = await newKemKey();
+    const audit = v.parse(
+      defs.indexedEntryLog,
+      await (
+        await plc.fetch(
+          new Request(`https://${PLC_HOST}/${account.did}/log/audit`)
+        )
+      ).json()
+    );
+    const last = audit.findLast((entry) => !entry.nullified);
+
+    if (!last || last.operation.type === "plc_tombstone") {
+      throw new Error(`${account.did} has no DID document to add a key to.`);
+    }
+
+    const { rotationKeys, alsoKnownAs, verificationMethods, services } =
+      normalizeOp(last.operation);
+    const update = await signOperation(
+      {
+        type: "plc_operation",
+        prev: last.cid,
+        rotationKeys,
+        alsoKnownAs,
+        verificationMethods: {
+          ...verificationMethods,
+          atproto_kem: await (await kemKeyFrom(kemKey)).exportPublicKey("did")
+        },
+        services
+      },
+      await keyFrom(account.rotationKey)
+    );
+    const published = await plc.fetch(
+      new Request(`https://${PLC_HOST}/${account.did}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(update)
+      })
+    );
+
+    if (!published.ok) {
+      throw new Error(
+        `The PLC directory refused ${account.did}'s #atproto_kem key: ${await published.text()}`
+      );
+    }
+
+    return kemKey;
+  };
+
+  /** The reference PDS, started the first time an account needs it. Its interception reaches the sandbox through a control API of its own on a loopback port, so it works whether or not this sandbox is listening. */
+  const startReferencePds = async (): Promise<{
+    engine: Engine;
+    api: Listening;
+  }> => {
+    if (!state.reference) {
+      state.reference = {
+        jwtSecret: randomBytes(32).toString("hex"),
+        adminPassword: randomBytes(16).toString("hex"),
+        rotationKey: await newKey(),
+        port: await freePort()
+      };
+      await save();
+    }
+
+    const { port, ...secrets } = state.reference;
+    const api = await serve(control(terrarium), {
+      host: "127.0.0.1",
+      port: await freePort()
+    });
+    const engine = await referenceEngine({
+      secrets,
+      port,
+      control: api.url,
+      dir: dir === undefined ? undefined : resolve(dir, "reference")
+    }).catch(async (error: unknown) => {
+      await api.close();
+      throw error;
+    });
+
+    engines.set(REFERENCE_HOST, engine);
+    await follow(engine, `https://${REFERENCE_HOST}`);
+
+    return { engine, api };
+  };
+
+  const referencePds = async (): Promise<Engine> => {
+    reference ??= startReferencePds();
+
+    try {
+      return (await reference).engine;
+    } catch (error) {
+      // Not left broken: the next account to need it tries again.
+      reference = undefined;
+      throw error;
+    }
+  };
+
   const start = async (account: StoredAccount): Promise<void> => {
+    if (account.engine === "reference") {
+      await referencePds();
+
+      return;
+    }
+
     const endpoint = new URL(account.endpoint);
-    const engine = await startCirrus({
+
+    if (account.kemKey === undefined) {
+      account.kemKey = await publishKemKey(account);
+      await save();
+    }
+
+    const cirrus = await startCirrus({
       account: {
         did: account.did,
         handle: account.handle,
         hostname: endpoint.host,
         password: account.password,
-        signingKey: account.signingKey
+        signingKey: account.signingKey,
+        kemKey: account.kemKey
       },
       ...(dir && { persist: resolve(dir, "pds", account.name) }),
       outbound: route,
       ...(listen && { listen: { host, port: account.port } })
     });
+    const engine: Engine = {
+      ...cirrus,
+      // Cirrus takes a bearer token for writes outside OAuth, which nothing outside this process holds.
+      authorization: async () => Promise.resolve(`Bearer ${cirrus.authToken}`)
+    };
 
     engines.set(endpoint.host, engine);
     await follow(engine, endpoint.origin);
@@ -499,12 +729,7 @@ export const createTerrarium = async ({
     return socket;
   };
 
-  // One at a time: each is its own workerd.
-  for (const account of stored) {
-    await start(account);
-  }
-
-  return {
+  const terrarium: Terrarium = {
     plcUrl: `https://${PLC_HOST}`,
     jetstreamUrl: JETSTREAM_URL,
     ...(local && { local }),
@@ -537,14 +762,23 @@ export const createTerrarium = async ({
 
       return found && publicView(found);
     },
-    async createAccount({ name, handle, password = DEFAULT_PASSWORD }) {
+    async createAccount({
+      name,
+      handle,
+      password = DEFAULT_PASSWORD,
+      engine: on = "cirrus"
+    }) {
       v.parse(nameSchema, name);
 
       if (stored.some((account) => account.name === name)) {
         throw new Error(`There's already an account called ${name}.`);
       }
 
-      const accountHandle = v.parse(handleSchema, handle ?? `${name}.test`);
+      const accountHandle = v.parse(
+        handleSchema,
+        handle ??
+          `${name}.${on === "reference" ? REFERENCE_HANDLE_DOMAIN : "test"}`
+      );
       const holder = byHandle(accountHandle);
 
       if (holder) {
@@ -553,11 +787,63 @@ export const createTerrarium = async ({
         );
       }
 
+      if (on === "reference") {
+        // The reference PDS checks a handle resolves to the account before it takes it, which only one under its own domain can before the account exists.
+        if (!accountHandle.endsWith(`.${REFERENCE_HANDLE_DOMAIN}`)) {
+          throw new Error(
+            `An account on the reference PDS has a handle under .${REFERENCE_HANDLE_DOMAIN}, which that PDS vouches for itself: ${accountHandle} isn't one.`
+          );
+        }
+
+        const pds = await referencePds();
+        const created = await pds.fetch(
+          new Request(
+            `https://${REFERENCE_HOST}/xrpc/com.atproto.server.createAccount`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                handle: accountHandle,
+                email: `${name}@${PDS_DOMAIN}`,
+                password
+              })
+            }
+          )
+        );
+
+        if (!created.ok) {
+          throw new Error(
+            `The reference PDS refused ${name}: ${await created.text()}`
+          );
+        }
+
+        const account: StoredAccount = {
+          name,
+          did: v.parse(createdSchema, await created.json()).did,
+          handle: accountHandle,
+          endpoint: `https://${REFERENCE_HOST}`,
+          port: state.reference?.port ?? 0,
+          password,
+          engine: "reference"
+        };
+
+        stored.push(account);
+        await save();
+
+        return publicView(account);
+      }
+
       const port =
-        Math.max(ports.pds - 1, ...stored.map((account) => account.port)) + 1;
+        Math.max(
+          ports.pds - 1,
+          ...stored
+            .filter((account) => account.engine !== "reference")
+            .map((account) => account.port)
+        ) + 1;
       const endpoint = `https://${name}.${PDS_DOMAIN}`;
       const signingKey = await newKey();
       const rotationKey = await newKey();
+      const kemKey = await newKemKey();
       const genesis = await signOperation(
         {
           type: "plc_operation",
@@ -567,7 +853,8 @@ export const createTerrarium = async ({
             await (await keyFrom(rotationKey)).exportPublicKey("did")
           ],
           verificationMethods: {
-            atproto: await (await keyFrom(signingKey)).exportPublicKey("did")
+            atproto: await (await keyFrom(signingKey)).exportPublicKey("did"),
+            atproto_kem: await (await kemKeyFrom(kemKey)).exportPublicKey("did")
           },
           services: {
             atproto_pds: { type: "AtprotoPersonalDataServer", endpoint }
@@ -598,7 +885,8 @@ export const createTerrarium = async ({
         port,
         password,
         signingKey,
-        rotationKey
+        rotationKey,
+        kemKey
       };
 
       await start(account);
@@ -625,13 +913,14 @@ export const createTerrarium = async ({
             .map(({ collection }) => collection)
         )
       );
+      const authorization = await engine.authorization(account);
 
       for (let at = 0; at < records.length; at += BATCH) {
         const response = await engine.fetch(
           new Request(`${account.endpoint}/xrpc/com.atproto.repo.applyWrites`, {
             method: "POST",
             headers: {
-              authorization: `Bearer ${engine.authToken}`,
+              authorization,
               "content-type": "application/json"
             },
             body: JSON.stringify({
@@ -669,6 +958,14 @@ export const createTerrarium = async ({
         [...engines.values()].map(async (engine) => engine.dispose())
       );
       engines.clear();
+      await (await reference?.catch(() => undefined))?.api.close();
     }
   };
+
+  // One at a time: each is its own workerd.
+  for (const account of stored) {
+    await start(account);
+  }
+
+  return terrarium;
 };

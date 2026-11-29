@@ -34,9 +34,6 @@ export interface Interception {
 
 const ACTIVE = Symbol.for("@saeris/terrarium/intercept");
 
-const outside = (url: URL): boolean =>
-  !isSandboxAddress(url) && !isLoopback(url.hostname);
-
 /** The part of an unhandled WebSocket frame that says where it was going. */
 const socketFrameSchema = v.object({
   connection: v.object({ client: v.object({ url: v.instance(URL) }) })
@@ -56,6 +53,13 @@ export const intercept = async ({
 
   Reflect.set(globalThis, ACTIVE, true);
 
+  const sandbox = new URL(control);
+  /** Anywhere but the sandbox and this machine. The sandbox may be on another machine on the LAN, so its own host isn't outside. */
+  const outside = (url: URL): boolean =>
+    !isSandboxAddress(url) &&
+    !isLoopback(url.hostname) &&
+    url.hostname !== sandbox.hostname;
+
   try {
     const healthy = await fetch(`${control}/health`).catch((error: unknown) => {
       throw new Error(
@@ -63,10 +67,17 @@ export const intercept = async ({
         { cause: error }
       );
     });
-    const { local } = v.parse(
-      v.object({ local: v.object({ jetstream: v.string() }) }),
+    // A sandbox that isn't listening, such as the one a reference PDS reaches through a private control API, has no Jetstream port to pipe to.
+    const reported = v.parse(
+      v.object({ local: v.optional(v.object({ jetstream: v.string() })) }),
       await healthy.json()
-    );
+    ).local?.jetstream;
+    // At the host this process reached the sandbox by: one it reports for itself may be an address only it can use, such as 0.0.0.0.
+    const jetstreamUrl = reported === undefined ? undefined : new URL(reported);
+
+    if (jetstreamUrl) {
+      jetstreamUrl.hostname = sandbox.hostname;
+    }
 
     const forward = async (request: Request): Promise<Response> => {
       const headers = new Headers(request.headers);
@@ -78,13 +89,33 @@ export const intercept = async ({
           ? undefined
           : await request.arrayBuffer();
 
-      // To a local address no handler claims, so Mock Service Worker lets it through to the sandbox.
-      return fetch(`${control}/_proxy`, {
-        method: request.method,
-        headers,
-        redirect: "manual",
-        ...(body !== undefined && { body })
-      });
+      try {
+        // To a local address no handler claims, so Mock Service Worker lets it through to the sandbox.
+        return await fetch(`${control}/_proxy`, {
+          method: request.method,
+          headers,
+          redirect: "manual",
+          ...(body !== undefined && { body })
+        });
+      } catch (error) {
+        const cause =
+          error instanceof Error && error.cause instanceof Error
+            ? error.cause
+            : error;
+        const why =
+          cause instanceof Error
+            ? `${"code" in cause ? `${String(cause.code)}: ` : ""}${cause.message}`
+            : String(cause);
+
+        // "fetch failed" alone says neither where nor why. As an XRPC error, a PDS making the request passes the message on.
+        return Response.json(
+          {
+            error: "UpstreamFailure",
+            message: `Terrarium couldn't reach the sandbox at ${control} for ${request.url} (${why}).`
+          },
+          { status: 502 }
+        );
+      }
     };
 
     const server = setupServer(
@@ -120,7 +151,7 @@ export const intercept = async ({
             )
           ]
         : []),
-      ...[...JETSTREAM_HOSTS].flatMap((host) =>
+      ...[...(jetstreamUrl ? JETSTREAM_HOSTS : [])].flatMap((host) =>
         [SUBSCRIBE, SUBSCRIBE_EVENTS].map((path) =>
           ws
             .link(`wss://${host}${path}`)
@@ -129,7 +160,7 @@ export const intercept = async ({
               const upstream = new WebSocket(
                 new URL(
                   `${client.url.pathname}${client.url.search}`,
-                  local.jetstream
+                  jetstreamUrl
                 )
               );
 

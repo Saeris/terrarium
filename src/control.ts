@@ -1,23 +1,34 @@
 import * as v from "valibot";
-import type { Terrarium } from "./terrarium";
+import type { Apps } from "./apps";
+import type { Proxy } from "./proxy";
+import type { Account, Terrarium } from "./terrarium";
 
 /**
  * The control API: how the CLI, a test or an agent asks a running sandbox for accounts and fills them with records. Plain JSON over HTTP, so `curl` works as well as the CLI.
  *
  * - `GET /accounts`: every account, with its DID, handle, PDS URL and password.
- * - `POST /accounts` `{ name, handle?, password? }`: a new account on its own PDS.
+ * - `POST /accounts` `{ name, handle?, password?, engine? }`: a new account, on its own Cirrus or on the reference PDS.
  * - `GET /accounts/:name`
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
+ * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
+ * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
  * - `GET /health`
  */
+
+/** What a running server adds to the sandbox, for the control API to manage. */
+export interface ControlOptions {
+  readonly apps?: Apps;
+  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca">;
+}
 
 const newAccountSchema = v.object({
   name: v.string(),
   handle: v.optional(v.string()),
-  password: v.optional(v.string())
+  password: v.optional(v.string()),
+  engine: v.optional(v.picklist(["cirrus", "reference"]))
 });
 
 const seedRecordSchema = v.object({
@@ -130,18 +141,41 @@ const proxy = async (
   );
 };
 
+/**
+ * A sandbox listening on every interface has its local ports at 0.0.0.0, which is nowhere to a client on another laptop (or, on Windows, on this one). Each is given at the host the caller reached the control API by instead, which is one they can reach.
+ */
+const reachableBy = (request: Request): ((address: string) => string) => {
+  const host = request.headers.get("host");
+  const hostname = host === null ? null : new URL(`http://${host}`).hostname;
+
+  return (address) =>
+    hostname === null
+      ? address
+      : address.replace(/^([a-z]+:\/\/)0\.0\.0\.0(?=:)/u, `$1${hostname}`);
+};
+
 export const control =
-  (terrarium: Terrarium) =>
+  (terrarium: Terrarium, { apps, proxy: browsers }: ControlOptions = {}) =>
   async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     const [, area, name, sub] = pathname.split("/");
+    const reachable = reachableBy(request);
+    const shown = (account: Account): Account =>
+      account.local === undefined
+        ? account
+        : { ...account, local: reachable(account.local) };
 
     try {
       if (area === "health") {
         return json({
           plc: terrarium.plcUrl,
           jetstream: terrarium.jetstreamUrl,
-          ...(terrarium.local && { local: terrarium.local }),
+          ...(terrarium.local && {
+            local: {
+              plc: reachable(terrarium.local.plc),
+              jetstream: reachable(terrarium.local.jetstream)
+            }
+          }),
           accounts: terrarium.accounts().length
         });
       }
@@ -154,6 +188,28 @@ export const control =
         return await proxy(terrarium, request);
       }
 
+      if (area === "proxy" && browsers) {
+        return json({
+          port: Number(new URL(browsers.url).port),
+          spki: browsers.spki,
+          ca: browsers.ca
+        });
+      }
+
+      if (area === "apps" && apps) {
+        if (request.method === "POST") {
+          return json(await apps.add(await request.json()), 201);
+        }
+
+        if (request.method === "DELETE" && name !== undefined) {
+          return (await apps.remove(name))
+            ? json({ removed: name })
+            : problem(`There's no app at ${name}.`, 404);
+        }
+
+        return json(apps.list());
+      }
+
       if (area !== "accounts") {
         return problem(`Nothing at ${pathname}.`, 404);
       }
@@ -161,12 +217,14 @@ export const control =
       if (name === undefined || name === "") {
         return request.method === "POST"
           ? json(
-              await terrarium.createAccount(
-                v.parse(newAccountSchema, await request.json())
+              shown(
+                await terrarium.createAccount(
+                  v.parse(newAccountSchema, await request.json())
+                )
               ),
               201
             )
-          : json(terrarium.accounts());
+          : json(terrarium.accounts().map(shown));
       }
 
       const account = terrarium.account(name);
@@ -182,7 +240,7 @@ export const control =
         );
       }
 
-      return json(account);
+      return json(shown(account));
     } catch (error) {
       return problem(error);
     }

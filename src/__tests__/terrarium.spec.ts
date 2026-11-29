@@ -1,7 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { kemKeyFrom } from "../keys";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 
 /**
@@ -9,6 +11,18 @@ import { createTerrarium, type Account, type Terrarium } from "../terrarium";
  */
 
 const NOTE = "dev.terrarium.test.note";
+
+const documentSchema = v.object({
+  verificationMethod: v.array(
+    v.object({ id: v.string(), publicKeyMultibase: v.string() })
+  )
+});
+
+const stateSchema = v.object({
+  accounts: v.array(
+    v.object({ name: v.string(), kemKey: v.optional(v.string()) })
+  )
+});
 
 describe("the sandbox", () => {
   let dir: string;
@@ -158,5 +172,76 @@ describe("the sandbox", () => {
 
     expect(read.status).toBe(200);
     expect(resolved.status).toBe(200);
+  }, 60_000);
+
+  it("names each account's #atproto_kem key in its DID document, which its spaces are verified against", async () => {
+    const kemOf = async (): Promise<string | undefined> => {
+      const document = v.parse(
+        documentSchema,
+        await (await get(`${terrarium.plcUrl}/${alice.did}`)).json()
+      );
+
+      return document.verificationMethod.find(
+        ({ id }) => id === `${alice.did}#atproto_kem`
+      )?.publicKeyMultibase;
+    };
+    const stored = async (): Promise<string | undefined> => {
+      const state = v.parse(
+        stateSchema,
+        JSON.parse(await readFile(join(dir, "terrarium.json"), "utf8"))
+      );
+      const key = state.accounts.find(({ name }) => name === "alice")?.kemKey;
+
+      return key === undefined
+        ? undefined
+        : (await (await kemKeyFrom(key)).exportPublicKey("did")).slice(
+            "did:key:".length
+          );
+    };
+
+    const published = await kemOf();
+
+    expect(published).toBeDefined();
+    await expect(stored()).resolves.toBe(published);
+  });
+
+  it("gives an account made before spaces a #atproto_kem key when it starts, keeping its DID", async () => {
+    await terrarium.dispose();
+
+    const file = join(dir, "terrarium.json");
+    const state = JSON.parse(await readFile(file, "utf8")) as {
+      accounts: Record<string, unknown>[];
+    };
+
+    for (const account of state.accounts) {
+      delete account["kemKey"];
+    }
+
+    await writeFile(file, JSON.stringify(state));
+    terrarium = await createTerrarium({ dir });
+
+    const restarted = v.parse(
+      stateSchema,
+      JSON.parse(await readFile(file, "utf8"))
+    );
+    const kemKey = restarted.accounts.find(
+      ({ name }) => name === "alice"
+    )?.kemKey;
+    const document = v.parse(
+      documentSchema,
+      await (await get(`${terrarium.plcUrl}/${alice.did}`)).json()
+    );
+
+    expect(terrarium.account("alice")?.did).toBe(alice.did);
+    expect(kemKey).toBeDefined();
+    expect(
+      document.verificationMethod.find(
+        ({ id }) => id === `${alice.did}#atproto_kem`
+      )?.publicKeyMultibase
+    ).toBe(
+      (await (await kemKeyFrom(kemKey ?? "")).exportPublicKey("did")).slice(
+        "did:key:".length
+      )
+    );
   }, 60_000);
 });
