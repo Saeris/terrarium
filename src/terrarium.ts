@@ -1,6 +1,11 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { deriveDidFromGenesisOp, signOperation } from "@atcute/did-plc";
+import {
+  defs,
+  deriveDidFromGenesisOp,
+  normalizeOp,
+  signOperation
+} from "@atcute/did-plc";
 import * as v from "valibot";
 import { startCirrus, type CirrusEngine } from "./engines/cirrus";
 import {
@@ -21,7 +26,7 @@ import {
   type Jetstream,
   type JetstreamConnection
 } from "./jetstream";
-import { keyFrom, newKey } from "./keys";
+import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { createPlc } from "./plc";
 
 /**
@@ -77,7 +82,9 @@ const storedAccountSchema = v.object({
   /** The repo's signing key, hex: Cirrus's `SIGNING_KEY`. */
   signingKey: v.string(),
   /** The key that controls the DID at the PLC directory, hex. Terrarium holds it, so it can move an account or change its handle. */
-  rotationKey: v.string()
+  rotationKey: v.string(),
+  /** The `#atproto_kem` key, hex: Cirrus's `SPACES_KEM_KEY`, which syncers verify the account's spaces against. An account made before spaces gets one when the sandbox starts. */
+  kemKey: v.optional(v.string())
 });
 
 /** The state file's version: identities made by an earlier one name other addresses, so they're started afresh rather than migrated. */
@@ -422,15 +429,72 @@ export const createTerrarium = async ({
     });
   };
 
+  /** Publish a `#atproto_kem` key for an account made before spaces, as `pds spaces kem --publish` does for a Cirrus: an update to its DID document, so it keeps its DID. */
+  const publishKemKey = async (account: StoredAccount): Promise<string> => {
+    const kemKey = await newKemKey();
+    const audit = v.parse(
+      defs.indexedEntryLog,
+      await (
+        await plc.fetch(
+          new Request(`https://${PLC_HOST}/${account.did}/log/audit`)
+        )
+      ).json()
+    );
+    const last = audit.findLast((entry) => !entry.nullified);
+
+    if (!last || last.operation.type === "plc_tombstone") {
+      throw new Error(`${account.did} has no DID document to add a key to.`);
+    }
+
+    const { rotationKeys, alsoKnownAs, verificationMethods, services } =
+      normalizeOp(last.operation);
+    const update = await signOperation(
+      {
+        type: "plc_operation",
+        prev: last.cid,
+        rotationKeys,
+        alsoKnownAs,
+        verificationMethods: {
+          ...verificationMethods,
+          atproto_kem: await (await kemKeyFrom(kemKey)).exportPublicKey("did")
+        },
+        services
+      },
+      await keyFrom(account.rotationKey)
+    );
+    const published = await plc.fetch(
+      new Request(`https://${PLC_HOST}/${account.did}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(update)
+      })
+    );
+
+    if (!published.ok) {
+      throw new Error(
+        `The PLC directory refused ${account.did}'s #atproto_kem key: ${await published.text()}`
+      );
+    }
+
+    return kemKey;
+  };
+
   const start = async (account: StoredAccount): Promise<void> => {
     const endpoint = new URL(account.endpoint);
+
+    if (account.kemKey === undefined) {
+      account.kemKey = await publishKemKey(account);
+      await save();
+    }
+
     const engine = await startCirrus({
       account: {
         did: account.did,
         handle: account.handle,
         hostname: endpoint.host,
         password: account.password,
-        signingKey: account.signingKey
+        signingKey: account.signingKey,
+        kemKey: account.kemKey
       },
       ...(dir && { persist: resolve(dir, "pds", account.name) }),
       outbound: route,
@@ -558,6 +622,7 @@ export const createTerrarium = async ({
       const endpoint = `https://${name}.${PDS_DOMAIN}`;
       const signingKey = await newKey();
       const rotationKey = await newKey();
+      const kemKey = await newKemKey();
       const genesis = await signOperation(
         {
           type: "plc_operation",
@@ -567,7 +632,8 @@ export const createTerrarium = async ({
             await (await keyFrom(rotationKey)).exportPublicKey("did")
           ],
           verificationMethods: {
-            atproto: await (await keyFrom(signingKey)).exportPublicKey("did")
+            atproto: await (await keyFrom(signingKey)).exportPublicKey("did"),
+            atproto_kem: await (await kemKeyFrom(kemKey)).exportPublicKey("did")
           },
           services: {
             atproto_pds: { type: "AtprotoPersonalDataServer", endpoint }
@@ -598,7 +664,8 @@ export const createTerrarium = async ({
         port,
         password,
         signingKey,
-        rotationKey
+        rotationKey,
+        kemKey
       };
 
       await start(account);

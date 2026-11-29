@@ -15,7 +15,7 @@ import {
   responseToWorker,
   toWorker
 } from "../bridge";
-import { keyFrom } from "../keys";
+import { kemKeyFrom, keyFrom } from "../keys";
 
 /** Cirrus bundled into one module by `yarn build:engines`, with its Durable Objects. Found from the source (`src/engines/`) and from the built package (`dist/`) alike. */
 const BUNDLE =
@@ -32,6 +32,8 @@ export interface CirrusAccount {
   readonly password: string;
   /** The account's secp256k1 signing key, hex-encoded, so a restart keeps the same identity. */
   readonly signingKey: string;
+  /** The account's P-256 `#atproto_kem` key, hex-encoded: what syncers verify its spaces' data against. */
+  readonly kemKey: string;
 }
 
 export interface CirrusOptions {
@@ -79,6 +81,7 @@ export const startCirrus = async ({
   }
 
   const signingKey = await keyFrom(account.signingKey);
+  const kemKey = await kemKeyFrom(account.kemKey);
   const authToken = secret();
   // Written in Miniflare 4’s shape, which Miniflare 5 still converts: the shape Wrangler’s own options come in.
   const miniflare = new Miniflare(
@@ -105,7 +108,13 @@ export const startCirrus = async ({
           "did:key:".length
         ),
         JWT_SECRET: jwtSecret(account.signingKey),
-        PASSWORD_HASH: await hash(account.password, 10)
+        PASSWORD_HASH: await hash(account.password, 10),
+        // Atproto spaces, which the account's DID document already names this key for.
+        SPACES_ENABLED: "true",
+        SPACES_KEM_KEY: account.kemKey,
+        SPACES_KEM_KEY_PUBLIC: (await kemKey.exportPublicKey("did")).slice(
+          "did:key:".length
+        )
       },
       ...(persist !== undefined && { resourcePersistencePath: persist }),
       ...(listen && { host: listen.host, port: listen.port }),
