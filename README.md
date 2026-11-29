@@ -229,6 +229,34 @@ terrarium jetstream heed alice        # carry them again (what was missed stays 
 terrarium jetstream                   # what's switched on
 ```
 
+### Atproto spaces
+
+Every account's PDS hosts [spaces](https://atproto.com), the alpha of permissioned data: Cirrus 0.20.1, carrying the 2026-11-24 alpha, which the reference PDS has published too. Each account's DID document names its `#atproto_kem` key, which syncers verify its spaces' data against. Cirrus's own conformance suite, [`@getcirrus/space-conformance`](https://www.npmjs.com/package/@getcirrus/space-conformance), passes against an account's PDS, every check but one that waits out a real registration's lifetime.
+
+What the protocol calls back has to be reachable from the space's host: a syncer's webhook (`authorizeSpaceSync`), a managed space's managing app (`checkAccess`, named as `did:web:<host>#<service>`), an OAuth client's metadata. Put the app inside the sandbox at a `.internal` host, with `terrarium.mount` in the same process, the [Miniflare](#on-cloudflare-workers-with-miniflare) adapters for a Worker, or [`terrarium apps add`](#on-a-lan) for a dev server anywhere on the network, and serve its did:web document there.
+
+Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth.
+
+### On a LAN
+
+One machine runs the sandbox, and everyone else develops against it from their own laptops, as at a hackathon. Start it on an address the others can reach (its LAN address, or `0.0.0.0` for all of them), and let the control API's port, the PDS ports and the proxy's port (2586) through that machine's firewall:
+
+```bash
+terrarium start --host 0.0.0.0           # then the others use http://<its LAN address>:2580
+```
+
+On each laptop, with `TERRARIUM_URL=http://<that address>:2580` or `--url`:
+
+```bash
+terrarium run "yarn dev"                                  # the dev server reaches the sandbox at the network's addresses
+terrarium apps add myapp.internal http://<this laptop>:5173   # every PDS reaches the app at https://myapp.internal
+terrarium browser https://myapp.internal                  # Chrome, through the sandbox's proxy
+```
+
+`terrarium browser` starts Chrome (or Edge, Brave or Chromium; `--chrome` for another) on the sandbox's proxy, trusting the certificates it makes for the sandbox's hosts, in a profile of its own that it keeps between launches. PDS sign-in pages at `https://<name>.terrarium.test`, apps at `.internal` hosts, and Jetstream at Bluesky's addresses all load as they would on the network, and everything else goes through the proxy untouched. Nothing is installed on the laptop, and its everyday browser profile isn't touched. To use another browser, install the proxy's certificate authority from `http://<that address>:2586/ca.pem` and set that address as its HTTP and HTTPS proxy.
+
+The app is reached at its own address with the path and query it was asked for, and `x-forwarded-host` and `x-forwarded-proto` say what it was addressed to, so an app that builds URLs from its configuration should be configured as `https://myapp.internal`. An app at `localhost`, such as one using atproto OAuth's loopback client, is reached by the browser directly, as Chrome doesn't proxy loopback addresses.
+
 ### Seeding
 
 A seed file is a list of records, or an object with a `records` list. `$type` defaults to the collection, and a record without an `rkey` gets a TID. A record whose `rkey` is already in the repo is replaced, so a fixture can be changed and applied again.
@@ -259,6 +287,9 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /jetstream`                                | Which faults are switched on                                |
 | `POST /jetstream/pause`, `/jetstream/resume`    | Hold events back, then release them                         |
 | `POST /jetstream/ignore/:name`, `/heed/:name`   | Stop, then start, carrying an account                       |
+| `GET /apps`, `POST /apps` `{ host, url }`       | Apps elsewhere on the LAN, put inside the sandbox           |
+| `DELETE /apps/:host`                            | Take an app out                                             |
+| `GET /proxy`                                    | The proxy's port, and what Chrome needs to trust it         |
 | `GET /health`                                   | The PLC and Jetstream URLs, and how many accounts there are |
 
 ### Without an interceptor
@@ -296,17 +327,18 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | PLC directory port                 | `ports.plc`       |                     | `2582`                                                         |
 | Jetstream port                     | `ports.jetstream` |                     | `2584`                                                         |
 | First PDS port                     | `ports.pds`       |                     | `2600`, then one more per account                              |
+| Proxy for browsers' port           | `ports.proxy`     |                     | Six above the control API's: `2586`                            |
 | Accounts, and their records        | `accounts`        |                     | None                                                           |
 | Requests to anywhere else          | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
 
-The plugin's `dir` is relative to the Vite config. `ports` takes all three.
+The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own.
 
-Add your state directory to `.gitignore`: it holds every account's keys and password.
+Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 
 ## 🚧 Not yet
 
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
-- **The reference PDS** as a second engine, for accounts that must behave exactly like bsky.social's, and for atproto spaces once their beta lands.
+- **The reference PDS** as a second engine, for accounts that must behave exactly like bsky.social's, and for testing spaces between two implementations.
 - **Node's own DNS.** `_atproto` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 

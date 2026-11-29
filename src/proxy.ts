@@ -1,0 +1,390 @@
+import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes
+} from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse
+} from "node:http";
+import { connect, type Socket } from "node:net";
+import { buffer } from "node:stream/consumers";
+import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
+import forge from "node-forge";
+import * as v from "valibot";
+import { WebSocketServer, type WebSocket } from "ws";
+import { DOH_HOSTS, JETSTREAM_HOSTS } from "./hosts";
+import type { Terrarium } from "./terrarium";
+
+/**
+ * An HTTP proxy for browsers, so someone on the LAN can use the sandbox from a real browser rather than one Playwright drives: a PDS's sign-in page at `https://<name>.terrarium.test`, an app mounted at `.internal`, Jetstream at Bluesky's own addresses. A browser can't resolve those names or trust a certificate for them, but one told to use this proxy never resolves them, and `terrarium browser` starts Chrome trusting this proxy's certificates in a profile of its own.
+ *
+ * What the sandbox answers is decrypted with a certificate made for that host, signed by a certificate authority Terrarium makes once and keeps, and handed to the sandbox. Everything else is tunnelled to where it was going, untouched.
+ */
+
+export interface ProxyOptions {
+  readonly host: string;
+  readonly port: number;
+  /** Where to keep the certificate authority, so a browser that trusts it keeps trusting it after a restart. A new one each time when left out. */
+  readonly file?: string | undefined;
+  /** Take a WebSocket opened to Jetstream. */
+  readonly upgrade: (url: URL, socket: WebSocket) => void;
+}
+
+export interface Proxy {
+  readonly url: string;
+  /** The SHA-256 hashes (base64) of the authority's public key and the key every host's certificate shares: what Chrome's `--ignore-certificate-errors-spki-list` takes. */
+  readonly spki: readonly string[];
+  /** The authority's certificate, PEM, for anyone who'd rather install it than use `terrarium browser`. */
+  readonly ca: string;
+  close(): Promise<void>;
+}
+
+const authoritySchema = v.object({
+  caKey: v.string(),
+  caCert: v.string(),
+  hostKey: v.string()
+});
+
+type Authority = v.InferOutput<typeof authoritySchema>;
+
+const newKeyPair = (): { privateKey: string; publicKey: string } =>
+  generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" }
+  });
+
+/** A positive serial number, as certificates need. */
+const serial = (): string =>
+  randomBytes(16)
+    .toString("hex")
+    .replace(/^[89a-f]/u, "7");
+
+const DAY = 24 * 60 * 60 * 1000;
+
+const newAuthority = (): Authority => {
+  const ca = newKeyPair();
+  const cert = forge.pki.createCertificate();
+  const name = [
+    { name: "commonName", value: "Terrarium sandbox" },
+    { name: "organizationName", value: "Terrarium" }
+  ];
+
+  cert.publicKey = forge.pki.publicKeyFromPem(ca.publicKey);
+  cert.serialNumber = serial();
+  cert.validity.notBefore = new Date(Date.now() - DAY);
+  cert.validity.notAfter = new Date(Date.now() + 10 * 365 * DAY);
+  cert.setSubject(name);
+  cert.setIssuer(name);
+  cert.setExtensions([
+    { name: "basicConstraints", cA: true, critical: true },
+    { name: "keyUsage", keyCertSign: true, cRLSign: true, critical: true },
+    { name: "subjectKeyIdentifier" }
+  ]);
+  cert.sign(
+    forge.pki.privateKeyFromPem(ca.privateKey),
+    forge.md.sha256.create()
+  );
+
+  return {
+    caKey: ca.privateKey,
+    caCert: forge.pki.certificateToPem(cert),
+    hostKey: newKeyPair().privateKey
+  };
+};
+
+const loadAuthority = async (file: string | undefined): Promise<Authority> => {
+  const saved =
+    file === undefined
+      ? undefined
+      : await readFile(file, "utf8").catch(() => undefined);
+
+  if (saved !== undefined) {
+    return v.parse(authoritySchema, JSON.parse(saved));
+  }
+
+  const authority = newAuthority();
+
+  if (file !== undefined) {
+    await writeFile(`${file}.tmp`, JSON.stringify(authority, null, 2));
+    await rename(`${file}.tmp`, file);
+  }
+
+  return authority;
+};
+
+/** A certificate for one host, signed by the authority. */
+const certificateFor = (authority: Authority, hostname: string): string => {
+  const ca = forge.pki.certificateFromPem(authority.caCert);
+  const cert = forge.pki.createCertificate();
+  const isIp = /^[\d.]+$/u.test(hostname) || hostname.includes(":");
+
+  cert.publicKey = forge.pki.setRsaPublicKey(
+    forge.pki.privateKeyFromPem(authority.hostKey).n,
+    forge.pki.privateKeyFromPem(authority.hostKey).e
+  );
+  cert.serialNumber = serial();
+  cert.validity.notBefore = new Date(Date.now() - DAY);
+  // Browsers refuse a server certificate that lasts longer than this.
+  cert.validity.notAfter = new Date(Date.now() + 397 * DAY);
+  cert.setSubject([{ name: "commonName", value: hostname }]);
+  cert.setIssuer(ca.subject.attributes);
+  cert.setExtensions([
+    { name: "basicConstraints", cA: false },
+    { name: "keyUsage", digitalSignature: true, keyEncipherment: true },
+    { name: "extKeyUsage", serverAuth: true },
+    {
+      name: "subjectAltName",
+      altNames: [
+        isIp ? { type: 7, ip: hostname } : { type: 2, value: hostname }
+      ]
+    },
+    {
+      name: "authorityKeyIdentifier",
+      keyIdentifier: ca.generateSubjectKeyIdentifier().getBytes()
+    }
+  ]);
+  cert.sign(
+    forge.pki.privateKeyFromPem(authority.caKey),
+    forge.md.sha256.create()
+  );
+
+  return forge.pki.certificateToPem(cert);
+};
+
+const spkiHash = (pem: string): string =>
+  createHash("sha256")
+    .update(createPublicKey(pem).export({ type: "spki", format: "der" }))
+    .digest("base64");
+
+/** Headers that describe one hop, not the request. */
+const HOP_BY_HOP = [
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "proxy-authorization",
+  "transfer-encoding",
+  "upgrade"
+];
+
+const toRequest = async (
+  incoming: IncomingMessage,
+  url: string
+): Promise<Request> => {
+  const headers = new Headers();
+
+  for (const [name, value] of Object.entries(incoming.headers)) {
+    if (HOP_BY_HOP.includes(name)) {
+      continue;
+    }
+
+    for (const each of [value ?? []].flat()) {
+      headers.append(name, each);
+    }
+  }
+
+  const hasBody = incoming.method !== "GET" && incoming.method !== "HEAD";
+
+  return new Request(url, {
+    method: incoming.method ?? "GET",
+    headers,
+    redirect: "manual",
+    ...(hasBody && { body: await buffer(incoming) })
+  });
+};
+
+const send = async (
+  outgoing: ServerResponse,
+  response: Response
+): Promise<void> => {
+  const headers = new Headers(response.headers);
+  const body = Buffer.from(await response.arrayBuffer());
+
+  // The body here is already decoded, and its length is what it is now.
+  headers.delete("content-encoding");
+  headers.delete("transfer-encoding");
+  headers.set("content-length", String(body.length));
+  outgoing.writeHead(response.status, [...headers].flat());
+  outgoing.end(body);
+};
+
+/** Send a request the sandbox doesn't own where it was going, as a proxy does. */
+const upstream = async (request: Request): Promise<Response> => {
+  try {
+    return await fetch(request);
+  } catch (error) {
+    return new Response(
+      `Terrarium's proxy couldn't reach ${new URL(request.url).origin} (${String(error)}).`,
+      { status: 502 }
+    );
+  }
+};
+
+export const startProxy = async (
+  terrarium: Terrarium,
+  { host, port, file, upgrade }: ProxyOptions
+): Promise<Proxy> => {
+  const authority = await loadAuthority(file);
+  const contexts = new Map<string, SecureContext>();
+  /** The host each decrypted connection was opened to, since a request on it names only its path. */
+  const targets = new WeakMap<object, string>();
+  const sockets = new WebSocketServer({ noServer: true });
+
+  const contextFor = (hostname: string): SecureContext => {
+    const found = contexts.get(hostname);
+
+    if (found) {
+      return found;
+    }
+
+    const context = createSecureContext({
+      key: authority.hostKey,
+      cert: `${certificateFor(authority, hostname)}${authority.caCert}`
+    });
+
+    contexts.set(hostname, context);
+
+    return context;
+  };
+
+  /** Whether the sandbox answers anything at this host, so the proxy has to see inside its connections. A DNS-over-HTTPS service or a real domain an account holds as its handle is the sandbox's for some requests only, and the rest go on where they were going. */
+  const intercepts = (hostname: string): boolean =>
+    terrarium.owns(`https://${hostname}/`) ||
+    DOH_HOSTS.has(hostname) ||
+    terrarium.accounts().some(({ handle }) => handle === hostname);
+
+  const answer = async (request: Request): Promise<Response> =>
+    terrarium.owns(request.url) ? terrarium.fetch(request) : upstream(request);
+
+  /** Answer one request, or hang up if that fails, as a proxy does. */
+  const respond = async (
+    outgoing: ServerResponse,
+    make: () => Promise<Response>
+  ): Promise<void> => {
+    try {
+      await send(outgoing, await make());
+    } catch {
+      outgoing.destroy();
+    }
+  };
+
+  /** Requests inside the connections the proxy decrypts. */
+  const inner = createServer((incoming, outgoing) => {
+    const target = targets.get(incoming.socket) ?? "";
+
+    void respond(outgoing, async () =>
+      answer(
+        await toRequest(incoming, `https://${target}${incoming.url ?? "/"}`)
+      )
+    );
+  });
+
+  inner.on("upgrade", (incoming, socket, head) => {
+    const target = targets.get(incoming.socket) ?? "";
+    const url = new URL(`wss://${target}${incoming.url ?? "/"}`);
+
+    if (!JETSTREAM_HOSTS.has(url.hostname)) {
+      socket.destroy();
+
+      return;
+    }
+
+    sockets.handleUpgrade(incoming, socket, head, (ws) => {
+      upgrade(url, ws);
+    });
+  });
+
+  const outer = createServer((incoming, outgoing) => {
+    const path = incoming.url ?? "/";
+
+    void respond(outgoing, async () => {
+      // Asked for directly rather than as a proxy: the authority's certificate, for installing.
+      if (path.startsWith("/")) {
+        return path === "/ca.pem"
+          ? new Response(authority.caCert, {
+              headers: { "content-type": "application/x-pem-file" }
+            })
+          : new Response(
+              "Terrarium's proxy for browsers. Start Chrome with `terrarium browser`, or install /ca.pem and use this as your HTTP and HTTPS proxy.",
+              { headers: { "content-type": "text/plain" } }
+            );
+      }
+
+      // A plain http:// request, in the absolute form proxies are sent.
+      return answer(await toRequest(incoming, path));
+    });
+  });
+
+  outer.on("connect", (incoming: IncomingMessage, socket: Socket, head) => {
+    const { hostname, port: targetPort } = new URL(
+      `https://${incoming.url ?? ""}`
+    );
+
+    socket.on("error", () => {
+      socket.destroy();
+    });
+
+    if (!intercepts(hostname)) {
+      const tunnel = connect(Number(targetPort || 443), hostname, () => {
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        tunnel.write(head);
+        tunnel.pipe(socket);
+        socket.pipe(tunnel);
+      });
+
+      tunnel.on("error", () => {
+        socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      });
+
+      return;
+    }
+
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+
+    if (head.length > 0) {
+      socket.unshift(head);
+    }
+
+    const tls = new TLSSocket(socket, {
+      isServer: true,
+      secureContext: contextFor(hostname),
+      ALPNProtocols: ["http/1.1"]
+    });
+
+    tls.on("error", () => {
+      tls.destroy();
+    });
+    targets.set(
+      tls,
+      targetPort === "" ? hostname : `${hostname}:${targetPort}`
+    );
+    inner.emit("connection", tls);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    outer.once("error", reject);
+    outer.listen(port, host, resolve);
+  });
+
+  return {
+    url: `http://${host}:${String(port)}`,
+    spki: [spkiHash(authority.caCert), spkiHash(authority.hostKey)],
+    ca: authority.caCert,
+    close: async () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets.clients) {
+          socket.terminate();
+        }
+
+        inner.closeAllConnections();
+        outer.closeAllConnections();
+        outer.close(() => {
+          resolve();
+        });
+      })
+  };
+};

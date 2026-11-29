@@ -1,4 +1,6 @@
 import * as v from "valibot";
+import type { Apps } from "./apps";
+import type { Proxy } from "./proxy";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -11,8 +13,16 @@ import type { Terrarium } from "./terrarium";
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
+ * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
+ * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
  * - `GET /health`
  */
+
+/** What a running server adds to the sandbox, for the control API to manage. */
+export interface ControlOptions {
+  readonly apps?: Apps;
+  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca">;
+}
 
 const newAccountSchema = v.object({
   name: v.string(),
@@ -131,7 +141,7 @@ const proxy = async (
 };
 
 export const control =
-  (terrarium: Terrarium) =>
+  (terrarium: Terrarium, { apps, proxy: browsers }: ControlOptions = {}) =>
   async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     const [, area, name, sub] = pathname.split("/");
@@ -152,6 +162,28 @@ export const control =
 
       if (area === "_proxy") {
         return await proxy(terrarium, request);
+      }
+
+      if (area === "proxy" && browsers) {
+        return json({
+          port: Number(new URL(browsers.url).port),
+          spki: browsers.spki,
+          ca: browsers.ca
+        });
+      }
+
+      if (area === "apps" && apps) {
+        if (request.method === "POST") {
+          return json(await apps.add(await request.json()), 201);
+        }
+
+        if (request.method === "DELETE" && name !== undefined) {
+          return (await apps.remove(name))
+            ? json({ removed: name })
+            : problem(`There's no app at ${name}.`, 404);
+        }
+
+        return json(apps.list());
       }
 
       if (area !== "accounts") {

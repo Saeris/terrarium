@@ -18,6 +18,7 @@ import {
 import { intro, log, outro, spinner } from "@clack/prompts";
 import * as v from "valibot";
 import manifest from "../package.json" with { type: "json" };
+import { openBrowser } from "./browser";
 import { loadConfig, provision, type TerrariumConfig } from "./config";
 import { run } from "./run";
 import { DEFAULT_CONTROL_PORT, startServer } from "./server";
@@ -166,6 +167,51 @@ const app = command(
       url
     )
   ),
+  command(
+    name("apps"),
+    description(
+      "Apps running elsewhere on the LAN, such as a dev server on someone's laptop, that the sandbox has put at .internal hosts"
+    ),
+    url,
+    command(
+      name("add"),
+      description(
+        "Put an app inside the sandbox: every PDS, and every browser using the sandbox's proxy, reaches <host> (such as myapp.internal) at <address> (such as http://192.168.1.20:5173)"
+      ),
+      argument(name("host"), schema(v.string())),
+      argument(name("address"), schema(v.string())),
+      url
+    ),
+    command(
+      name("remove"),
+      description("Take an app out of the sandbox"),
+      argument(name("host"), schema(v.string())),
+      url
+    )
+  ),
+  command(
+    name("browser"),
+    description(
+      "Open Chrome (or Edge, Brave, Chromium) on the sandbox at --url, which can be on another machine: through its proxy, trusting its certificates, in a profile of its own"
+    ),
+    argument(name("page"), schema(v.optional(v.string()))),
+    option(
+      name("chrome"),
+      description(
+        "The browser to start (default the first Chrome, Edge, Brave or Chromium found)"
+      ),
+      schema(v.optional(v.string())),
+      env("CHROME_PATH")
+    ),
+    option(
+      name("profile"),
+      description(
+        "Its profile directory, kept between launches (default one per sandbox in the system's temporary directory)"
+      ),
+      schema(v.optional(v.string()))
+    ),
+    url
+  ),
   command(name("health"), description("Check the sandbox is up"), url)
 );
 
@@ -246,7 +292,7 @@ const start = async (flags: Flags): Promise<void> => {
   if (human) {
     progress?.stop(`Sandbox running, ${String(accounts.length)} accounts`);
     log.info(
-      `Control API  ${server.url}\nPLC          ${server.terrarium.plcUrl}  (local: ${server.plcUrl})\nJetstream    ${server.terrarium.jetstreamUrl}  (local: ${server.jetstreamUrl})`
+      `Control API  ${server.url}\nPLC          ${server.terrarium.plcUrl}  (local: ${server.plcUrl})\nJetstream    ${server.terrarium.jetstreamUrl}  (local: ${server.jetstreamUrl})\nProxy        ${server.proxy.url}  (for browsers: terrarium browser --url ${server.url})`
     );
 
     for (const account of accounts) {
@@ -263,6 +309,7 @@ const start = async (flags: Flags): Promise<void> => {
         plc: server.terrarium.plcUrl,
         jetstream: server.terrarium.jetstreamUrl,
         local: { plc: server.plcUrl, jetstream: server.jetstreamUrl },
+        proxy: server.proxy.url,
         dir,
         accounts
       })
@@ -351,6 +398,33 @@ if (!result.ok) {
       await call(result.model.url, `${result.route}/${result.model.name}`, {
         method: "POST"
       });
+      break;
+    }
+    case "/apps": {
+      await call(result.model.url, "/apps");
+      break;
+    }
+    case "/apps/add": {
+      const { url: base, host: appHost, address } = result.model;
+
+      await call(base, "/apps", {
+        method: "POST",
+        body: JSON.stringify({ host: appHost, url: address })
+      });
+      break;
+    }
+    case "/apps/remove": {
+      await call(result.model.url, `/apps/${result.model.host}`, {
+        method: "DELETE"
+      });
+      break;
+    }
+    case "/browser": {
+      const { url: control, chrome, profile, page } = result.model;
+
+      console.log(
+        JSON.stringify(await openBrowser({ control, chrome, profile, page }))
+      );
       break;
     }
     case "/health": {

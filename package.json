@@ -75,6 +75,7 @@
     "@getcirrus/space-conformance": "0.1.0",
     "@saeris/configs": "^1.6.1",
     "@types/node": "^26.6.6",
+    "@types/node-forge": "^1.3.14",
     "@types/ws": "^8.18.2",
     "@varlock/bumpy": "^1.19.0",
     "@vitest/coverage-v8": "catalog:",
@@ -104,6 +105,7 @@
     "@clack/prompts": "1.9.0",
     "bcryptjs": "^3.0.3",
     "miniflare": "5.20261104.0-beta",
+    "node-forge": "1.4.4",
     "valibot": "^1.5.0",
     "ws": "^8.23.0"
   },

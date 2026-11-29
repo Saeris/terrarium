@@ -34,9 +34,6 @@ export interface Interception {
 
 const ACTIVE = Symbol.for("@saeris/terrarium/intercept");
 
-const outside = (url: URL): boolean =>
-  !isSandboxAddress(url) && !isLoopback(url.hostname);
-
 /** The part of an unhandled WebSocket frame that says where it was going. */
 const socketFrameSchema = v.object({
   connection: v.object({ client: v.object({ url: v.instance(URL) }) })
@@ -56,6 +53,13 @@ export const intercept = async ({
 
   Reflect.set(globalThis, ACTIVE, true);
 
+  const sandbox = new URL(control);
+  /** Anywhere but the sandbox and this machine. The sandbox may be on another machine on the LAN, so its own host isn't outside. */
+  const outside = (url: URL): boolean =>
+    !isSandboxAddress(url) &&
+    !isLoopback(url.hostname) &&
+    url.hostname !== sandbox.hostname;
+
   try {
     const healthy = await fetch(`${control}/health`).catch((error: unknown) => {
       throw new Error(
@@ -63,10 +67,16 @@ export const intercept = async ({
         { cause: error }
       );
     });
-    const { local } = v.parse(
+    const reported = v.parse(
       v.object({ local: v.object({ jetstream: v.string() }) }),
       await healthy.json()
-    );
+    ).local.jetstream;
+    // At the host this process reached the sandbox by: one it reports for itself may be an address only it can use, such as 0.0.0.0.
+    const jetstreamUrl = new URL(reported);
+
+    jetstreamUrl.hostname = sandbox.hostname;
+
+    const local = { jetstream: jetstreamUrl.href };
 
     const forward = async (request: Request): Promise<Response> => {
       const headers = new Headers(request.headers);

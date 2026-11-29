@@ -1,0 +1,397 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  createServer as createHttpServer,
+  request,
+  type IncomingHttpHeaders,
+  type Server as HttpServer
+} from "node:http";
+import { request as httpsRequest } from "node:https";
+import { createServer as createTcpServer, type Socket } from "node:net";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { connect as tlsConnect } from "node:tls";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { chromium } from "playwright-core";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { WebSocket } from "ws";
+import { chromeFlags } from "../browser";
+import { startServer, type Server } from "../server";
+import type { Account } from "../terrarium";
+
+/**
+ * A hackathon on a LAN: one machine runs the sandbox, and everyone else develops against it from their own laptops. Their browsers reach PDS sign-in pages through the sandbox's proxy, trusting only the authority Terrarium made; their apps' dev servers reach the sandbox by its LAN address; and their apps, running on their own laptops, are put inside the sandbox so every PDS can reach them, as OAuth sign-ins, managing apps and syncers need.
+ */
+
+const REGISTER = fileURLToPath(
+  new URL("../../dist/register.mjs", import.meta.url)
+);
+const NOTE = "dev.terrarium.test.note";
+const JETSTREAM = "jetstream2.us-east.bsky.network";
+
+/** An address this machine has on a network, as another laptop would reach it by. */
+const lanAddress = Object.values(networkInterfaces())
+  .flat()
+  .find(
+    (address) =>
+      address?.family === "IPv4" &&
+      !address.internal &&
+      !address.address.startsWith("169.254.")
+  )?.address;
+
+interface Answer {
+  readonly status: number;
+  readonly headers: IncomingHttpHeaders;
+  readonly body: string;
+}
+
+/** A tunnel through the proxy to a host, as a browser opens one with CONNECT. */
+const tunnel = async (proxy: string, target: string): Promise<Socket> =>
+  new Promise((resolve, reject) => {
+    const opening = request(proxy, { method: "CONNECT", path: target });
+
+    opening.on("connect", (response, socket) => {
+      if (response.statusCode === 200) {
+        resolve(socket);
+      } else {
+        reject(new Error(`CONNECT ${target}: ${String(response.statusCode)}`));
+      }
+    });
+    opening.on("error", reject);
+    opening.end();
+  });
+
+/** An HTTPS request through the proxy, trusting only `ca`, as a browser started by `terrarium browser` does. */
+const viaProxy = async (
+  proxy: string,
+  ca: string,
+  url: string
+): Promise<Answer> => {
+  const { hostname, pathname, search } = new URL(url);
+  const socket = await tunnel(proxy, `${hostname}:443`);
+
+  return new Promise((resolve, reject) => {
+    const asking = httpsRequest(
+      {
+        host: hostname,
+        path: `${pathname}${search}`,
+        createConnection: () => tlsConnect({ socket, servername: hostname, ca })
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+      }
+    );
+
+    asking.on("error", reject);
+    asking.end();
+  });
+};
+
+const listen = async (server: HttpServer): Promise<string> =>
+  new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+
+      resolve(
+        `http://127.0.0.1:${String(typeof address === "object" && address ? address.port : 0)}`
+      );
+    });
+  });
+
+describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
+  let dir: string;
+  let server: Server;
+  let alice: Account;
+  let control: string;
+  /** A team's app, running on "their laptop": here, a port on this machine. */
+  let app: HttpServer;
+  let appUrl: string;
+  const seen: {
+    url: string;
+    host: string | undefined;
+    proto: string | undefined;
+  }[] = [];
+
+  const write = async (text: string): Promise<void> => {
+    await server.terrarium.seed("alice", [
+      {
+        collection: NOTE,
+        record: { text, createdAt: new Date().toISOString() }
+      }
+    ]);
+  };
+
+  beforeAll(async () => {
+    if (!existsSync(REGISTER)) {
+      throw new Error(
+        `${REGISTER} is missing: build with \`vp pack\` before testing the preload.`
+      );
+    }
+
+    dir = await mkdtemp(join(tmpdir(), "terrarium-lan-"));
+    // Every address this machine has, as a sandbox for a room full of laptops would.
+    server = await startServer({
+      dir,
+      host: "0.0.0.0",
+      port: 24_580,
+      ports: { plc: 24_582, jetstream: 24_584, pds: 24_600, proxy: 24_586 }
+    });
+    control = `http://${lanAddress ?? ""}:24580`;
+    alice = await server.terrarium.createAccount({ name: "alice" });
+    app = createHttpServer((incoming, outgoing) => {
+      seen.push({
+        url: incoming.url ?? "",
+        host: incoming.headers["x-forwarded-host"]?.toString(),
+        proto: incoming.headers["x-forwarded-proto"]?.toString()
+      });
+      outgoing.writeHead(200, { "content-type": "application/json" });
+      outgoing.end(
+        JSON.stringify({
+          client_id: "https://team.internal/client-metadata.json"
+        })
+      );
+    });
+    appUrl = await listen(app);
+  }, 120_000);
+
+  afterAll(async () => {
+    await new Promise((resolve) => {
+      app.close(resolve);
+    });
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("lets a browser reach an account's PDS through its proxy, trusting only the authority it made", async () => {
+    const proxy = `http://${lanAddress ?? ""}:24586`;
+    const described = await viaProxy(
+      proxy,
+      server.proxy.ca,
+      `${alice.endpoint}/xrpc/com.atproto.server.describeServer`
+    );
+
+    expect(described.status).toBe(200);
+    expect(JSON.parse(described.body)).toMatchObject({
+      did: expect.stringMatching(/^did:/u)
+    });
+
+    // Without the authority, the certificate is no good: the trust is Terrarium's own, not something a browser already had.
+    await expect(
+      viaProxy(
+        proxy,
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+        `${alice.endpoint}/xrpc/com.atproto.server.describeServer`
+      )
+    ).rejects.toThrow();
+  });
+
+  it("is trusted by a Chrome started as `terrarium browser` starts it, with nothing installed", async () => {
+    const proxy = `http://${lanAddress ?? ""}:24586`;
+    const visit = async (flags: string[]): Promise<unknown> => {
+      const profile = await mkdtemp(join(tmpdir(), "terrarium-chrome-"));
+      const context = await chromium.launchPersistentContext(profile, {
+        args: flags
+      });
+
+      try {
+        const page = await context.newPage();
+        const response = await page.goto(
+          `${alice.endpoint}/xrpc/com.atproto.server.describeServer`
+        );
+
+        return await response?.json();
+      } finally {
+        await context.close();
+        // Windows can hold a closed Chrome's profile a moment longer; a profile left in the temporary directory proves nothing either way.
+        await rm(profile, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 200
+        }).catch(() => undefined);
+      }
+    };
+
+    await expect(
+      visit(chromeFlags(proxy, server.proxy.spki))
+    ).resolves.toMatchObject({ did: expect.stringMatching(/^did:/u) });
+    // On the proxy but without the trust, Chrome refuses the certificate, as it would any made up for a host.
+    await expect(visit([`--proxy-server=${proxy}`])).rejects.toThrow(
+      /ERR_CERT/u
+    );
+  }, 60_000);
+
+  it("tells the browser launcher how to trust it, from the control API", async () => {
+    const answer = (await (await fetch(`${control}/proxy`)).json()) as {
+      port: number;
+      spki: string[];
+    };
+
+    expect(answer.port).toBe(24_586);
+    expect(answer.spki).toHaveLength(2);
+  });
+
+  it("passes everything it doesn't answer through untouched", async () => {
+    // Something else on the network: whatever goes into the tunnel comes back out of it as it was, not decrypted and re-signed.
+    const echo = createTcpServer((socket) => socket.pipe(socket));
+    const port = await new Promise<number>((resolve) => {
+      echo.listen(0, "127.0.0.1", () => {
+        const address = echo.address();
+
+        resolve(typeof address === "object" && address ? address.port : 0);
+      });
+    });
+    const socket = await tunnel(
+      `http://${lanAddress ?? ""}:24586`,
+      `127.0.0.1:${String(port)}`
+    );
+    const echoed = await new Promise<string>((resolve) => {
+      socket.once("data", (data: Buffer) => resolve(data.toString("utf8")));
+      socket.write("not TLS at all");
+    });
+
+    socket.destroy();
+    echo.close();
+    expect(echoed).toBe("not TLS at all");
+  });
+
+  it("carries Jetstream to a browser at Bluesky's own address", async () => {
+    const socket = await tunnel(
+      `http://${lanAddress ?? ""}:24586`,
+      `${JETSTREAM}:443`
+    );
+    const heard = new Promise<string>((resolve, reject) => {
+      const subscriber = new WebSocket(
+        `wss://${JETSTREAM}/subscribe?wantedDids=${alice.did}`,
+        {
+          createConnection: () =>
+            tlsConnect({ socket, servername: JETSTREAM, ca: server.proxy.ca })
+        }
+      );
+
+      subscriber.on("open", () => {
+        void write("heard through the proxy");
+      });
+      subscriber.on("message", (data: Buffer) => {
+        const event = JSON.parse(data.toString("utf8")) as {
+          commit?: { record?: { text?: string } };
+        };
+
+        if (event.commit?.record?.text === "heard through the proxy") {
+          subscriber.close();
+          resolve(event.commit.record.text);
+        }
+      });
+      subscriber.on("error", reject);
+    });
+
+    await expect(heard).resolves.toBe("heard through the proxy");
+  }, 30_000);
+
+  it("puts a team's app inside the sandbox, where every PDS and every browser on the proxy reach it", async () => {
+    const added = await fetch(`${control}/apps`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ host: "team.internal", url: `${appUrl}/` })
+    });
+
+    expect(added.status).toBe(201);
+
+    // As a PDS fetches an OAuth client's metadata.
+    const fromPds = await server.terrarium.fetch(
+      new Request("https://team.internal/client-metadata.json")
+    );
+    // As a browser on the proxy follows a redirect back to the app.
+    const fromBrowser = await viaProxy(
+      `http://${lanAddress ?? ""}:24586`,
+      server.proxy.ca,
+      "https://team.internal/callback?code=abc"
+    );
+
+    expect(fromPds.status).toBe(200);
+    expect(fromBrowser.status).toBe(200);
+    expect(seen).toEqual([
+      { url: "/client-metadata.json", host: "team.internal", proto: "https" },
+      { url: "/callback?code=abc", host: "team.internal", proto: "https" }
+    ]);
+    // Kept with the sandbox, so a restart doesn't drop every team's app.
+    expect(JSON.parse(await readFile(join(dir, "apps.json"), "utf8"))).toEqual([
+      { host: "team.internal", url: appUrl }
+    ]);
+  });
+
+  it("won't put an app at a host that could exist outside the sandbox", async () => {
+    const refused = await fetch(`${control}/apps`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ host: "example.com", url: appUrl })
+    });
+
+    expect(refused.status).toBe(400);
+  });
+
+  it("lets a dev server on another laptop reach it by its LAN address, kept off the network", async () => {
+    const script = join(dir, "app.mjs");
+
+    await writeFile(
+      script,
+      `
+const did = process.argv[2];
+const document = await (await fetch("https://plc.directory/" + did)).json();
+console.log(JSON.stringify({ pds: document.service[0].serviceEndpoint }));
+const socket = new WebSocket("wss://${JETSTREAM}/subscribe?wantedDids=" + did);
+socket.addEventListener("open", () => console.log(JSON.stringify({ listening: true })));
+socket.addEventListener("message", (event) => {
+  if (JSON.parse(String(event.data)).commit?.record?.text === "heard on the LAN") {
+    console.log(JSON.stringify({ heard: true }));
+    process.exit(0);
+  }
+});
+`
+    );
+
+    const child = spawn(
+      process.execPath,
+      ["--import", pathToFileURL(REGISTER).href, script, alice.did],
+      {
+        env: {
+          ...process.env,
+          TERRARIUM_URL: control,
+          TERRARIUM_UNOWNED: "refuse"
+        }
+      }
+    );
+    const lines: unknown[] = [];
+    let stderr = "";
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    for await (const line of createInterface({ input: child.stdout })) {
+      const message = JSON.parse(line) as { listening?: boolean };
+
+      lines.push(message);
+
+      if (message.listening) {
+        await write("heard on the LAN");
+      }
+    }
+
+    expect({ lines, stderr }).toEqual({
+      lines: [{ pds: alice.endpoint }, { listening: true }, { heard: true }],
+      stderr: ""
+    });
+  }, 60_000);
+});
