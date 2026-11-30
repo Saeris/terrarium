@@ -1,5 +1,0 @@
----
-"@saeris/terrarium": minor
----
-
-The reference PDS as a second engine. `createAccount({ name, engine: "reference" })` (or `terrarium accounts create bob --engine reference`, or `engine` in the Vite plugin's accounts) puts an account on `@atproto/pds` at the 2026-11-24 spaces alpha, an optional peer dependency: the code bsky.social runs, for apps that must behave exactly as they would there, and for testing spaces between two implementations. Its accounts share `https://reference.terrarium.test`, with handles under `.reference.test`. It runs in a process of its own, preloaded to reach the sandbox at the network's addresses and to refuse anything else, in-process sandboxes and `terrarium start` alike. Cirrus's conformance suite passes against it but for one check its alpha answers differently: a `deleteRecord` in a missing space answers 200, not `SpaceNotFound`. On Windows it keeps each account under its DID with underscores for colons, which Windows won't have in a file name. `TERRARIUM_REFERENCE_LOG=<level>` shows its logs.
