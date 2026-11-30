@@ -168,6 +168,7 @@ describe("terrarium behind Mock Service Worker", () => {
       (event["commit"] as { record?: { text?: string } } | undefined)?.record
         ?.text !== "on the stream"
     ) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- a stream's events are read one after another.
       event = await feed.next();
     }
 

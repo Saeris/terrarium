@@ -141,6 +141,7 @@ const follow = async (
     }
 
     const keep = response.status === 307 || response.status === 308;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each hop follows the response before it.
     const body = keep ? await request.clone().arrayBuffer() : undefined;
 
     request = new Request(new URL(location, request.url), {
@@ -149,9 +150,10 @@ const follow = async (
       redirect: "manual",
       ...(body !== undefined && body.byteLength > 0 && { body })
     });
-    response = terrarium.owns(request.url)
-      ? await terrarium.fetch(request)
-      : await fetch(request);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each hop follows the response before it.
+    response = await (terrarium.owns(request.url)
+      ? terrarium.fetch(request)
+      : fetch(request));
   }
 
   return response;
