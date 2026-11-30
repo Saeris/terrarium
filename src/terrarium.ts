@@ -236,13 +236,15 @@ export interface Seeded {
   readonly cid: string;
 }
 
-/** A lexicon, as its JSON file has it: `{ lexicon: 1, id, defs }`. */
+/** A lexicon, as its JSON file has it: `{ lexicon: 1, id, defs }`. Typed as loosely as what comes to hand: a JSON import, where `lexicon` is a number, or a lexicon library's own type, which may be an interface. It's checked when it's published. */
 export interface LexiconDocument {
-  readonly lexicon: 1;
+  /** The lexicon language's version, which is 1. */
+  readonly lexicon: number;
   /** Its NSID, such as `com.example.room`. */
   readonly id: string;
+  readonly revision?: number | undefined;
+  readonly description?: string | undefined;
   readonly defs: Readonly<Record<string, unknown>>;
-  readonly [key: string]: unknown;
 }
 
 export interface Terrarium {
