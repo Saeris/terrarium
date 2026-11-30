@@ -51,6 +51,9 @@ export const serve = async (
     })();
   });
 
+  // A connection left idle is its client's to close. Node closes one itself after 6 seconds by default, and when this process is busy as that time runs out, it closes connections that already have a request waiting in them, which the operating system answers by resetting the connection: the request is lost, and a client can't safely send a POST again. Only the client knows whether it's about to send, so only it can close one without that race.
+  server.keepAliveTimeout = 0;
+
   if (sockets) {
     server.on("upgrade", (incoming, stream, head) => {
       sockets.handleUpgrade(incoming, stream, head, (socket) => {
