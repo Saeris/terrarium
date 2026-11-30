@@ -1,0 +1,64 @@
+import type * as ChildProcesses from "node:child_process";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { openBrowser } from "../browser";
+
+/**
+ * `terrarium browser` starts a browser that sends everything through the sandbox's proxy and accepts the certificates it makes. That has to be an empty, anonymous profile. Edge signs a new profile in to the Microsoft account Windows is signed in with, by itself, and syncs the person's settings, startup pages and site permissions into it, which would put their data in a temporary folder and their account's session in a browser whose certificate checks are relaxed. What stops it is in the switches the browser is started with, so that's what this checks: whether Edge honours them is checked by hand, as no browser runs here.
+ */
+
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<typeof ChildProcesses>()),
+  spawn: vi.fn<() => { unref: () => void }>(() => ({ unref: () => undefined }))
+}));
+
+describe("the browser `terrarium browser` starts", () => {
+  let sandbox: Server;
+  let profile: string;
+  let args: readonly string[];
+
+  beforeAll(async () => {
+    // Only the control API's answer about its proxy matters here.
+    sandbox = createServer((_, outgoing) => {
+      outgoing.writeHead(200, { "content-type": "application/json" });
+      outgoing.end(JSON.stringify({ port: 2586, spki: ["key"] }));
+    });
+    await new Promise<void>((resolve) => {
+      sandbox.listen(0, "127.0.0.1", resolve);
+    });
+    profile = await mkdtemp(join(tmpdir(), "terrarium-browser-test-"));
+    await openBrowser({
+      control: `http://127.0.0.1:${String((sandbox.address() as AddressInfo).port)}`,
+      // Any file that exists: nothing is started.
+      chrome: process.execPath,
+      profile
+    });
+    args = vi.mocked(spawn).mock.calls[0]?.[1] ?? [];
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve) => {
+      sandbox.close(resolve);
+    });
+    await rm(profile, { recursive: true, force: true });
+  });
+
+  it("is signed in to no one: Edge doesn't sign its new profile in to the person's account", () => {
+    // Chromium keeps only the last of a repeated switch, so another --disable-features after this one would turn Edge's sign-in back on.
+    const disabled = args
+      .findLast((arg) => arg.startsWith("--disable-features="))
+      ?.slice("--disable-features=".length)
+      .split(",");
+
+    expect(disabled).toContain("msImplicitSignin");
+  });
+
+  it("syncs nothing into the profile, or out of it, even if someone signs in", () => {
+    expect(args).toContain("--disable-sync");
+  });
+});

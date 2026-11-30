@@ -73,6 +73,14 @@ export const chromeFlags = (
   `--ignore-certificate-errors-spki-list=${spki.join(",")}`
 ];
 
+/**
+ * What keeps the browser's profile out of the person's own account. Edge signs a new profile in to the account Windows is signed in with, by itself, and syncs their settings, startup pages and site permissions into it, so a browser told to trust the proxy's certificates would carry their account's session: `msImplicitSignin` is the feature that does it, which Microsoft documents only as the `ImplicitSignInEnabled` policy. Chrome signs a profile in only when a person signs in to Google in it, and `--disable-sync` keeps that, or any sign-in, from syncing anything. Chromium uses only the last `--disable-features` it's given, so this is the only one.
+ */
+const ANONYMOUS = [
+  "--disable-features=msImplicitSignin",
+  "--disable-sync"
+] as const;
+
 export const openBrowser = async ({
   control,
   chrome,
@@ -122,6 +130,7 @@ export const openBrowser = async ({
     [
       // A profile of its own, which also keeps the sandbox out of the person's everyday one.
       `--user-data-dir=${directory}`,
+      ...ANONYMOUS,
       ...chromeFlags(proxy, spki),
       "--no-first-run",
       "--no-default-browser-check",
