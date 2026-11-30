@@ -287,6 +287,7 @@ export interface Terrarium {
     name: string,
     lexicons: readonly LexiconDocument[]
   ): Promise<Seeded[]>;
+  /** Stop every PDS and let go of every port. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as the README says under "Without an interceptor". */
   dispose(): Promise<void>;
 }
 
@@ -462,9 +463,22 @@ export const createTerrarium = async ({
     });
     socket.addEventListener("close", () => {
       if (!disposed && engines.get(new URL(endpoint).host) === engine) {
-        void follow(engine, endpoint);
+        void refollow(engine, endpoint);
       }
     });
+  };
+
+  /** Follow a PDS's firehose again after it drops. A PDS whose process has stopped can't be followed any more: that mustn't take the process holding the sandbox with it, and nothing else would say so. */
+  const refollow = async (engine: Engine, endpoint: string): Promise<void> => {
+    try {
+      await follow(engine, endpoint);
+    } catch (error) {
+      if (!disposed) {
+        console.error(
+          `Terrarium lost ${endpoint}'s firehose and couldn't reconnect (${error instanceof Error ? error.message : String(error)}), so Jetstream no longer carries its accounts' events.`
+        );
+      }
+    }
   };
 
   const save = async (): Promise<void> => {

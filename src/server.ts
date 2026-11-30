@@ -47,6 +47,7 @@ export interface Server {
   /** Apps running elsewhere on the LAN, put inside the sandbox. */
   readonly apps: Apps;
   readonly terrarium: Terrarium;
+  /** Close every port and dispose of the sandbox. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as `Terrarium.dispose` says. */
   close(): Promise<void>;
 }
 

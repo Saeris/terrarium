@@ -1,0 +1,122 @@
+import { connect, createServer, type Server, type Socket } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { connect as tlsConnect } from "node:tls";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { startProxy, type Proxy } from "../proxy";
+import { createTerrarium, type Terrarium } from "../terrarium";
+
+/**
+ * The proxy for browsers has to close when the sandbox does, whatever the browsers on it have left open. A program that stops the sandbox, `terrarium start` on Ctrl+C or one embedding it, waits for it to close before it goes on: a connection the proxy keeps open keeps that program waiting, for as long as a browser's left open, or forever.
+ */
+
+/** A browser's connection to the proxy, with a tunnel to `target` opened on it. Like a browser's, its side stays open after the proxy's has ended, until it gets round to closing it. */
+const tunnel = async (proxy: Proxy, target: string): Promise<Socket> => {
+  const { hostname, port } = new URL(proxy.url);
+  const socket = connect({
+    host: hostname,
+    port: Number(port),
+    allowHalfOpen: true
+  });
+
+  socket.on("error", () => undefined);
+  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+  await new Promise((resolve) => socket.once("data", resolve));
+  socket.resume();
+
+  return socket;
+};
+
+/** Somewhere outside the sandbox, which does to each connection what it's told to. */
+const elsewhere = async (
+  each: (socket: Socket) => void
+): Promise<{ server: Server; target: string }> => {
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    each(socket);
+  });
+  const port = await new Promise<number>((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+
+      resolve(typeof address === "object" && address ? address.port : 0);
+    });
+  });
+
+  return { server, target: `127.0.0.1:${String(port)}` };
+};
+
+const closes = async (proxy: Proxy): Promise<"closed" | "still open"> =>
+  Promise.race([
+    (async (): Promise<"closed"> => {
+      await proxy.close();
+
+      return "closed";
+    })(),
+    sleep(2000, "still open" as const)
+  ]);
+
+describe("closing the proxy for browsers", () => {
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium();
+  });
+
+  afterAll(async () => {
+    await terrarium.dispose();
+  });
+
+  it("doesn't wait for a browser to close the tunnels it still has open", async () => {
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 26_700,
+      upgrade: () => undefined
+    });
+    const quiet = await elsewhere(() => undefined);
+    // One passed through to somewhere else, and one the sandbox answers in, as a browser has open to the sign-in page it's showing.
+    const passedThrough = await tunnel(proxy, quiet.target);
+    const decrypted = tlsConnect({
+      socket: await tunnel(proxy, "plc.directory:443"),
+      servername: "plc.directory",
+      ca: proxy.ca
+    });
+
+    decrypted.on("error", () => undefined);
+    decrypted.write("GET /_health HTTP/1.1\r\nHost: plc.directory\r\n\r\n");
+    await new Promise((resolve) => decrypted.once("data", resolve));
+
+    try {
+      await expect(closes(proxy)).resolves.toBe("closed");
+    } finally {
+      passedThrough.destroy();
+      decrypted.destroy();
+      quiet.server.close();
+    }
+  });
+
+  // Seen with Edge, which keeps connections of its own open through the proxy to Microsoft's services: some sit idle until the far end hangs up, and Edge answers each with a few bytes of TLS, its goodbye, which nothing reads.
+  it("doesn't wait on a tunnel whose far end hung up, once the browser has said its last and gone", async () => {
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 26_701,
+      upgrade: () => undefined
+    });
+    const hangsUp = await elsewhere((socket) => {
+      socket.end();
+    });
+    const socket = await tunnel(proxy, hangsUp.target);
+
+    await new Promise((resolve) => socket.once("end", resolve));
+    // The proxy has let go of the far end by the time the browser closes its side.
+    await sleep(100);
+    socket.end("goodbye");
+    await sleep(100);
+
+    try {
+      await expect(closes(proxy)).resolves.toBe("closed");
+    } finally {
+      socket.destroy();
+      hangsUp.server.close();
+    }
+  });
+});

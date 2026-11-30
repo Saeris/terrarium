@@ -236,6 +236,8 @@ export const startProxy = async (
   /** The host each decrypted connection was opened to, since a request on it names only its path. */
   const targets = new WeakMap<object, string>();
   const sockets = new WebSocketServer({ noServer: true });
+  /** Every connection a browser has opened a tunnel on, which the servers stop counting as theirs once it's a tunnel, so closing ends them itself. Otherwise closing waits for the browser to close each one, and forever for a tunnel whose far end hung up: that one isn't read any more, so a browser that says anything more on it before it goes is never heard to go. */
+  const tunnels = new Set<Socket>();
 
   const contextFor = (hostname: string): SecureContext => {
     const found = contexts.get(hostname);
@@ -330,6 +332,10 @@ export const startProxy = async (
       `https://${incoming.url ?? ""}`
     );
 
+    tunnels.add(socket);
+    socket.once("close", () => {
+      tunnels.delete(socket);
+    });
     socket.on("error", () => {
       socket.destroy();
     });
@@ -384,6 +390,10 @@ export const startProxy = async (
       new Promise<void>((resolve) => {
         for (const socket of sockets.clients) {
           socket.terminate();
+        }
+
+        for (const socket of tunnels) {
+          socket.destroy();
         }
 
         inner.closeAllConnections();
