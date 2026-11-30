@@ -8,6 +8,13 @@
 
 
 
+
+## 0.6.2
+<sub>2026-11-30</sub>
+
+- [#21](https://github.com/Saeris/terrarium/pull/21)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  No change in behaviour. The source was brought in line with the lint rules of `@saeris/configs` 1.7, which Terrarium is now developed with, alongside Vite+ 1.8 and Yarn 4.19.
+
 ## 0.6.1
 <sub>2026-11-30</sub>
 
