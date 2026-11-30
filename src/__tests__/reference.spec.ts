@@ -1,8 +1,11 @@
+import type { ChildProcess } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { REFERENCE_HOST } from "../engines/reference";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 
@@ -204,5 +207,66 @@ describe("the reference PDS's own port", () => {
     );
 
     expect(reached.filter((address) => address !== undefined)).toEqual([]);
+  }, 60_000);
+});
+
+// The reference PDS is a process of its own, which can stop while the sandbox runs: it crashes, something kills it, or a Ctrl+C reaches it as well as the program holding the sandbox. That program has to go on, to stop everything else in its own order or to keep using its Cirrus accounts, and be told what it's lost.
+describe("a sandbox whose reference PDS stops", () => {
+  const spawned: ChildProcess[] = [];
+  const record = (message: unknown): void => {
+    spawned.push((message as { process: ChildProcess }).process);
+  };
+  const unhandled: unknown[] = [];
+  const recordUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+
+  beforeAll(() => {
+    subscribe("child_process", record);
+    process.on("unhandledRejection", recordUnhandled);
+  });
+
+  afterAll(() => {
+    unsubscribe("child_process", record);
+    process.off("unhandledRejection", recordUnhandled);
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the process holding it running, and says on stderr that the reference PDS is gone", async () => {
+    const said = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const terrarium = await createTerrarium();
+
+    try {
+      await terrarium.createAccount({ name: "bob", engine: "reference" });
+
+      const pds = spawned.find(({ spawnargs }) =>
+        spawnargs.some((arg) => arg.includes("reference-child"))
+      );
+
+      if (pds === undefined) {
+        throw new Error("The reference PDS's process wasn't seen starting.");
+      }
+
+      pds.kill();
+      await once(pds, "exit");
+      await vi.waitFor(
+        () => {
+          expect(unhandled).toEqual([]);
+          expect(said).toHaveBeenCalledWith(
+            expect.stringContaining(
+              `lost https://${REFERENCE_HOST}'s firehose and couldn't reconnect`
+            )
+          );
+        },
+        { timeout: 5000 }
+      );
+      // The rest of the sandbox still answers.
+      expect(
+        (await terrarium.fetch(new Request(`${terrarium.plcUrl}/_health`)))
+          .status
+      ).toBe(200);
+    } finally {
+      await terrarium.dispose();
+    }
   }, 60_000);
 });
