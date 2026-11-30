@@ -71,6 +71,54 @@ const call = async (
     })
   });
 
+/** One of the config's accounts on the sandbox at `url`: made if it's missing, then given its records and lexicons. */
+const provisionOne = async (
+  url: string,
+  name: string,
+  { records = [], lexicons = [], ...account }: AccountConfig
+): Promise<Account> => {
+  const found = await call(url, `/accounts/${name}`);
+  const made = found.ok
+    ? found
+    : await call(url, "/accounts", { name, ...account });
+
+  if (!made.ok) {
+    throw new Error(`Terrarium couldn't make ${name}: ${await made.text()}`);
+  }
+
+  const ready = v.parse(accountSchema, await made.json());
+  const seed = typeof records === "function" ? await records(ready) : records;
+  const unkeyed = seed.find(({ rkey }) => rkey === undefined);
+
+  if (unkeyed) {
+    throw new Error(
+      `${name}'s ${unkeyed.collection} record has no rkey. The config's records are written every time the sandbox starts, replacing the ones already there by rkey, so one without would be added again each time.`
+    );
+  }
+
+  if (seed.length > 0) {
+    const seeded = await call(url, `/accounts/${name}/records`, seed);
+
+    if (!seeded.ok) {
+      throw new Error(
+        `Terrarium refused ${name}'s records: ${await seeded.text()}`
+      );
+    }
+  }
+
+  if (lexicons.length > 0) {
+    const published = await call(url, `/accounts/${name}/lexicons`, lexicons);
+
+    if (!published.ok) {
+      throw new Error(
+        `Terrarium refused ${name}'s lexicons: ${await published.text()}`
+      );
+    }
+  }
+
+  return ready;
+};
+
 /** The config's accounts on the sandbox at `url`: each made if it's missing, then given its records and lexicons. */
 export const provision = async (
   url: string,
@@ -78,70 +126,29 @@ export const provision = async (
 ): Promise<Account[]> => {
   const provisioned: Account[] = [];
 
-  // One at a time, so each account gets the same PDS port every time the sandbox is made afresh.
-  for (const [
-    name,
-    { records = [], lexicons = [], ...account }
-  ] of Object.entries(accounts)) {
-    const found = await call(url, `/accounts/${name}`);
-    const made = found.ok
-      ? found
-      : await call(url, "/accounts", { name, ...account });
-
-    if (!made.ok) {
-      throw new Error(`Terrarium couldn't make ${name}: ${await made.text()}`);
-    }
-
-    const ready = v.parse(accountSchema, await made.json());
-    const seed = typeof records === "function" ? await records(ready) : records;
-    const unkeyed = seed.find(({ rkey }) => rkey === undefined);
-
-    if (unkeyed) {
-      throw new Error(
-        `${name}'s ${unkeyed.collection} record has no rkey. The config's records are written every time the sandbox starts, replacing the ones already there by rkey, so one without would be added again each time.`
-      );
-    }
-
-    if (seed.length > 0) {
-      const seeded = await call(url, `/accounts/${name}/records`, seed);
-
-      if (!seeded.ok) {
-        throw new Error(
-          `Terrarium refused ${name}'s records: ${await seeded.text()}`
-        );
-      }
-    }
-
-    if (lexicons.length > 0) {
-      const published = await call(url, `/accounts/${name}/lexicons`, lexicons);
-
-      if (!published.ok) {
-        throw new Error(
-          `Terrarium refused ${name}'s lexicons: ${await published.text()}`
-        );
-      }
-    }
-
-    provisioned.push(ready);
+  for (const [name, account] of Object.entries(accounts)) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one at a time, so each account gets the same PDS port every time the sandbox is made afresh.
+    provisioned.push(await provisionOne(url, name, account));
   }
 
   return provisioned;
 };
 
+/** A Vite config's plugins, in order, with their nesting and promises undone. */
 const flatten = async (options: readonly PluginOption[]): Promise<Plugin[]> => {
-  const plugins: Plugin[] = [];
+  const each = await Promise.all(
+    options.map(async (pending): Promise<Plugin[]> => {
+      const option = await pending;
 
-  for (const pending of options) {
-    const option = await pending;
+      if (Array.isArray(option)) {
+        return flatten(option);
+      }
 
-    if (Array.isArray(option)) {
-      plugins.push(...(await flatten(option)));
-    } else if (option) {
-      plugins.push(option);
-    }
-  }
+      return option ? [option] : [];
+    })
+  );
 
-  return plugins;
+  return each.flat();
 };
 
 /**

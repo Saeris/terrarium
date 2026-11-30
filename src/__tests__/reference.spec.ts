@@ -154,13 +154,15 @@ describe("an account on the reference PDS", () => {
       handle: "bsky.app"
     });
 
-    for (const account of [site, app]) {
-      const resolved = await get(
-        `${bob.endpoint}/xrpc/com.atproto.identity.resolveHandle?handle=${account.handle}`
-      );
+    await Promise.all(
+      [site, app].map(async (account) => {
+        const resolved = await get(
+          `${bob.endpoint}/xrpc/com.atproto.identity.resolveHandle?handle=${account.handle}`
+        );
 
-      await expect(resolved.json()).resolves.toEqual({ did: account.did });
-    }
+        await expect(resolved.json()).resolves.toEqual({ did: account.did });
+      })
+    );
   }, 60_000);
 });
 
@@ -233,7 +235,7 @@ describe("a sandbox whose reference PDS stops", () => {
   });
 
   it("keeps the process holding it running, and says on stderr that the reference PDS is gone", async () => {
-    const said = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const said = vi.spyOn(console, "error").mockReturnValue(undefined);
     const terrarium = await createTerrarium();
 
     try {

@@ -8,7 +8,7 @@ import { startWranglerApp, type WranglerApp } from "../wrangler";
  */
 
 const CONFIG = fileURLToPath(
-  new URL("fixtures/app/wrangler.jsonc", import.meta.url)
+  new URL("./fixtures/app/wrangler.jsonc", import.meta.url)
 );
 
 describe("a Wrangler app in the sandbox", () => {

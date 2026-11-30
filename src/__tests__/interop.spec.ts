@@ -92,24 +92,26 @@ describe.each<[EngineName, EngineName]>([
       engine: memberEngine
     });
 
-    for (const account of [owner, member]) {
-      const session = await sandboxFetch(
-        `${account.endpoint}/xrpc/com.atproto.server.createSession`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            identifier: account.handle,
-            password: account.password
-          })
-        }
-      );
+    await Promise.all(
+      [owner, member].map(async (account) => {
+        const session = await sandboxFetch(
+          `${account.endpoint}/xrpc/com.atproto.server.createSession`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              identifier: account.handle,
+              password: account.password
+            })
+          }
+        );
 
-      tokens.set(
-        account.name,
-        v.parse(sessionSchema, await session.json()).accessJwt
-      );
-    }
+        tokens.set(
+          account.name,
+          v.parse(sessionSchema, await session.json()).accessJwt
+        );
+      })
+    );
   }, 120_000);
 
   afterAll(async () => {
@@ -174,6 +176,7 @@ describe.each<[EngineName, EngineName]>([
     let writers: string[] = [];
 
     for (let tries = 0; tries < 20 && !writers.includes(member.did); tries++) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- polling: each try waits for the one before it.
       const listed = await credentialGet(
         contextFor(owner, owner),
         credential,
@@ -187,7 +190,10 @@ describe.each<[EngineName, EngineName]>([
         .map(({ repo }) => repo);
 
       if (!writers.includes(member.did)) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        // oxlint-disable-next-line eslint/no-await-in-loop -- polling: the pause between tries.
+        await new Promise((resolve) => {
+          setTimeout(resolve, 250);
+        });
       }
     }
 

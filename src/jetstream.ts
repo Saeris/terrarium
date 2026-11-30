@@ -172,7 +172,9 @@ const frameOf = (
 };
 
 /** A CBOR value as JSON: links as `{ $link }`, bytes as `{ $bytes }`, which is how Jetstream writes records. */
-const asJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+const asJson = (value: unknown): unknown =>
+  // oxlint-disable-next-line unicorn/prefer-structured-clone -- not a clone: the round trip runs the links' and bytes' `toJSON`, which structuredClone doesn't.
+  JSON.parse(JSON.stringify(value));
 
 /** An event as it's kept: numbered in the order it happened. */
 interface Logged {

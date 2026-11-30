@@ -134,6 +134,31 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
       }
     ]);
   };
+  /** What a Chrome started with `flags` and a profile of its own is shown at alice's PDS. */
+  const visit = async (flags: string[]): Promise<unknown> => {
+    const profile = await mkdtemp(join(tmpdir(), "terrarium-chrome-"));
+    const context = await chromium.launchPersistentContext(profile, {
+      args: flags
+    });
+
+    try {
+      const page = await context.newPage();
+      const response = await page.goto(
+        `${alice.endpoint}/xrpc/com.atproto.server.describeServer`
+      );
+
+      return await response?.json();
+    } finally {
+      await context.close();
+      // Windows can hold a closed Chrome's profile a moment longer; a profile left in the temporary directory proves nothing either way.
+      await rm(profile, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 200
+      }).catch(() => undefined);
+    }
+  };
 
   beforeAll(async () => {
     if (!existsSync(REGISTER)) {
@@ -218,30 +243,6 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
 
   it("is trusted by a Chrome started as `terrarium browser` starts it, with nothing installed", async () => {
     const proxy = `http://${lanAddress ?? ""}:24586`;
-    const visit = async (flags: string[]): Promise<unknown> => {
-      const profile = await mkdtemp(join(tmpdir(), "terrarium-chrome-"));
-      const context = await chromium.launchPersistentContext(profile, {
-        args: flags
-      });
-
-      try {
-        const page = await context.newPage();
-        const response = await page.goto(
-          `${alice.endpoint}/xrpc/com.atproto.server.describeServer`
-        );
-
-        return await response?.json();
-      } finally {
-        await context.close();
-        // Windows can hold a closed Chrome's profile a moment longer; a profile left in the temporary directory proves nothing either way.
-        await rm(profile, {
-          recursive: true,
-          force: true,
-          maxRetries: 10,
-          retryDelay: 200
-        }).catch(() => undefined);
-      }
-    };
 
     await expect(
       visit(chromeFlags(proxy, server.proxy.spki))

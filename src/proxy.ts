@@ -227,6 +227,18 @@ const upstream = async (request: Request): Promise<Response> => {
   }
 };
 
+/** Answer one request, or hang up if that fails, as a proxy does. */
+const respond = async (
+  outgoing: ServerResponse,
+  make: () => Promise<Response>
+): Promise<void> => {
+  try {
+    await send(outgoing, await make());
+  } catch {
+    outgoing.destroy();
+  }
+};
+
 export const startProxy = async (
   terrarium: Terrarium,
   { host, port, file, upgrade, apps }: ProxyOptions
@@ -264,18 +276,6 @@ export const startProxy = async (
 
   const answer = async (request: Request): Promise<Response> =>
     terrarium.owns(request.url) ? terrarium.fetch(request) : upstream(request);
-
-  /** Answer one request, or hang up if that fails, as a proxy does. */
-  const respond = async (
-    outgoing: ServerResponse,
-    make: () => Promise<Response>
-  ): Promise<void> => {
-    try {
-      await send(outgoing, await make());
-    } catch {
-      outgoing.destroy();
-    }
-  };
 
   /** Requests inside the connections the proxy decrypts. */
   const inner = createServer((incoming, outgoing) => {

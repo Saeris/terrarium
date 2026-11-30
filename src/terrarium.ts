@@ -310,6 +310,8 @@ const existingKeys = async (
   collections: ReadonlySet<string>
 ): Promise<Set<string>> => {
   const keys = new Set<string>();
+  const list = async (url: URL): Promise<v.InferOutput<typeof listedSchema>> =>
+    v.parse(listedSchema, await (await engine.fetch(new Request(url))).json());
 
   for (const collection of collections) {
     let cursor: string | undefined;
@@ -328,10 +330,7 @@ const existingKeys = async (
       }
 
       // oxlint-disable-next-line eslint/no-await-in-loop -- each page's cursor comes from the page before it.
-      const page = v.parse(
-        listedSchema,
-        await (await engine.fetch(new Request(url))).json()
-      );
+      const page = await list(url);
 
       for (const { uri } of page.records) {
         keys.add(`${collection}/${uri.split("/").at(-1) ?? ""}`);
@@ -463,6 +462,7 @@ export const createTerrarium = async ({
     });
     socket.addEventListener("close", () => {
       if (!disposed && engines.get(new URL(endpoint).host) === engine) {
+        // oxlint-disable-next-line eslint/no-use-before-define -- follow and refollow call each other, so one has to come first; this runs once the firehose drops, long after both exist.
         void refollow(engine, endpoint);
       }
     });
@@ -670,6 +670,7 @@ export const createTerrarium = async ({
     }
 
     const { port, ...secrets } = state.reference;
+    // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts the reference PDS only once it exists.
     const api = await serve(control(terrarium), {
       host: "127.0.0.1",
       port: await freePort()
@@ -734,6 +735,7 @@ export const createTerrarium = async ({
     const engine: Engine = {
       ...cirrus,
       // Cirrus takes a bearer token for writes outside OAuth, which nothing outside this process holds.
+      // oxlint-disable-next-line unicorn/no-useless-promise-resolve-reject -- `promise-function-async` wants `async` here and `require-await` then wants a promise returned: the token is already at hand.
       authorization: async () => Promise.resolve(`Bearer ${cirrus.authToken}`)
     };
 
@@ -752,6 +754,7 @@ export const createTerrarium = async ({
 
       closed = true;
       connection?.close();
+      // oxlint-disable-next-line eslint/no-use-before-define -- the socket's close hangs up and hanging up tells the socket, so one has to come first; this runs only once the socket exists.
       queueMicrotask(() => socket.onclose?.(event));
     };
     const socket: SocketLike = {
@@ -984,8 +987,8 @@ export const createTerrarium = async ({
         )
       );
       const authorization = await engine.authorization(account);
-
-      for (let at = 0; at < records.length; at += BATCH) {
+      /** One batch of the seed, in one commit. */
+      const write = async (batch: typeof records): Promise<Seeded[]> => {
         const response = await engine.fetch(
           new Request(`${account.endpoint}/xrpc/com.atproto.repo.applyWrites`, {
             method: "POST",
@@ -995,18 +998,16 @@ export const createTerrarium = async ({
             },
             body: JSON.stringify({
               repo: account.did,
-              writes: records
-                .slice(at, at + BATCH)
-                .map(({ collection, rkey, record }) => ({
-                  // A record that's already there is replaced, so a fixture can be applied again, or changed and re-applied.
-                  $type:
-                    rkey !== undefined && existing.has(`${collection}/${rkey}`)
-                      ? "com.atproto.repo.applyWrites#update"
-                      : "com.atproto.repo.applyWrites#create",
-                  collection,
-                  ...(rkey !== undefined && { rkey }),
-                  value: { $type: collection, ...record }
-                }))
+              writes: batch.map(({ collection, rkey, record }) => ({
+                // A record that's already there is replaced, so a fixture can be applied again, or changed and re-applied.
+                $type:
+                  rkey !== undefined && existing.has(`${collection}/${rkey}`)
+                    ? "com.atproto.repo.applyWrites#update"
+                    : "com.atproto.repo.applyWrites#create",
+                collection,
+                ...(rkey !== undefined && { rkey }),
+                value: { $type: collection, ...record }
+              }))
             })
           })
         );
@@ -1017,7 +1018,12 @@ export const createTerrarium = async ({
           );
         }
 
-        seeded.push(...v.parse(appliedSchema, await response.json()).results);
+        return v.parse(appliedSchema, await response.json()).results;
+      };
+
+      for (let at = 0; at < records.length; at += BATCH) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the batches go in order, each a commit on the one before, and stop at the first the PDS refuses.
+        seeded.push(...(await write(records.slice(at, at + BATCH))));
       }
 
       return seeded;
@@ -1079,6 +1085,7 @@ export const createTerrarium = async ({
 
   // One at a time: each is its own workerd.
   for (const account of stored) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each account's PDS is a workerd of its own, started one after another.
     await start(account);
   }
 

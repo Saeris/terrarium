@@ -40,7 +40,7 @@ const accountAt = async (url: string, name: string): Promise<Account> =>
 const develop = async (
   root: string,
   options: TerrariumConfig,
-  server: ServerOptions = { middlewareMode: true }
+  server?: ServerOptions
 ): Promise<ViteDevServer> => {
   vi.stubEnv("VITEST", undefined);
 
@@ -49,7 +49,7 @@ const develop = async (
       configFile: false,
       root,
       logLevel: "silent",
-      server,
+      server: server ?? { middlewareMode: true },
       plugins: [terrarium(options)]
     });
   } finally {

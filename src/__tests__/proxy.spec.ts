@@ -20,7 +20,9 @@ const tunnel = async (proxy: Proxy, target: string): Promise<Socket> => {
 
   socket.on("error", () => undefined);
   socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
-  await new Promise((resolve) => socket.once("data", resolve));
+  await new Promise((resolve) => {
+    socket.once("data", resolve);
+  });
   socket.resume();
 
   return socket;
@@ -83,7 +85,9 @@ describe("closing the proxy for browsers", () => {
 
     decrypted.on("error", () => undefined);
     decrypted.write("GET /_health HTTP/1.1\r\nHost: plc.directory\r\n\r\n");
-    await new Promise((resolve) => decrypted.once("data", resolve));
+    await new Promise((resolve) => {
+      decrypted.once("data", resolve);
+    });
 
     try {
       await expect(closes(proxy)).resolves.toBe("closed");
@@ -106,7 +110,9 @@ describe("closing the proxy for browsers", () => {
     });
     const socket = await tunnel(proxy, hangsUp.target);
 
-    await new Promise((resolve) => socket.once("end", resolve));
+    await new Promise((resolve) => {
+      socket.once("end", resolve);
+    });
     // The proxy has let go of the far end by the time the browser closes its side.
     await sleep(100);
     socket.end("goodbye");

@@ -162,8 +162,9 @@ describe("lexicons published in the sandbox", () => {
         const url = new URL(request.url);
 
         switch (url.pathname) {
-          case "/client-metadata.json":
+          case "/client-metadata.json": {
             return Response.json(client.metadata);
+          }
           case "/sign-in": {
             const { url: authorize } = await client.authorize({
               target: {

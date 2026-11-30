@@ -141,6 +141,7 @@ const follow = async (
     }
 
     const keep = response.status === 307 || response.status === 308;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each hop follows the response before it.
     const body = keep ? await request.clone().arrayBuffer() : undefined;
 
     request = new Request(new URL(location, request.url), {
@@ -149,9 +150,10 @@ const follow = async (
       redirect: "manual",
       ...(body !== undefined && body.byteLength > 0 && { body })
     });
-    response = terrarium.owns(request.url)
-      ? await terrarium.fetch(request)
-      : await fetch(request);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each hop follows the response before it.
+    response = await (terrarium.owns(request.url)
+      ? terrarium.fetch(request)
+      : fetch(request));
   }
 
   return response;
@@ -271,13 +273,13 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
     (url) => onPds(url) && url.pathname === "/oauth/authorize"
   );
 
+  const leaves = async (): Promise<undefined> => {
+    await page.waitForURL((url) => !onPds(url));
+
+    return undefined;
+  };
   /** What happens next: the PDS sends the page back to the app (undefined), or shows `stays`. Only one of them happens: the other gives up when the page goes, unheard. */
   const next = async (stays: Locator): Promise<Locator | undefined> => {
-    const leaves = async (): Promise<undefined> => {
-      await page.waitForURL((url) => !onPds(url));
-
-      return undefined;
-    };
     const shows = async (): Promise<Locator> => {
       await stays.first().waitFor();
 

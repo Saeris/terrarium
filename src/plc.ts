@@ -104,7 +104,10 @@ export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
       return;
     }
 
+    // Another save clears `saving` when it finishes; waiting for each in turn is what keeps them one at a time.
+    // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- `saving` is changed by the save being waited on, which this rule can't see.
     while (saving) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- saves must run one after another, never two writing the file at once.
       await saving;
     }
 
