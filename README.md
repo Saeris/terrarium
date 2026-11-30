@@ -87,7 +87,7 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
-If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password` (or `Wrong identifier or password`, on the reference PDS), rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, or `terrarium.mount` for one in the test's own process.
+If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password` (or `Wrong identifier or password`, on the reference PDS), rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, the [Vite plugin](#in-a-vite-dev-server)'s `app` for a dev server, or `terrarium.mount` for one in the test's own process.
 
 ### In another Node process
 
@@ -133,6 +133,8 @@ export default defineConfig({
 ```
 
 `vite dev` then brings the sandbox up with those accounts, and points the dev server's own process at it as `@saeris/terrarium/register` would, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. A sandbox already running (at `TERRARIUM_URL`, or the plugin's `host` and `port`) is used and left running. Otherwise the dev server starts one, keeps it through restarts, and stops it when it closes. The plugin stays out of `vite build`, `vite preview` and Vitest, whose tests make their own sandboxes.
+
+An OAuth client has to be inside the sandbox, at a `.internal` host, for each PDS to fetch its client metadata. Say where with `app`: `terrarium({ app: "myapp.internal", accounts })` puts the dev server there once it's listening, as [`terrarium apps add`](#on-a-lan) would, and takes it out again when it closes, so every PDS and every browser on the sandbox's proxy reach it at `https://myapp.internal`. It goes in at the address it listens on, so not in middleware mode, where it has none of its own, and not for a sandbox on another machine, which needs `terrarium apps add` with this machine's LAN address.
 
 An account is made if it's missing; one that's already there keeps its handle and password. Its `records` are written every time the sandbox starts, replacing what's there by rkey, so the config stays what's there: each needs an `rkey`, since one without would be added again every time. A function is given the account, for records that name it, such as an at:// URI with its DID. Its `lexicons` are [published](#atproto-spaces) every time too.
 
@@ -376,17 +378,18 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 
 ## 🎛 Configuration
 
-| Option                             | Vite plugin       | CLI                 | Default                                                        |
-| ---------------------------------- | ----------------- | ------------------- | -------------------------------------------------------------- |
-| State directory                    | `dir`             | `--dir`             | `.terrarium` (in memory for `createTerrarium()` without `dir`) |
-| Host every service is addressed by | `host`            | `--host`            | `127.0.0.1`                                                    |
-| Control API port                   | `port`            | `--port`            | `2580`                                                         |
-| PLC directory port                 | `ports.plc`       |                     | `2582`                                                         |
-| Jetstream port                     | `ports.jetstream` |                     | `2584`                                                         |
-| First PDS port                     | `ports.pds`       |                     | `2600`, then one more per account                              |
-| Proxy for browsers' port           | `ports.proxy`     |                     | Six above the control API's: `2586`                            |
-| Accounts, and their records        | `accounts`        |                     | None                                                           |
-| Requests to anywhere else          | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
+| Option                               | Vite plugin       | CLI                 | Default                                                        |
+| ------------------------------------ | ----------------- | ------------------- | -------------------------------------------------------------- |
+| State directory                      | `dir`             | `--dir`             | `.terrarium` (in memory for `createTerrarium()` without `dir`) |
+| Host every service is addressed by   | `host`            | `--host`            | `127.0.0.1`                                                    |
+| Control API port                     | `port`            | `--port`            | `2580`                                                         |
+| PLC directory port                   | `ports.plc`       |                     | `2582`                                                         |
+| Jetstream port                       | `ports.jetstream` |                     | `2584`                                                         |
+| First PDS port                       | `ports.pds`       |                     | `2600`, then one more per account                              |
+| Proxy for browsers' port             | `ports.proxy`     |                     | Six above the control API's: `2586`                            |
+| Accounts, their records and lexicons | `accounts`        |                     | None                                                           |
+| Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
+| The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                          |
 
 The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own.
 

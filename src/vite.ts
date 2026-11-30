@@ -11,7 +11,7 @@ import type { Server } from "./server";
 export type { AccountConfig, TerrariumConfig, TerrariumPlugin } from "./config";
 
 /**
- * Terrarium as a Vite plugin: `vite dev` brings the sandbox up with the accounts and records its options name, and points the dev server's own process at it, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. A sandbox already running is used and left running; one the dev server started stops with it. The CLI's `start` and `run` read the same options from `vite.config.ts`.
+ * Terrarium as a Vite plugin: `vite dev` brings the sandbox up with the accounts and records its options name, and points the dev server's own process at it, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. With `app`, the dev server goes inside the sandbox at that host too, where PDSes reach an OAuth client. A sandbox already running is used and left running; one the dev server started stops with it. The CLI's `start` and `run` read the same options from `vite.config.ts`.
  *
  *     export default defineConfig({
  *       plugins: [
@@ -39,6 +39,7 @@ let current: Promise<Sandbox> | undefined;
 const open = async (
   {
     accounts: _,
+    app: __,
     unowned = "network",
     dir = ".terrarium",
     ...options
@@ -75,44 +76,115 @@ const open = async (
   }
 };
 
-export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => ({
-  name: PLUGIN_NAME,
-  apply: (_, { command }) =>
-    command === "serve" && process.env["VITEST"] === undefined,
-  api: { options },
-  async configureServer(server) {
-    current ??= open(options, server.config.root);
+export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
+  /** The dev server going into the sandbox, once it's listening. */
+  let entering: Promise<void> | undefined;
 
-    let sandbox: Sandbox;
+  return {
+    name: PLUGIN_NAME,
+    apply: (_, { command }) =>
+      command === "serve" && process.env["VITEST"] === undefined,
+    api: { options },
+    async configureServer(server) {
+      const { app } = options;
+      const { httpServer } = server;
 
-    try {
-      sandbox = await current;
-    } catch (error) {
+      if (app !== undefined && httpServer === null) {
+        throw new Error(
+          `terrarium: the dev server can't go inside the sandbox at ${app} in middleware mode, where it has no address of its own: add it with \`terrarium apps add ${app} <its address>\` instead.`
+        );
+      }
+
+      current ??= open(options, server.config.root);
+
+      let sandbox: Sandbox;
+
+      try {
+        sandbox = await current;
+      } catch (error) {
+        current = undefined;
+        throw error;
+      }
+
+      // Every time, a restart included: the config may have changed.
+      const accounts = await provision(sandbox.url, options.accounts);
+
+      server.config.logger.info(
+        `terrarium: ${sandbox.started ? "started a sandbox" : "using the sandbox"} at ${sandbox.url}${accounts.length > 0 ? `, with ${accounts.map(({ handle }) => handle).join(", ")}` : ""}`,
+        { timestamp: true }
+      );
+
+      if (app === undefined || httpServer === null) {
+        return;
+      }
+
+      /** Put the dev server in at the address it's listening on. */
+      const enter = async (): Promise<void> => {
+        const address = httpServer.address();
+
+        try {
+          if (typeof address !== "object" || address === null) {
+            throw new Error(`it listens on ${String(address)}, not a port`);
+          }
+
+          // Listening on every address, it's on the loopback too.
+          const host = ["0.0.0.0", "::"].includes(address.address)
+            ? "127.0.0.1"
+            : address.address.includes(":")
+              ? `[${address.address}]`
+              : address.address;
+          const added = await fetch(`${sandbox.url}/apps`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              host: app,
+              url: `http://${host}:${String(address.port)}`
+            })
+          });
+
+          if (!added.ok) {
+            throw new Error(await added.text());
+          }
+
+          server.config.logger.info(
+            `terrarium: the dev server is inside the sandbox at https://${app}`,
+            { timestamp: true }
+          );
+        } catch (error) {
+          server.config.logger.error(
+            `terrarium: the dev server couldn't go inside the sandbox at ${app}: ${error instanceof Error ? error.message : String(error)}`,
+            { timestamp: true }
+          );
+        }
+      };
+
+      httpServer.once("listening", () => {
+        entering = enter();
+      });
+    },
+    async closeServer({ reason }) {
+      // A restart's new server is already using the sandbox.
+      if (reason === "restart" || current === undefined) {
+        return;
+      }
+
+      const closing = current;
+
       current = undefined;
-      throw error;
+
+      const { url, started, interception } = await closing;
+
+      // Out of a sandbox that outlives it, which would send its requests to a dev server that's gone.
+      if (entering !== undefined && options.app !== undefined) {
+        await entering;
+        // A sandbox already gone has nothing to take it out of.
+        await fetch(`${url}/apps/${options.app}`, { method: "DELETE" }).catch(
+          () => undefined
+        );
+      }
+
+      interception.close();
+      await started?.close();
     }
-
-    // Every time, a restart included: the config may have changed.
-    const accounts = await provision(sandbox.url, options.accounts);
-
-    server.config.logger.info(
-      `terrarium: ${sandbox.started ? "started a sandbox" : "using the sandbox"} at ${sandbox.url}${accounts.length > 0 ? `, with ${accounts.map(({ handle }) => handle).join(", ")}` : ""}`,
-      { timestamp: true }
-    );
-  },
-  async closeServer({ reason }) {
-    // A restart's new server is already using the sandbox.
-    if (reason === "restart" || current === undefined) {
-      return;
-    }
-
-    const closing = current;
-
-    current = undefined;
-
-    const { started, interception } = await closing;
-
-    interception.close();
-    await started?.close();
-  }
-});
+  };
+};
