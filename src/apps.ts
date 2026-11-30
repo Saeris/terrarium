@@ -1,7 +1,7 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { Readable } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
 import * as v from "valibot";
 import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
@@ -22,6 +22,13 @@ export interface Apps {
   /** Put an app in, or move it: `{ host, url }`, checked. */
   add(app: unknown): Promise<App>;
   remove(host: string): Promise<boolean>;
+  /** Carry a WebSocket a browser opened to an app's sandbox host, `url`, through to where the app runs, as a dev server's hot reloading needs. False when there's no app there. */
+  upgrade(
+    url: URL,
+    incoming: IncomingMessage,
+    socket: Duplex,
+    head: Buffer
+  ): boolean;
 }
 
 const appSchema = v.object({
@@ -138,6 +145,61 @@ const forwardTo =
     });
   };
 
+/** The app's answer to an upgrade, as it's written on the browser's socket. */
+const switching = ({ statusMessage, rawHeaders }: IncomingMessage): string => {
+  const lines = [`HTTP/1.1 101 ${statusMessage ?? ""}`];
+
+  for (let at = 0; at < rawHeaders.length; at += 2) {
+    lines.push(`${rawHeaders[at] ?? ""}: ${rawHeaders[at + 1] ?? ""}`);
+  }
+
+  return `${lines.join("\r\n")}\r\n\r\n`;
+};
+
+/** Carry a WebSocket opened to the app's sandbox host through to where it runs: the upgrade is asked of the app as it was asked of the sandbox, and once the app takes it, the two sockets are joined. */
+const upgradeTo = (
+  origin: string,
+  url: URL,
+  incoming: IncomingMessage,
+  socket: Duplex,
+  early: Buffer
+): void => {
+  const to = new URL(`${url.pathname}${url.search}`, origin);
+  const { host: _, ...headers } = incoming.headers;
+  const asking = (to.protocol === "https:" ? httpsRequest : httpRequest)(to, {
+    method: incoming.method,
+    headers: {
+      ...headers,
+      "x-forwarded-host": url.host,
+      "x-forwarded-proto": "https"
+    }
+  });
+
+  socket.on("error", () => {
+    asking.destroy();
+  });
+  asking.on("upgrade", (answer, app, appEarly) => {
+    socket.write(switching(answer));
+    app.write(early);
+    socket.write(appEarly);
+    app.pipe(socket).pipe(app);
+    app.on("error", () => {
+      socket.destroy();
+    });
+  });
+  // Turned down: the browser hears so, as it would from the app itself.
+  asking.on("response", (answer) => {
+    answer.resume();
+    socket.end(
+      `HTTP/1.1 ${String(answer.statusCode ?? 502)} ${answer.statusMessage ?? ""}\r\nconnection: close\r\n\r\n`
+    );
+  });
+  asking.on("error", () => {
+    socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+  });
+  asking.end();
+};
+
 export const createApps = async (
   terrarium: Terrarium,
   { file }: { readonly file?: string | undefined } = {}
@@ -198,6 +260,17 @@ export const createApps = async (
       found.unmount();
       mounted.delete(found.app.host);
       await save();
+
+      return true;
+    },
+    upgrade(url, incoming, socket, early) {
+      const found = mounted.get(url.hostname);
+
+      if (!found) {
+        return false;
+      }
+
+      upgradeTo(found.app.url, url, incoming, socket, early);
 
       return true;
     }

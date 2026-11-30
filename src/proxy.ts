@@ -16,6 +16,7 @@ import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
 import forge from "node-forge";
 import * as v from "valibot";
 import { WebSocketServer, type WebSocket } from "ws";
+import type { Apps } from "./apps";
 import { DOH_HOSTS, JETSTREAM_HOSTS } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -32,6 +33,8 @@ export interface ProxyOptions {
   readonly file?: string | undefined;
   /** Take a WebSocket opened to Jetstream. */
   readonly upgrade: (url: URL, socket: WebSocket) => void;
+  /** Apps running elsewhere, to carry a WebSocket opened to one through to. */
+  readonly apps?: Pick<Apps, "upgrade">;
 }
 
 export interface Proxy {
@@ -226,7 +229,7 @@ const upstream = async (request: Request): Promise<Response> => {
 
 export const startProxy = async (
   terrarium: Terrarium,
-  { host, port, file, upgrade }: ProxyOptions
+  { host, port, file, upgrade, apps }: ProxyOptions
 ): Promise<Proxy> => {
   const authority = await loadAuthority(file);
   const contexts = new Map<string, SecureContext>();
@@ -287,15 +290,18 @@ export const startProxy = async (
     const target = targets.get(incoming.socket) ?? "";
     const url = new URL(`wss://${target}${incoming.url ?? "/"}`);
 
-    if (!JETSTREAM_HOSTS.has(url.hostname)) {
-      socket.destroy();
+    if (JETSTREAM_HOSTS.has(url.hostname)) {
+      sockets.handleUpgrade(incoming, socket, head, (ws) => {
+        upgrade(url, ws);
+      });
 
       return;
     }
 
-    sockets.handleUpgrade(incoming, socket, head, (ws) => {
-      upgrade(url, ws);
-    });
+    // An app's dev server, whose page keeps a socket open to it for hot reloading.
+    if (!apps?.upgrade(url, incoming, socket, head)) {
+      socket.destroy();
+    }
   });
 
   const outer = createServer((incoming, outgoing) => {

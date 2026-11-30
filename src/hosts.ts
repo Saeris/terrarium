@@ -19,7 +19,7 @@ export const JETSTREAM_URL = "wss://jetstream2.us-east.bsky.network/subscribe";
 /** Where each account's PDS lives: `https://<name>.terrarium.test`. `.test` is reserved, so a request that slips past an interceptor fails to resolve instead of reaching anything real. */
 export const PDS_DOMAIN = "terrarium.test";
 
-/** DNS-over-HTTPS services clients resolve handles' `_atproto` TXT records through. */
+/** DNS-over-HTTPS services clients resolve handles' `_atproto` TXT records through, and lexicons' `_lexicon` ones. */
 export const DOH_HOSTS: ReadonlySet<string> = new Set([
   "cloudflare-dns.com",
   "mozilla.cloudflare-dns.com",
@@ -33,17 +33,17 @@ export const APPVIEW_HOSTS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether an address is the sandbox's, without asking a running sandbox: what an interceptor in another process decides by. A DNS-over-HTTPS lookup counts when the handle it asks about is at a sandbox host.
+ * Whether an address is the sandbox's, without asking a running sandbox: what an interceptor in another process decides by. A DNS-over-HTTPS lookup counts when the handle or lexicon authority it asks about is at a sandbox host.
  */
 export const isSandboxAddress = (url: URL): boolean => {
-  const handle = dohHandle(url);
+  const name = dohHandle(url) ?? dohLexicon(url);
 
   return (
     url.hostname === PLC_HOST ||
     JETSTREAM_HOSTS.has(url.hostname) ||
     APPVIEW_HOSTS.has(url.hostname) ||
     isSandboxHost(url.hostname) ||
-    (handle !== undefined && isSandboxHost(handle))
+    (name !== undefined && isSandboxHost(name))
   );
 };
 
@@ -57,8 +57,8 @@ export const isWellKnownDid = (url: URL): boolean =>
 export const isHandleLookup = (url: URL): boolean =>
   isWellKnownDid(url) || dohHandle(url) !== undefined;
 
-/** The `_atproto` handle a DNS-over-HTTPS query asks about, if that's what it is. */
-export const dohHandle = (url: URL): string | undefined => {
+/** The domain under `prefix` that a DNS-over-HTTPS TXT query asks about, if that's what it is. */
+const dohTxt = (url: URL, prefix: string): string | undefined => {
   if (
     !DOH_HOSTS.has(url.hostname) ||
     !["/dns-query", "/resolve"].includes(url.pathname)
@@ -69,17 +69,29 @@ export const dohHandle = (url: URL): string | undefined => {
   const name = (url.searchParams.get("name") ?? "").replace(/\.$/u, "");
   const type = url.searchParams.get("type") ?? "A";
 
-  return name.startsWith("_atproto.") && ["TXT", "16"].includes(type)
-    ? name.slice("_atproto.".length)
+  return name.startsWith(prefix) && ["TXT", "16"].includes(type)
+    ? name.slice(prefix.length)
     : undefined;
 };
 
-/** A DNS-over-HTTPS JSON answer, in full as Cloudflare and Google send it (resolvers check the flags): the handle's DID as a TXT record, or no such name. */
+/** The `_atproto` handle a DNS-over-HTTPS query asks about, if that's what it is. */
+export const dohHandle = (url: URL): string | undefined =>
+  dohTxt(url, "_atproto.");
+
+/** The lexicon authority a DNS-over-HTTPS query asks about, `_lexicon.<authority>`, if that's what it is: the DID whose repo publishes the lexicons under it. */
+export const dohLexicon = (url: URL): string | undefined =>
+  dohTxt(url, "_lexicon.");
+
+/** The domain whose `_lexicon` record names the DID that publishes a lexicon: its NSID but the last segment, reversed. `com.example.room` is `example.com`'s, and `com.example.chat.message` is `chat.example.com`'s. */
+export const lexiconAuthority = (nsid: string): string =>
+  nsid.split(".").slice(0, -1).reverse().join(".");
+
+/** A DNS-over-HTTPS JSON answer, in full as Cloudflare and Google send it (resolvers check the flags): a DID as the TXT record at `queried` (such as `_atproto.alice.test`), or no such name. */
 export const dohAnswer = (
-  handle: string,
+  queried: string,
   did: string | undefined
 ): Response => {
-  const name = `_atproto.${handle}.`;
+  const name = `${queried}.`;
 
   return Response.json(
     {

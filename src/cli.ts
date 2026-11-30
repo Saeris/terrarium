@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
+import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import {
   argument,
@@ -146,6 +147,15 @@ const app = command(
     ),
     argument(name("name"), schema(v.string())),
     argument(name("file"), schema(v.string())),
+    url
+  ),
+  command(
+    name("lexicons"),
+    description(
+      "Publish lexicons from an account, as the network finds them: each in its repo, and its domain's _lexicon record naming its DID. From a lexicon's JSON file, or a directory of them"
+    ),
+    argument(name("name"), schema(v.string())),
+    argument(name("path"), schema(v.string())),
     url
   ),
   command(
@@ -401,6 +411,26 @@ if (!result.ok) {
           file === "-"
             ? await text(process.stdin)
             : await readFile(file, "utf8")
+      });
+      break;
+    }
+    case "/lexicons": {
+      const { url: base, name: account, path } = result.model;
+      // A directory holds lexicons as their repos do, one to a file, nested by NSID.
+      const files = (await stat(path)).isDirectory()
+        ? (await readdir(path, { recursive: true }))
+            .filter((file) => file.endsWith(".json"))
+            .map((file) => join(path, file))
+        : [path];
+      const lexicons = await Promise.all(
+        files.map(async (file): Promise<unknown> =>
+          JSON.parse(await readFile(file, "utf8"))
+        )
+      );
+
+      await call(base, `/accounts/${account}/lexicons`, {
+        method: "POST",
+        body: JSON.stringify(lexicons)
       });
       break;
     }

@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer, type ViteDevServer } from "vite";
+import { createServer, type ServerOptions, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { loadConfig, provision, type TerrariumConfig } from "../config";
 import { isRunning, startServer, type Server } from "../server";
@@ -36,10 +36,11 @@ const notesOf = async (did: string): Promise<string[]> => {
 const accountAt = async (url: string, name: string): Promise<Account> =>
   (await (await fetch(`${url}/accounts/${name}`)).json()) as Account;
 
-/** A dev server, as `vite dev` makes one: outside Vitest, which this file runs in. */
+/** A dev server, as `vite dev` makes one: outside Vitest, which this file runs in. Without a port of its own unless it's given `server` options. */
 const develop = async (
   root: string,
-  options: TerrariumConfig
+  options: TerrariumConfig,
+  server: ServerOptions = { middlewareMode: true }
 ): Promise<ViteDevServer> => {
   vi.stubEnv("VITEST", undefined);
 
@@ -48,7 +49,7 @@ const develop = async (
       configFile: false,
       root,
       logLevel: "silent",
-      server: { middlewareMode: true },
+      server,
       plugins: [terrarium(options)]
     });
   } finally {
@@ -85,6 +86,15 @@ describe("the Vite plugin", () => {
                 rkey: "menu",
                 record: { text: `at ${venue.did}` }
               }
+            ],
+            lexicons: [
+              {
+                lexicon: 1,
+                id: "dev.terrarium.test.table",
+                defs: {
+                  main: { type: "space", key: "any", collections: [NOTE] }
+                }
+              }
             ]
           }
         }
@@ -104,6 +114,20 @@ describe("the Vite plugin", () => {
         ).text()
       ).resolves.toBe(venue.did);
       await expect(notesOf(venue.did)).resolves.toEqual([`at ${venue.did}`]);
+    });
+
+    it("publishes the config's lexicons, where a PDS looks a space type up", async () => {
+      const venue = await accountAt(url, "venue");
+      const answer = (await (
+        await fetch(
+          "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT",
+          { headers: { accept: "application/dns-json" } }
+        )
+      ).json()) as { Answer?: { data: string }[] };
+
+      expect(answer.Answer?.map(({ data }) => data)).toEqual([
+        `"did=${venue.did}"`
+      ]);
     });
 
     it("keeps the sandbox through a restart, and writes the config's records again", async () => {
@@ -161,6 +185,46 @@ describe("the Vite plugin", () => {
       expect(running.terrarium.account("alice")?.handle).toBe("alice.test");
       await expect(isRunning(running.url)).resolves.toBe(true);
     }, 60_000);
+
+    // Every PDS fetches an OAuth client's metadata at the client's own address, which for an app under `vite dev` has to be inside the sandbox.
+    it("puts the dev server inside it at the app's host while the dev server runs", async () => {
+      await writeFile(
+        join(root, "index.html"),
+        "<!doctype html><title>Inside the sandbox</title>"
+      );
+
+      const server = await develop(
+        root,
+        { port: 27_200, app: "web.internal" },
+        { host: "127.0.0.1", port: 27_250, strictPort: true }
+      );
+
+      await server.listen();
+      await vi.waitFor(() => {
+        expect(running.apps.list()).toEqual([
+          { host: "web.internal", url: "http://127.0.0.1:27250" }
+        ]);
+      });
+
+      const page = await running.terrarium.fetch(
+        new Request("https://web.internal/")
+      );
+
+      await expect(page.text()).resolves.toContain("Inside the sandbox");
+
+      await server.close();
+
+      // A sandbox that outlives it has nothing at that host any more.
+      expect(running.apps.list()).toEqual([]);
+    }, 60_000);
+
+    it("says so when a dev server in middleware mode, which has no address of its own, is asked to go inside it", async () => {
+      await expect(
+        develop(root, { port: 27_200, app: "web.internal" })
+      ).rejects.toThrow(
+        /in middleware mode, where it has no address of its own/u
+      );
+    });
   });
 
   it("leaves Vitest's own server alone", async () => {
