@@ -1,9 +1,17 @@
 import { defineConfig } from "vite-plus";
-import { lint, fmt } from "@saeris/configs";
+import { lint, fmt, mergeLint } from "@saeris/configs";
 import manifest from "./package.json" with { type: "json" };
 
 export default defineConfig({
-  lint,
+  lint: mergeLint(lint, {
+    overrides: [
+      {
+        // The CLI and the reference PDS's process speak on stdout and stderr: what they print is what they're for.
+        files: ["src/cli.ts", "src/run.ts", "src/reference-child.ts"],
+        rules: { "no-console": "off" }
+      }
+    ]
+  }),
   fmt,
   // ── Tasks (Vite Task) ───────────────────────────────────────────────
   run: {
