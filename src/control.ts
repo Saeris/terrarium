@@ -161,7 +161,10 @@ const reachableBy = (request: Request): ((address: string) => string) => {
   return (address) =>
     hostname === null
       ? address
-      : address.replace(/^([a-z]+:\/\/)0\.0\.0\.0(?=:)/u, `$1${hostname}`);
+      : address.replace(
+          /^(?<scheme>[a-z]+:\/\/)0\.0\.0\.0(?=:)/u,
+          `$<scheme>${hostname}`
+        );
 };
 
 export const control =

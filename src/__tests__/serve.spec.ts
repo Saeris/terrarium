@@ -19,7 +19,9 @@ const answer = async (socket: Socket): Promise<string> =>
       received += chunk.toString("latin1");
 
       const [head = "", body = ""] = received.split("\r\n\r\n");
-      const length = Number(/content-length: (\d+)/iu.exec(head)?.[1] ?? 0);
+      const length = Number(
+        /content-length: (?<bytes>\d+)/iu.exec(head)?.groups?.["bytes"] ?? 0
+      );
 
       if (received.includes("\r\n\r\n") && body.length >= length) {
         socket.off("data", onData);

@@ -14,13 +14,21 @@ const candidates = (): string[] => {
   const x86 = process.env["PROGRAMFILES(X86)"];
 
   if (process.platform === "win32") {
-    return [PROGRAMFILES, x86, LOCALAPPDATA]
-      .filter((root) => root !== undefined)
-      .flatMap((root) => [
-        join(root, "Google", "Chrome", "Application", "chrome.exe"),
-        join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
-        join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
-      ]);
+    return [PROGRAMFILES, x86, LOCALAPPDATA].flatMap((root) =>
+      root === undefined
+        ? []
+        : [
+            join(root, "Google", "Chrome", "Application", "chrome.exe"),
+            join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+            join(
+              root,
+              "BraveSoftware",
+              "Brave-Browser",
+              "Application",
+              "brave.exe"
+            )
+          ]
+    );
   }
 
   if (process.platform === "darwin") {

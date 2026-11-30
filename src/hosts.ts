@@ -84,7 +84,7 @@ export const dohLexicon = (url: URL): string | undefined =>
 
 /** The domain whose `_lexicon` record names the DID that publishes a lexicon: its NSID but the last segment, reversed. `com.example.room` is `example.com`'s, and `com.example.chat.message` is `chat.example.com`'s. */
 export const lexiconAuthority = (nsid: string): string =>
-  nsid.split(".").slice(0, -1).reverse().join(".");
+  nsid.split(".").slice(0, -1).toReversed().join(".");
 
 /** A DNS-over-HTTPS JSON answer, in full as Cloudflare and Google send it (resolvers check the flags): a DID as the TXT record at `queried` (such as `_atproto.alice.test`), or no such name. */
 export const dohAnswer = (
