@@ -1,4 +1,7 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { Readable } from "node:stream";
 import * as v from "valibot";
 import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
@@ -44,61 +47,95 @@ const appSchema = v.object({
 export const parseApp = (input: unknown): App => v.parse(appSchema, input);
 
 /** Headers that describe one hop, not the request. */
-const HOP_BY_HOP = [
+const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
   "proxy-connection",
   "transfer-encoding",
   "upgrade",
   "host"
-];
+]);
 
-/** Send a request addressed to the app's sandbox host on to where it runs. */
+/**
+ * Send a request addressed to the app's sandbox host on to where it runs, as it was made. Not with `fetch`, which says every request it sends is a `cors` one: a navigation the app's dev server would let through, such as an OAuth callback, would arrive as a cross-site request it refuses.
+ */
 const forwardTo =
   (origin: string) =>
   async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const headers = new Headers(request.headers);
+    const headers: Record<string, string> = {};
 
-    for (const name of HOP_BY_HOP) {
-      headers.delete(name);
+    for (const [name, value] of request.headers) {
+      if (!HOP_BY_HOP.has(name)) {
+        headers[name] = value;
+      }
     }
 
-    headers.set("x-forwarded-host", url.host);
-    headers.set("x-forwarded-proto", url.protocol.replace(/:$/u, ""));
+    headers["x-forwarded-host"] = url.host;
+    headers["x-forwarded-proto"] = url.protocol.replace(/:$/u, "");
+    // Asked for uncompressed, as a `fetch` would hand it on: whatever reads it next reads it as it is.
+    headers["accept-encoding"] = "identity";
 
     const body =
       request.method === "GET" || request.method === "HEAD"
         ? undefined
-        : await request.arrayBuffer();
+        : Buffer.from(await request.arrayBuffer());
+    const to = new URL(`${url.pathname}${url.search}`, origin);
 
-    try {
-      const response = await fetch(
-        new URL(`${url.pathname}${url.search}`, origin),
+    return new Promise((resolve) => {
+      const asking = (to.protocol === "https:" ? httpsRequest : httpRequest)(
+        to,
         {
           method: request.method,
-          headers,
-          redirect: "manual",
-          ...(body !== undefined && { body })
+          headers: {
+            ...headers,
+            ...(body !== undefined && { "content-length": String(body.length) })
+          }
+        },
+        (incoming) => {
+          const answer = new Headers();
+
+          for (const [name, value] of Object.entries(incoming.headers)) {
+            if (HOP_BY_HOP.has(name)) {
+              continue;
+            }
+
+            for (const each of [value ?? []].flat()) {
+              answer.append(name, each);
+            }
+          }
+
+          const status = incoming.statusCode ?? 502;
+          const empty =
+            status === 204 || status === 304 || request.method === "HEAD";
+
+          if (empty) {
+            incoming.resume();
+          }
+
+          resolve(
+            new Response(
+              empty ? null : (Readable.toWeb(incoming) as ReadableStream),
+              {
+                status,
+                statusText: incoming.statusMessage ?? "",
+                headers: answer
+              }
+            )
+          );
         }
       );
-      // fetch has already decoded the body, so it no longer matches these.
-      const answer = new Headers(response.headers);
 
-      answer.delete("content-encoding");
-      answer.delete("content-length");
-
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: answer
+      asking.on("error", (error) => {
+        resolve(
+          new Response(
+            `${url.host} is at ${origin}, which didn't answer (${String(error)}).`,
+            { status: 502 }
+          )
+        );
       });
-    } catch (error) {
-      return new Response(
-        `${url.host} is at ${origin}, which didn't answer (${String(error)}).`,
-        { status: 502 }
-      );
-    }
+      asking.end(body);
+    });
   };
 
 export const createApps = async (

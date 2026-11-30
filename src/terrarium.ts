@@ -610,6 +610,8 @@ export const createTerrarium = async ({
     });
     const engine = await referenceEngine({
       secrets,
+      // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
+      host: listen ? host : DEFAULT_HOST,
       port,
       control: api.url,
       dir: dir === undefined ? undefined : resolve(dir, "reference")

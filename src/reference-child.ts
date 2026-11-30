@@ -51,6 +51,13 @@ const { PDS, envToCfg, envToSecrets, readEnv } =
 
 const env = readEnv();
 const pds = await PDS.create(envToCfg(env), envToSecrets(env));
+const listen = pds.app.listen.bind(pds.app);
+
+// It's given only a port, which on its own is every address this machine has, the LAN's included: it listens where the sandbox does instead.
+Object.assign(pds.app, {
+  listen: (port: number) =>
+    listen(port, process.env["TERRARIUM_REFERENCE_HOST"] ?? "127.0.0.1")
+});
 
 await pds.start();
 console.log(JSON.stringify({ ready: true }));

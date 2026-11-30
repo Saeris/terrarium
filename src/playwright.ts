@@ -1,4 +1,10 @@
-import type { BrowserContext, Page, Route } from "playwright-core";
+import type {
+  BrowserContext,
+  Locator,
+  Page,
+  Request as PageRequest,
+  Route
+} from "playwright-core";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
@@ -57,6 +63,65 @@ const hop = (to: string, response: Response): Fulfilment => ({
   body: `<!doctype html><meta http-equiv="refresh" content="0;url=${attribute(to)}"><script>const to = new URL(${JSON.stringify(to)}); to.hash ||= location.hash; location.replace(to)</script>`
 });
 
+/** The site an address is part of, as a browser compares them for `Sec-Fetch-Site`: its scheme and its last two labels, since the sandbox's `.test` and `.internal` aren't public suffixes. An IP address is a site of its own. */
+const siteOf = ({ protocol, hostname }: URL): string =>
+  `${protocol}//${/^[\d.]+$|:/u.test(hostname) ? hostname : hostname.split(".").slice(-2).join(".")}`;
+
+/** `Sec-Fetch-Dest` for each kind of request a page makes that isn't a navigation. */
+const DESTINATIONS: Readonly<Record<string, string>> = {
+  font: "font",
+  image: "image",
+  manifest: "manifest",
+  script: "script",
+  stylesheet: "style",
+  texttrack: "track"
+};
+
+/**
+ * The fetch metadata a browser sends with a request, which Chromium adds only after Playwright has handed the request over, so a routed request has none. A server that checks it refuses the request without it: the reference PDS's sign-in page does. What the request already says is kept.
+ *
+ * Playwright can't say which mode a page's `fetch` asked for, so one to the page's own origin is taken to be `same-origin`, the mode the reference PDS's page asks for and the strictest a server can expect of it.
+ */
+const fetchMetadata = (
+  request: PageRequest,
+  headers: Readonly<Record<string, string>>
+): Record<string, string> => {
+  const target = new URL(request.url());
+  const from = headers["origin"] ?? headers["referer"];
+  const site =
+    from === undefined
+      ? // Nothing started it but the browser, as `page.goto` does.
+        "none"
+      : from === "null"
+        ? "cross-site"
+        : new URL(from).origin === target.origin
+          ? "same-origin"
+          : siteOf(new URL(from)) === siteOf(target)
+            ? "same-site"
+            : "cross-site";
+  const navigation = request.isNavigationRequest();
+  const type = request.resourceType();
+  const mode = navigation
+    ? "navigate"
+    : type === "fetch" || type === "xhr" || type === "eventsource"
+      ? site === "same-origin"
+        ? "same-origin"
+        : "cors"
+      : "no-cors";
+  const dest = navigation
+    ? request.frame().parentFrame() === null
+      ? "document"
+      : "iframe"
+    : (DESTINATIONS[type] ?? "empty");
+
+  return {
+    "sec-fetch-site": site,
+    "sec-fetch-mode": mode,
+    "sec-fetch-dest": dest,
+    ...headers
+  };
+};
+
 /** Follow a redirect chain as a browser does: 307 and 308 keep the method and body, the rest become a GET. Terrarium answers what it owns; the rest goes to the network. */
 const follow = async (
   first: Request,
@@ -105,7 +170,9 @@ export const route = async (
   const answer = async (intercepted: Route): Promise<void> => {
     const request = intercepted.request();
     const body = request.postDataBuffer();
-    const headers = Object.entries(await request.allHeaders()).filter(
+    const headers = Object.entries(
+      fetchMetadata(request, await request.allHeaders())
+    ).filter(
       // HTTP/2 pseudo-headers aren't headers a Request can carry.
       ([name]) => !name.startsWith(":")
     );
@@ -191,7 +258,7 @@ export const route = async (
 };
 
 /**
- * Sign an account in on its PDS's own page, as a person would, once the app under test has sent the page there: the password, then Allow. Resolves when the PDS has sent the page back to the app. When the PDS won't let it through, it throws with what the page says, rather than leaving a test to time out on a page that never moves.
+ * Sign an account in on its PDS's own page, as a person would, once the app under test has sent the page there: on Cirrus, the password, then Allow; on the reference PDS, the password and Sign in, then Authorize. Resolves when the PDS has sent the page back to the app. When the PDS won't let it through, it throws with what the page says, rather than leaving a test to time out on a page that never moves.
  *
  *     await page.getByRole("button", { name: "Sign in" }).click();
  *     await signIn(page, alice);
@@ -204,13 +271,82 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
     (url) => onPds(url) && url.pathname === "/oauth/authorize"
   );
 
-  const allow = page.getByRole("button", { name: "Allow" });
+  /** What happens next: the PDS sends the page back to the app (undefined), or shows `stays`. Only one of them happens: the other gives up when the page goes, unheard. */
+  const next = async (stays: Locator): Promise<Locator | undefined> => {
+    const leaves = async (): Promise<undefined> => {
+      await page.waitForURL((url) => !onPds(url));
 
-  // An authorization the PDS refused outright (an unknown client, a redirect the client doesn't list) gets a page with no form.
-  if ((await allow.count()) === 0) {
-    throw new Error(
+      return undefined;
+    };
+    const shows = async (): Promise<Locator> => {
+      await stays.first().waitFor();
+
+      return stays;
+    };
+
+    try {
+      return await Promise.any([leaves(), shows()]);
+    } catch (error) {
+      throw new Error(
+        `${account.handle}'s PDS kept the page, without saying why.`,
+        { cause: error }
+      );
+    }
+  };
+  const refusedTheSignIn = async (said: Locator): Promise<Error> =>
+    new Error(
+      `${account.handle}'s PDS refused the sign-in: ${await said.first().innerText()}`
+    );
+  /** An authorization the PDS refused outright (an unknown client, a redirect the client doesn't list) gets a page with no form. */
+  const refusedTheAuthorization = async (): Promise<Error> =>
+    new Error(
       `${account.handle}'s PDS refused the authorization: ${await page.locator("body").innerText()}`
     );
+
+  if (account.engine === "reference") {
+    const password = page.getByLabel("Password", { exact: true });
+    const authorize = page.getByRole("button", { name: "Authorize" });
+    const alert = page.getByRole("alert");
+
+    if ((await password.or(authorize).count()) === 0) {
+      throw await refusedTheAuthorization();
+    }
+
+    // A device it already knows the account on goes straight to consent.
+    if ((await password.count()) > 0) {
+      const identifier = page.getByLabel("Username or Email");
+
+      // Filled in already when the app named the account.
+      if ((await identifier.inputValue()) === "") {
+        await identifier.fill(account.handle);
+      }
+
+      await password.fill(account.password);
+      await page.getByRole("button", { name: "Sign in" }).click();
+
+      // An app it has already authorized is sent back without asking again.
+      if ((await next(authorize.or(alert))) === undefined) {
+        return;
+      }
+
+      if (await alert.isVisible()) {
+        throw await refusedTheSignIn(alert);
+      }
+    }
+
+    await authorize.click();
+
+    if ((await next(alert)) !== undefined) {
+      throw await refusedTheSignIn(alert);
+    }
+
+    return;
+  }
+
+  const allow = page.getByRole("button", { name: "Allow" });
+
+  if ((await allow.count()) === 0) {
+    throw await refusedTheAuthorization();
   }
 
   if (await allow.isDisabled()) {
@@ -224,29 +360,8 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
   await allow.click();
 
   const refusal = page.locator(".error-message");
-  const leaves = async (): Promise<undefined> => {
-    await page.waitForURL((url) => !onPds(url));
 
-    return undefined;
-  };
-  const refused = async (): Promise<string> => {
-    await refusal.waitFor();
-
-    return refusal.innerText();
-  };
-  let reason: string | undefined;
-
-  try {
-    // Only one of them happens: the other gives up when the page goes, unheard.
-    reason = await Promise.any([leaves(), refused()]);
-  } catch (error) {
-    throw new Error(
-      `${account.handle}'s PDS kept the page, without saying why.`,
-      { cause: error }
-    );
-  }
-
-  if (reason !== undefined) {
-    throw new Error(`${account.handle}'s PDS refused the sign-in: ${reason}`);
+  if ((await next(refusal)) !== undefined) {
+    throw await refusedTheSignIn(refusal);
   }
 };

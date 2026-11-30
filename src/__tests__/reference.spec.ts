@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
@@ -115,6 +116,20 @@ describe("an account on the reference PDS", () => {
     await expect(resolved.json()).resolves.toEqual({ did: alice.did });
   });
 
+  // A browser asks for compression, and so does Node's `fetch` on its way to the control API: every consumer of the sandbox's `fetch` reads a body as it is, as a `fetch` of its own would give it, so one still compressed is unreadable, or read twice over.
+  it("answers a request that accepts compression with a body that can be read as it is", async () => {
+    const metadata = await terrarium.fetch(
+      new Request(`${bob.endpoint}/.well-known/oauth-authorization-server`, {
+        headers: { "accept-encoding": "gzip, deflate, br, zstd" }
+      })
+    );
+
+    expect(metadata.headers.get("content-encoding")).toBeNull();
+    await expect(metadata.json()).resolves.toMatchObject({
+      issuer: bob.endpoint
+    });
+  });
+
   it("won't take a handle it can't vouch for itself", async () => {
     await expect(
       terrarium.createAccount({
@@ -143,5 +158,51 @@ describe("an account on the reference PDS", () => {
 
       await expect(resolved.json()).resolves.toEqual({ did: account.did });
     }
+  }, 60_000);
+});
+
+// A sandbox on this machine's loopback, as `terrarium start` runs by default, is nobody else's: its accounts' passwords are "password", and the reference PDS takes them like any other.
+describe("the reference PDS's own port", () => {
+  let terrarium: Terrarium;
+  let carol: Account;
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium({
+      listen: true,
+      ports: { plc: 26_310, jetstream: 26_320, pds: 26_400 }
+    });
+    carol = await terrarium.createAccount({
+      name: "carol",
+      engine: "reference"
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium.dispose();
+  });
+
+  it("is on the sandbox's host, and no other address this machine has", async () => {
+    const { port } = new URL(carol.local ?? "");
+    const elsewhere = [
+      "[::1]",
+      ...Object.values(networkInterfaces())
+        .flat()
+        .filter((address) => address?.family === "IPv4" && !address.internal)
+        .map((address) => address?.address ?? "")
+    ];
+
+    expect(new URL(carol.local ?? "").hostname).toBe("127.0.0.1");
+    expect((await fetch(`${carol.local ?? ""}/xrpc/_health`)).status).toBe(200);
+
+    const reached = await Promise.all(
+      elsewhere.map(async (address) =>
+        fetch(`http://${address}:${port}/xrpc/_health`).then(
+          () => address,
+          () => undefined
+        )
+      )
+    );
+
+    expect(reached.filter((address) => address !== undefined)).toEqual([]);
   }, 60_000);
 });
