@@ -7,6 +7,23 @@
 
 
 
+
+## 0.6.1
+<sub>2026-11-30</sub>
+
+- [#17](https://github.com/Saeris/terrarium/pull/17)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  `LexiconDocument` takes a lexicon as it comes to hand, with no cast. It asked for `lexicon` as the literal `1` and carried an index signature, so `publishLexicons` and an account's `lexicons` in the Vite plugin refused a lexicon imported from its JSON file or written as a plain object, where `lexicon` is a number, which is how the README's own example has it, and one typed by a library's interface, such as Valicon's `LexiconDoc`. What's published is still checked when it's published: a `lexicon` that isn't 1 is refused then.
+- [#18](https://github.com/Saeris/terrarium/pull/18)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  Fixes for stopping a sandbox, found by a program that holds one and opens Edge on its proxy.
+
+  - Closing the sandbox (`server.close()`) no longer waits on the browsers using its proxy. It waited for a browser to close each tunnel it had open through the proxy, and forever on a tunnel whose far end had hung up if the browser sent anything more on it, as Edge does on the connections it keeps open to Microsoft's services, answering the far end's hang-up with a TLS goodbye: a sandbox Edge had sat idle on for a minute or two took from half a minute to over three minutes to close. The proxy now ends every tunnel when it closes.
+  - If the reference PDS's process stops under a running sandbox, the process holding the sandbox keeps running, and Terrarium says on stderr that it lost the reference PDS's firehose. Reconnecting to the firehose failed with an unhandled `ECONNREFUSED`, which ended that process, and a Ctrl+C stops the reference PDS's process too, so a program stopping things in its own order on Ctrl+C was ended part way through.
+  - The README says what a program holding a sandbox can do on Ctrl+C: not wait for `dispose()` while a Cirrus account is running. Miniflare, which runs each Cirrus, stops its `workerd` and ends the process itself on SIGINT, SIGTERM and SIGHUP, with no option to leave them to the program, so a handler of the program's own gets no further than its first `await`.
+- [#19](https://github.com/Saeris/terrarium/pull/19)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  `terrarium browser` starts a browser signed in to no one. On Windows, Edge signed the new profile in to the Microsoft account Windows was signed in with, by itself, and synced that account's settings, startup pages and site permissions into it, so a browser trusting the proxy's certificates held the person's account and their data, in a temporary folder. Every browser it starts now has `--disable-features=msImplicitSignin`, which stops Edge signing in by itself, and `--disable-sync`, which keeps anything from syncing if someone signs in. A profile an earlier `terrarium browser` made may be signed in already: delete it from `terrarium-browser` in the system's temporary directory. The README says what a browser started some other way on the proxy needs, Edge under Playwright included.
+- [#19](https://github.com/Saeris/terrarium/pull/19)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  Creating an account on the reference PDS no longer fails now and then with `UpstreamFailure` (`Terrarium couldn't reach the sandbox at http://127.0.0.1:… for https://plc.directory/… (ECONNRESET: read ECONNRESET)`) on a busy machine. The reference PDS, like any process `@saeris/terrarium/register` points at the sandbox, keeps its connection to the sandbox's control API open between requests, and the control API closed a connection once it had been idle for 6 seconds, as a Node server does by default. When the sandbox's process was busy as that time ran out, it closed connections that already had a request waiting in them, which the operating system answers by resetting the connection, and the request, such as the PDS publishing a new account's DID, was lost. The control API, the PLC directory's port and Jetstream's port now leave an idle connection for the client to close.
+
 ## 0.6.0
 <sub>2026-11-30</sub>
 
