@@ -18,7 +18,7 @@ export type { AccountConfig, TerrariumConfig, TerrariumPlugin } from "./config";
  *         terrarium({
  *           accounts: {
  *             alice: {},
- *             venue: { handle: "venue.example.com", records: (venue) => menu(venue.did) }
+ *             venue: { handle: "venue.example.dev", records: (venue) => menu(venue.did) }
  *           }
  *         })
  *       ]

@@ -5,12 +5,13 @@ import {
 } from "@getcirrus/space-conformance";
 import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+// From the package's entry, as an app testing against both engines imports them.
 import {
   createTerrarium,
   type Account,
   type EngineName,
   type Terrarium
-} from "../terrarium";
+} from "../index";
 
 /**
  * What a hackathon team builds on: a space hosted on one PDS, with members whose own PDSes are other implementations. A member writes to it from their PDS, the host learns of the write, and an app syncing the space reads it from the member's PDS with the credential the host issued. Each PDS passing the conformance suite on its own doesn't show the two talk to each other; this does, both ways round.

@@ -1,10 +1,11 @@
 import { passthrough } from "msw";
 import { http, type HttpHandler } from "msw/http";
 import { ws, type WebSocketHandler } from "msw/ws";
-import { JETSTREAM_HOSTS } from "./hosts";
-import { accept, SUBSCRIBE } from "./jetstream";
-import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { accept, JETSTREAM_SOCKETS } from "./jetstream";
 import type { Terrarium } from "./terrarium";
+
+/** Made once for the process, however many sandboxes have handlers: a link per call would leave another listener on Mock Service Worker's shared channel each time. */
+const jetstream = ws.link(JETSTREAM_SOCKETS);
 
 /**
  * Mock Service Worker handlers that hand Terrarium every request addressed to it: `plc.directory`, the accounts' PDSes at `*.terrarium.test`, their handles, DNS-over-HTTPS lookups of those handles, and Bluesky's Jetstream. The code under test keeps its real configuration and never learns the difference.
@@ -26,23 +27,17 @@ export const handlers = (
     ({ request }) => terrarium.owns(request.url),
     async ({ request }) => terrarium.fetch(request)
   ),
-  ...[...JETSTREAM_HOSTS].flatMap((host) =>
-    [SUBSCRIBE, SUBSCRIBE_EVENTS].map((path) =>
-      ws
-        .link(`wss://${host}${path}`)
-        .addEventListener("connection", ({ client }) => {
-          const connection = accept(terrarium.jetstream, client.url, {
-            send(frame) {
-              client.send(frame);
-            },
-            close(code, reason) {
-              client.close(code, reason);
-            }
-          });
+  jetstream.addEventListener("connection", ({ client }) => {
+    const connection = accept(terrarium.jetstream, client.url, {
+      send(frame) {
+        client.send(frame);
+      },
+      close(code, reason) {
+        client.close(code, reason);
+      }
+    });
 
-          client.addEventListener("message", () => connection?.receive());
-          client.addEventListener("close", () => connection?.close());
-        })
-    )
-  )
+    client.addEventListener("message", () => connection?.receive());
+    client.addEventListener("close", () => connection?.close());
+  })
 ];

@@ -18,6 +18,7 @@ export {
   DEFAULT_PASSWORD,
   DEFAULT_PORTS,
   type Account,
+  type EngineName,
   type NewAccount,
   type Seeded,
   type SeedRecord,

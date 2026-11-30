@@ -24,7 +24,9 @@ Every account is a real `did:plc`, registered with a local PLC directory that en
 
 So an app keeps its real configuration: atcute's resolvers with their defaults, Bluesky's Jetstream URL, a PDS from a DID document. Any other `.test` host is Terrarium's too, and gets a 502, so nothing aimed at the sandbox can leak.
 
-**A handle can be a real domain.** An app that finds an account by a handle it knows, such as its own main account at `example.com`, finds the sandbox's account there instead: make one with `{ handle: "example.com" }` (or `terrarium accounts create site --handle example.com`), and that handle's `/.well-known/atproto-did` and DNS-over-HTTPS lookups are answered with the account's DID. Nothing else at the domain is touched. The DID is the sandbox's own, since nobody can mint a real account's DID, which is a reason for apps to find accounts by handle rather than by a hard-coded DID.
+**A handle can be a real domain.** An app that finds an account by a handle it knows, such as its own main account at `example.dev`, finds the sandbox's account there instead: make one with `{ handle: "example.dev" }` (or `terrarium accounts create site --handle example.dev`), and that handle's `/.well-known/atproto-did` and DNS-over-HTTPS lookups are answered with the account's DID. Nothing else at the domain is touched. The DID is the sandbox's own, since nobody can mint a real account's DID, which is a reason for apps to find accounts by handle rather than by a hard-coded DID.
+
+Not `example.com`, `example.org` or `example.net`, or anything under them: atproto's own resolvers (`@atproto/identity`'s, and the reference PDS's) refuse to fetch anything there, so a handle at one resolves only by a DNS lookup the sandbox answers, which a test's own process [doesn't have](#-not-yet).
 
 ## 📦 Installation
 
@@ -50,7 +52,16 @@ server.listen({ onUnhandledFrame: "error" });
 // Your code, unchanged: resolves alice's DID at plc.directory, signs in at https://alice.terrarium.test, follows Jetstream.
 ```
 
-Requests Terrarium doesn't own fall through to your handlers. Its own traffic to its PDS runtimes is let through.
+Requests Terrarium doesn't own fall through to your handlers. Its own traffic to its PDS runtimes is let through, but Mock Service Worker sees every connection the process makes, so its lifecycle events show each request to an account's PDS twice: once at the PDS's address, and once at `http://127.0.0.1:<port>`, where Terrarium hands it to the PDS. To count only your app's requests, leave out the ones `terrarium.internal` claims:
+
+```ts
+server.events.on("request:start", ({ request }) => {
+  if (terrarium.internal(request.url)) {
+    return; // Terrarium handing a request to a PDS
+  }
+  // ...
+});
+```
 
 ### In a browser, with Playwright
 
@@ -83,7 +94,7 @@ An app’s dev server, or any script, can use a running sandbox (`terrarium star
 TERRARIUM_URL=http://127.0.0.1:2580 node --import @saeris/terrarium/register server.js
 ```
 
-That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, and everything else goes where it always did. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
+That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
 
 Or let `terrarium run` do both, in one shell:
 
@@ -109,7 +120,7 @@ export default defineConfig({
       accounts: {
         alice: {},
         venue: {
-          handle: "venue.example.com",
+          handle: "venue.example.dev",
           records: (venue) => menu(venue.did) // [{ collection, rkey, record }]
         }
       }
@@ -159,7 +170,7 @@ await page.goto(app.url); // with route(context, terrarium)
 
 ### Keeping everything off the network
 
-By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To prove a test never leaves the sandbox, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through.
+By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To prove a test never leaves the sandbox, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through.
 
 | Where                | How                                                              |
 | -------------------- | ---------------------------------------------------------------- |
@@ -309,7 +320,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 
 ### Without an interceptor
 
-The sandbox can also be called directly, with no ports open: every service is reached through its `fetch`.
+The sandbox can also be called directly, without an interceptor or a server's ports: every service is reached through its `fetch`. Its PDSes still run on ports of their own on this machine, which is how Terrarium reaches them: each Cirrus account's `workerd` on a loopback port Miniflare picks, and the reference PDS, once an account needs it, on one Terrarium picks.
 
 ```ts
 import { createTerrarium } from "@saeris/terrarium";
@@ -353,7 +364,7 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 ## 🚧 Not yet
 
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
-- **Node's own DNS.** `_atproto` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`.
+- **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 
 ## 🤝 Contributing
