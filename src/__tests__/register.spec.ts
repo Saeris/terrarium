@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createSocket } from "node:dgram";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -49,6 +50,62 @@ const held = await fetch("https://example.com/.well-known/atproto-did").then((re
 const unheld = await fetch("https://example.org/.well-known/atproto-did").then((response) => response.status);
 console.log(JSON.stringify({ http, local, socket, held, unheld }));
 `;
+
+/** An app looking handles up through Node's own DNS, as `@atproto/identity` does before it tries HTTPS, at the DNS server `DNS_SERVER` names. */
+const DNS = `
+import dns from "node:dns";
+dns.setServers([process.env.DNS_SERVER]);
+const txt = (name) => dns.promises.resolveTxt(name).then((records) => records, (error) => error.code);
+const callback = (name) => new Promise((resolve) => dns.resolveTxt(name, (error, records) => resolve(error ? error.code : records)));
+console.log(JSON.stringify({
+  held: await txt("_atproto.example.com"),
+  sandbox: await callback("_atproto.alice.test"),
+  nobody: await txt("_atproto.nobody.test"),
+  unheld: await txt("_atproto.example.org"),
+  other: await txt("_lexicon.example.org")
+}));
+`;
+
+/** A DNS server that answers every query with "no such name", and remembers the names it was asked, so a test can see what reached a real resolver. */
+const dnsServer = async (): Promise<{
+  address: string;
+  heard: string[];
+  close(): void;
+}> => {
+  const heard: string[] = [];
+  const socket = createSocket("udp4");
+
+  socket.on("message", (query, from) => {
+    const labels: string[] = [];
+
+    // The question's name, as length-prefixed labels after the 12-byte header.
+    for (let at = 12; (query[at] ?? 0) > 0; at += (query[at] ?? 0) + 1) {
+      labels.push(
+        query.subarray(at + 1, at + 1 + (query[at] ?? 0)).toString("ascii")
+      );
+    }
+
+    heard.push(labels.join("."));
+
+    const answer = Buffer.from(query);
+
+    // A response, recursion available, NXDOMAIN, with nothing in it.
+    answer.writeUInt16BE(0x81_83, 2);
+    answer.fill(0, 6, 12);
+    socket.send(answer, from.port, from.address);
+  });
+  await new Promise<void>((resolve) => {
+    socket.bind(0, "127.0.0.1", resolve);
+  });
+
+  return {
+    address: `127.0.0.1:${String(socket.address().port)}`,
+    heard,
+    close() {
+      socket.close();
+    }
+  };
+};
 
 const run = async (
   script: string,
@@ -104,6 +161,7 @@ describe("terrarium in another process", () => {
     ]);
     await writeFile(join(dir, "app.mjs"), APP);
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
+    await writeFile(join(dir, "dns.mjs"), DNS);
   }, 60_000);
 
   afterAll(async () => {
@@ -173,5 +231,60 @@ describe("terrarium in another process", () => {
     expect(stderr).toContain(
       "Terrarium refused a request to https://example.org"
     );
+  }, 60_000);
+
+  // A resolver that asks DNS first takes a real domain's own `_atproto` record over the sandbox's answer by HTTPS, so a sandbox account at that domain would resolve to the real account's DID. And every lookup would leave the machine.
+  it("answers the sandbox's handles over Node's own DNS, and sends nothing else of the sandbox's to a real resolver", async () => {
+    const resolver = await dnsServer();
+
+    try {
+      const { stdout, stderr } = await run(join(dir, "dns.mjs"), [], {
+        TERRARIUM_URL: server.url,
+        DNS_SERVER: resolver.address
+      });
+
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        held: [[`did=${site.did}`]],
+        sandbox: [[`did=${alice.did}`]],
+        // A .test handle nobody holds can't be anywhere else.
+        nobody: "ENOTFOUND",
+        // What the sandbox doesn't hold goes where it always did.
+        unheld: "ENOTFOUND",
+        other: "ENOTFOUND"
+      });
+      expect(resolver.heard).toEqual([
+        "_atproto.example.org",
+        "_lexicon.example.org"
+      ]);
+    } finally {
+      resolver.close();
+    }
+  }, 60_000);
+
+  it("refuses every other TXT lookup when keeping the process off the network, saying what it refused", async () => {
+    const resolver = await dnsServer();
+
+    try {
+      const { stdout, stderr } = await run(join(dir, "dns.mjs"), [], {
+        TERRARIUM_URL: server.url,
+        TERRARIUM_UNOWNED: "refuse",
+        DNS_SERVER: resolver.address
+      });
+
+      expect(JSON.parse(stdout)).toEqual({
+        held: [[`did=${site.did}`]],
+        sandbox: [[`did=${alice.did}`]],
+        nobody: "ENOTFOUND",
+        unheld: "EREFUSED",
+        other: "EREFUSED"
+      });
+      expect(resolver.heard).toEqual([]);
+      expect(stderr).toContain(
+        "Terrarium refused a DNS lookup of _lexicon.example.org"
+      );
+    } finally {
+      resolver.close();
+    }
   }, 60_000);
 });

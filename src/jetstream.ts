@@ -3,6 +3,7 @@ import { fromUint8Array } from "@atcute/car";
 import * as CID from "@atcute/cid";
 import { isCidLink, type CidLink } from "@atcute/cid";
 import * as v from "valibot";
+import { JETSTREAM_HOSTS } from "./hosts";
 import { SUBSCRIBE_EVENTS, subscribeEvents } from "./jetstream-v2";
 
 /**
@@ -361,6 +362,15 @@ export const createJetstream = (): Jetstream => {
 
 /** Bluesky's Jetstream path, which Terrarium's `JetstreamEvent`s are the messages of. */
 export const SUBSCRIBE = "/subscribe";
+
+/** Every address a client subscribes at, on each of Bluesky's hosts and both streams, as one pattern: what Mock Service Worker's `ws.link` takes, since each link it makes listens on a channel it shares across the process and never lets go. */
+export const JETSTREAM_SOCKETS = new RegExp(
+  `^wss://(?:${[...JETSTREAM_HOSTS].join("|")})(?:${SUBSCRIBE}|${SUBSCRIBE_EVENTS})$`.replaceAll(
+    ".",
+    "\\."
+  ),
+  "u"
+);
 
 /** A client's end of a Jetstream socket, as each interceptor has it. */
 export interface JetstreamClient {

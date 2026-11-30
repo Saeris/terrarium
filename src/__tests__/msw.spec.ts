@@ -199,6 +199,31 @@ describe("terrarium behind Mock Service Worker", () => {
     ]);
   });
 
+  // A test file may make a sandbox per suite, each with its own handlers. Each call used to link every Jetstream address afresh, and each link leaves a listener on a channel Mock Service Worker shares across the process, so Node warned of a leak that wasn't the app's.
+  it("gives sandbox after sandbox its handlers in one process without Node warning of a leak", async () => {
+    const warnings: string[] = [];
+    const warned = (warning: Error): void => {
+      warnings.push(warning.name);
+    };
+
+    process.on("warning", warned);
+
+    try {
+      for (let sandbox = 0; sandbox < 3; sandbox++) {
+        handlers(terrarium);
+      }
+
+      // Node says so on a later tick.
+      await new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+    } finally {
+      process.off("warning", warned);
+    }
+
+    expect(warnings).not.toContain("MaxListenersExceededWarning");
+  });
+
   it("leaves everything else to the app's own handlers", async () => {
     await expect(
       (await fetch("https://catalog.example.com/beers/one")).json()

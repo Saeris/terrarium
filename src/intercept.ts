@@ -1,16 +1,19 @@
+import dns from "node:dns";
+import { syncBuiltinESMExports } from "node:module";
+import { callbackify } from "node:util";
 import { passthrough } from "msw";
 import { http } from "msw/http";
 import { setupServer } from "msw/node";
 import { ws } from "msw/ws";
 import * as v from "valibot";
 import { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./control";
-import { SUBSCRIBE } from "./jetstream";
-import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { JETSTREAM_SOCKETS } from "./jetstream";
 import {
-  JETSTREAM_HOSTS,
+  dohHandle,
   isHandleLookup,
   isLoopback,
   isSandboxAddress,
+  isSandboxHost,
   refuse,
   type Unowned
 } from "./hosts";
@@ -18,7 +21,7 @@ import {
 /**
  * This process, pointed at a running sandbox: every request it makes to the sandbox's addresses goes to the sandbox's control API, and Jetstream connections to its local Jetstream, while everything else goes where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine. What `@saeris/terrarium/register` and the Vite plugin do to the process they're in.
  *
- * Interception is Mock Service Worker's. Once per process: a second call, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place.
+ * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS. Once per process: a second call, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place.
  */
 
 export interface InterceptOptions {
@@ -34,10 +37,26 @@ export interface Interception {
 
 const ACTIVE = Symbol.for("@saeris/terrarium/intercept");
 
+/** Made once for the process, as `./msw`'s is: a link per interception would leave another listener on Mock Service Worker's shared channel each time. */
+const jetstream = ws.link(JETSTREAM_SOCKETS);
+
 /** The part of an unhandled WebSocket frame that says where it was going. */
 const socketFrameSchema = v.object({
   connection: v.object({ client: v.object({ url: v.instance(URL) }) })
 });
+
+/** The records in a DNS-over-HTTPS answer, each a quoted string. */
+const dohAnswerSchema = v.object({
+  Answer: v.optional(v.array(v.object({ data: v.string() })))
+});
+
+/** A TXT lookup that failed, as `node:dns` reports one, so a resolver takes it as no such record. */
+const dnsError = (name: string, code: string, detail = ""): Error =>
+  Object.assign(new Error(`queryTxt ${code} ${name}${detail}`), {
+    code,
+    syscall: "queryTxt",
+    hostname: name
+  });
 
 export const intercept = async ({
   control,
@@ -151,11 +170,9 @@ export const intercept = async ({
             )
           ]
         : []),
-      ...[...(jetstreamUrl ? JETSTREAM_HOSTS : [])].flatMap((host) =>
-        [SUBSCRIBE, SUBSCRIBE_EVENTS].map((path) =>
-          ws
-            .link(`wss://${host}${path}`)
-            .addEventListener("connection", ({ client }) => {
+      ...(jetstreamUrl
+        ? [
+            jetstream.addEventListener("connection", ({ client }) => {
               // The same path and query on the sandbox's own Jetstream port.
               const upstream = new WebSocket(
                 new URL(
@@ -198,8 +215,8 @@ export const intercept = async ({
                 upstream.close();
               });
             })
-        )
-      )
+          ]
+        : [])
     );
 
     server.listen({
@@ -218,9 +235,99 @@ export const intercept = async ({
       }
     });
 
+    /** This machine's own TXT lookups, for what isn't the sandbox's. */
+    const network = {
+      promises: dns.promises.resolveTxt,
+      callback: dns.resolveTxt
+    };
+
+    /** A TXT lookup through `node:dns`. A handle's `_atproto` record is the sandbox's to answer when one of its accounts holds the handle, as it is over DNS-over-HTTPS: otherwise a resolver that asks DNS first would find a real domain's own record, and a real account's DID, before the sandbox's answer over HTTPS. Anything else goes to this machine's resolver, or, when refusing, nowhere. */
+    const resolveTxt = async (name: string): Promise<string[][]> => {
+      // Asked of the sandbox as the DNS-over-HTTPS lookup it already answers.
+      const query = new URL("https://cloudflare-dns.com/dns-query");
+
+      query.searchParams.set("name", name);
+      query.searchParams.set("type", "TXT");
+
+      const handle = dohHandle(query);
+
+      if (handle !== undefined) {
+        const answer = await forward(
+          new Request(query, { headers: { accept: "application/dns-json" } })
+        );
+
+        if (!answer.headers.has(PROXY_UNOWNED_HEADER)) {
+          if (!answer.ok) {
+            throw dnsError(name, "ESERVFAIL", `: ${await answer.text()}`);
+          }
+
+          const records =
+            v.parse(dohAnswerSchema, await answer.json()).Answer ?? [];
+
+          if (records.length === 0) {
+            throw dnsError(name, "ENOTFOUND");
+          }
+
+          return records.map(({ data }) => [
+            v.parse(v.string(), JSON.parse(data))
+          ]);
+        }
+
+        // A .test or .internal handle no account holds can't be anywhere else either.
+        if (isSandboxHost(handle)) {
+          throw dnsError(name, "ENOTFOUND");
+        }
+      }
+
+      if (unowned === "refuse") {
+        console.error(
+          `Terrarium refused a DNS lookup of ${name}, which it doesn't own.`
+        );
+
+        throw dnsError(name, "EREFUSED");
+      }
+
+      return network.promises(name);
+    };
+    const resolveTxtCallback = callbackify(resolveTxt);
+
+    // `dns.setServers` binds every lookup to the new servers again by assigning it: this one stays the sandbox's, and keeps the new binding for the rest.
+    Object.defineProperty(dns.promises, "resolveTxt", {
+      configurable: true,
+      enumerable: true,
+      get: () => resolveTxt,
+      set(bound: typeof network.promises) {
+        network.promises = bound;
+      }
+    });
+    Object.defineProperty(dns, "resolveTxt", {
+      configurable: true,
+      enumerable: true,
+      get: () => resolveTxtCallback,
+      set(bound: typeof network.callback) {
+        network.callback = bound;
+      }
+    });
+    // So modules that imported them by name, as `@atproto/identity` does, get these too.
+    syncBuiltinESMExports();
+
     return {
       close() {
         server.close();
+
+        for (const [target, value] of [
+          [dns.promises, network.promises],
+          [dns, network.callback]
+        ] as const) {
+          Object.defineProperty(target, "resolveTxt", {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value
+          });
+        }
+
+        syncBuiltinESMExports();
         Reflect.set(globalThis, ACTIVE, false);
       }
     };

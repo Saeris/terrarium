@@ -74,7 +74,7 @@ const handleSchema = v.pipe(
   v.maxLength(253),
   v.regex(
     /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu,
-    "A handle is a domain name, such as alice.test or example.com."
+    "A handle is a domain name, such as alice.test or example.dev."
   ),
   v.toLowerCase()
 );
@@ -192,7 +192,9 @@ export interface NewAccount {
   /** Short name for the account: `alice` makes `alice.test`, on `https://alice.terrarium.test`. */
   readonly name: string;
   /**
-   * Its handle, `<name>.test` by default. A real domain works too, such as `example.com` for an app that looks its main account up by handle: inside the sandbox, that handle's `/.well-known/atproto-did` and its DNS-over-HTTPS lookup are answered with the account's DID, as Mock Service Worker answers for a real domain, and nothing else at that domain is touched.
+   * Its handle, `<name>.test` by default. A real domain works too, such as `example.dev` for an app that looks its main account up by handle: inside the sandbox, that handle's `/.well-known/atproto-did` and its DNS-over-HTTPS lookup are answered with the account's DID, as Mock Service Worker answers for a real domain, and nothing else at that domain is touched.
+   *
+   * Not `example.com`, `example.org`, `example.net` or anything under them: atproto's own resolvers, the reference PDS's among them, refuse to fetch anything there, so a handle at one resolves only by a DNS lookup the sandbox answers, which a test's own process doesn't have.
    */
   readonly handle?: string | undefined;
   readonly password?: string | undefined;
@@ -225,7 +227,7 @@ export interface Terrarium {
   readonly jetstream: Jetstream;
   /** Whether a request to this URL is Terrarium's to answer. What an interceptor asks before handing a request over. */
   owns(url: string | URL): boolean;
-  /** Whether a request is Terrarium's own traffic, to the `workerd` processes behind its PDSes, which an interceptor in the same process must let through untouched. */
+  /** Whether a request is Terrarium's own traffic, to the processes behind its PDSes, which an interceptor in the same process must let through untouched. Mock Service Worker's lifecycle events still report it, so a test counting its app's requests leaves these out. */
   internal(url: string | URL): boolean;
   /**
    * Put an app inside the sandbox at a `.test` or `.internal` host (`.internal` for an OAuth client, which atproto's OAuth libraries refuse to be at `.test`), so everything else there can reach it: a PDS fetching its OAuth client metadata or a page following a redirect back to it. Returns how to take it away again.

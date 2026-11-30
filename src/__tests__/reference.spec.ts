@@ -124,4 +124,24 @@ describe("an account on the reference PDS", () => {
       })
     ).rejects.toThrow(/under \.reference\.test/u);
   });
+
+  // It asks DNS for a handle's `_atproto` record before it tries HTTPS, and takes DNS's answer. Unless the sandbox answers that lookup, bsky.app, which has a real record of its own, resolves to Bluesky's account rather than the sandbox's, and example.com, which it won't fetch over HTTPS, doesn't resolve at all.
+  it("finds a Cirrus account at a real domain as the sandbox's, by DNS, even where the domain has an _atproto record of its own", async () => {
+    const site = await terrarium.createAccount({
+      name: "site",
+      handle: "example.com"
+    });
+    const app = await terrarium.createAccount({
+      name: "app",
+      handle: "bsky.app"
+    });
+
+    for (const account of [site, app]) {
+      const resolved = await get(
+        `${bob.endpoint}/xrpc/com.atproto.identity.resolveHandle?handle=${account.handle}`
+      );
+
+      await expect(resolved.json()).resolves.toEqual({ did: account.did });
+    }
+  }, 60_000);
 });
