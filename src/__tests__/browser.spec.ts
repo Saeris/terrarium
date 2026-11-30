@@ -1,4 +1,3 @@
-import type * as ChildProcesses from "node:child_process";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -12,9 +11,12 @@ import { openBrowser } from "../browser";
  * `terrarium browser` starts a browser that sends everything through the sandbox's proxy and accepts the certificates it makes. That has to be an empty, anonymous profile. Edge signs a new profile in to the Microsoft account Windows is signed in with, by itself, and syncs the person's settings, startup pages and site permissions into it, which would put their data in a temporary folder and their account's session in a browser whose certificate checks are relaxed. What stops it is in the switches the browser is started with, so that's what this checks: whether Edge honours them is checked by hand, as no browser runs here.
  */
 
-vi.mock("node:child_process", async (original) => ({
-  ...(await original<typeof ChildProcesses>()),
-  spawn: vi.fn<() => { unref: () => void }>(() => ({ unref: () => undefined }))
+vi.mock(import("node:child_process"), async (original) => ({
+  ...(await original()),
+  // The browser is started detached, and `unref` is all of the child that's used.
+  spawn: vi.fn<() => { unref: () => void }>(() => ({
+    unref: () => undefined
+  })) as unknown as typeof spawn
 }));
 
 describe("the browser `terrarium browser` starts", () => {

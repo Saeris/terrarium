@@ -734,6 +734,7 @@ export const createTerrarium = async ({
     const engine: Engine = {
       ...cirrus,
       // Cirrus takes a bearer token for writes outside OAuth, which nothing outside this process holds.
+      // oxlint-disable-next-line unicorn/no-useless-promise-resolve-reject -- `promise-function-async` wants `async` here and `require-await` then wants a promise returned: the token is already at hand.
       authorization: async () => Promise.resolve(`Bearer ${cirrus.authToken}`)
     };
 

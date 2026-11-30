@@ -370,8 +370,9 @@ describe("terrarium inside a Playwright browser", () => {
         const url = new URL(request.url);
 
         switch (url.pathname) {
-          case "/client-metadata.json":
+          case "/client-metadata.json": {
             return Response.json(made.metadata);
+          }
           case "/sign-in": {
             const { url: authorize } = await made.authorize({
               target: {
@@ -387,8 +388,9 @@ describe("terrarium inside a Playwright browser", () => {
 
             return new Response(`Signed in as ${session.did}`);
           }
-          default:
+          default: {
             return new Response("Not found", { status: 404 });
+          }
         }
       });
 

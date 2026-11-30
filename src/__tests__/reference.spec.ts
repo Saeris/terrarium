@@ -233,7 +233,7 @@ describe("a sandbox whose reference PDS stops", () => {
   });
 
   it("keeps the process holding it running, and says on stderr that the reference PDS is gone", async () => {
-    const said = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const said = vi.spyOn(console, "error").mockReturnValue(undefined);
     const terrarium = await createTerrarium();
 
     try {
