@@ -40,13 +40,15 @@ const view = async (account: AppViewAccount): Promise<ActorView> => {
   };
 };
 
-export const appview =
-  (accounts: () => readonly AppViewAccount[]) =>
-  async (request: Request): Promise<Response> => {
+export const appview = (
+  accounts: () => readonly AppViewAccount[]
+): ((request: Request) => Promise<Response>) => {
+  const find = (actor: string): AppViewAccount | undefined =>
+    accounts().find(({ did, handle }) => did === actor || handle === actor);
+
+  return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const method = url.pathname.replace(/^\/xrpc\//u, "");
-    const find = (actor: string): AppViewAccount | undefined =>
-      accounts().find(({ did, handle }) => did === actor || handle === actor);
 
     switch (method) {
       case "app.bsky.actor.searchActorsTypeahead":
@@ -108,3 +110,4 @@ export const appview =
       }
     }
   };
+};

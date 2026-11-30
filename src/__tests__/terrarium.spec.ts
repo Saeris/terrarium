@@ -31,6 +31,31 @@ describe("the sandbox", () => {
 
   const get = async (url: string): Promise<Response> =>
     terrarium.fetch(new Request(url));
+  /** The #atproto_kem key alice's DID document names. */
+  const kemOf = async (): Promise<string | undefined> => {
+    const document = v.parse(
+      documentSchema,
+      await (await get(`${terrarium.plcUrl}/${alice.did}`)).json()
+    );
+
+    return document.verificationMethod.find(
+      ({ id }) => id === `${alice.did}#atproto_kem`
+    )?.publicKeyMultibase;
+  };
+  /** The public half of the #atproto_kem key the sandbox keeps for alice. */
+  const stored = async (): Promise<string | undefined> => {
+    const state = v.parse(
+      stateSchema,
+      JSON.parse(await readFile(join(dir, "terrarium.json"), "utf8"))
+    );
+    const key = state.accounts.find(({ name }) => name === "alice")?.kemKey;
+
+    return key === undefined
+      ? undefined
+      : (await (await kemKeyFrom(key)).exportPublicKey("did")).slice(
+          "did:key:".length
+        );
+  };
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "terrarium-"));
@@ -224,30 +249,6 @@ describe("the sandbox", () => {
   }, 60_000);
 
   it("names each account's #atproto_kem key in its DID document, which its spaces are verified against", async () => {
-    const kemOf = async (): Promise<string | undefined> => {
-      const document = v.parse(
-        documentSchema,
-        await (await get(`${terrarium.plcUrl}/${alice.did}`)).json()
-      );
-
-      return document.verificationMethod.find(
-        ({ id }) => id === `${alice.did}#atproto_kem`
-      )?.publicKeyMultibase;
-    };
-    const stored = async (): Promise<string | undefined> => {
-      const state = v.parse(
-        stateSchema,
-        JSON.parse(await readFile(join(dir, "terrarium.json"), "utf8"))
-      );
-      const key = state.accounts.find(({ name }) => name === "alice")?.kemKey;
-
-      return key === undefined
-        ? undefined
-        : (await (await kemKeyFrom(key)).exportPublicKey("did")).slice(
-            "did:key:".length
-          );
-    };
-
     const published = await kemOf();
 
     expect(published).toBeDefined();

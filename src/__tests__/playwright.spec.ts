@@ -30,6 +30,65 @@ describe("terrarium inside a Playwright browser", () => {
   let browser: Browser;
   let context: BrowserContext;
 
+  /** An app's own OAuth client, as it would run on its server, put inside the sandbox at `host`: it reaches the sandbox through the fetch it's given, and its sign-in sends the page to `account`'s PDS. */
+  const oauthApp = (
+    host: string,
+    scope: string,
+    account: () => Account
+  ): OAuthClient => {
+    const origin = `https://${host}`;
+    const sandboxFetch: typeof fetch = async (input, init) =>
+      terrarium.fetch(new Request(input, init));
+    const made = new OAuthClient({
+      metadata: {
+        client_id: `${origin}/client-metadata.json`,
+        client_name: "Example",
+        redirect_uris: [`${origin}/callback`],
+        scope
+      },
+      actorResolver: new LocalActorResolver({
+        handleResolver: new WellKnownHandleResolver({ fetch: sandboxFetch }),
+        didDocumentResolver: new CompositeDidDocumentResolver({
+          methods: {
+            plc: new PlcDidDocumentResolver({ fetch: sandboxFetch })
+          }
+        })
+      }),
+      stores: { sessions: new MemoryStore(), states: new MemoryStore() },
+      fetch: sandboxFetch
+    });
+
+    terrarium.mount(host, async (request) => {
+      const url = new URL(request.url);
+
+      switch (url.pathname) {
+        case "/client-metadata.json": {
+          return Response.json(made.metadata);
+        }
+        case "/sign-in": {
+          const { url: authorize } = await made.authorize({
+            target: {
+              type: "account",
+              identifier: account().handle as `${string}.${string}`
+            }
+          });
+
+          return Response.redirect(authorize.href, 302);
+        }
+        case "/callback": {
+          const { session } = await made.callback(url.searchParams);
+
+          return new Response(`Signed in as ${session.did}`);
+        }
+        default: {
+          return new Response("Not found", { status: 404 });
+        }
+      }
+    });
+
+    return made;
+  };
+
   beforeAll(async () => {
     terrarium = await createTerrarium();
     alice = await terrarium.createAccount({ name: "alice" });
@@ -337,65 +396,6 @@ describe("terrarium inside a Playwright browser", () => {
   describe("signing in with OAuth", () => {
     const app = "https://oauth.example.internal";
     let client: OAuthClient;
-
-    /** An app's own OAuth client, as it would run on its server, put inside the sandbox at `host`: it reaches the sandbox through the fetch it's given, and its sign-in sends the page to `account`'s PDS. */
-    const oauthApp = (
-      host: string,
-      scope: string,
-      account: () => Account
-    ): OAuthClient => {
-      const origin = `https://${host}`;
-      const sandboxFetch: typeof fetch = async (input, init) =>
-        terrarium.fetch(new Request(input, init));
-      const made = new OAuthClient({
-        metadata: {
-          client_id: `${origin}/client-metadata.json`,
-          client_name: "Example",
-          redirect_uris: [`${origin}/callback`],
-          scope
-        },
-        actorResolver: new LocalActorResolver({
-          handleResolver: new WellKnownHandleResolver({ fetch: sandboxFetch }),
-          didDocumentResolver: new CompositeDidDocumentResolver({
-            methods: {
-              plc: new PlcDidDocumentResolver({ fetch: sandboxFetch })
-            }
-          })
-        }),
-        stores: { sessions: new MemoryStore(), states: new MemoryStore() },
-        fetch: sandboxFetch
-      });
-
-      terrarium.mount(host, async (request) => {
-        const url = new URL(request.url);
-
-        switch (url.pathname) {
-          case "/client-metadata.json": {
-            return Response.json(made.metadata);
-          }
-          case "/sign-in": {
-            const { url: authorize } = await made.authorize({
-              target: {
-                type: "account",
-                identifier: account().handle as `${string}.${string}`
-              }
-            });
-
-            return Response.redirect(authorize.href, 302);
-          }
-          case "/callback": {
-            const { session } = await made.callback(url.searchParams);
-
-            return new Response(`Signed in as ${session.did}`);
-          }
-          default: {
-            return new Response("Not found", { status: 404 });
-          }
-        }
-      });
-
-      return made;
-    };
 
     beforeAll(() => {
       // Her own notes, and rooms of notes (atproto spaces) she may make.

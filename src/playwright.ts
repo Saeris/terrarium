@@ -271,13 +271,13 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
     (url) => onPds(url) && url.pathname === "/oauth/authorize"
   );
 
+  const leaves = async (): Promise<undefined> => {
+    await page.waitForURL((url) => !onPds(url));
+
+    return undefined;
+  };
   /** What happens next: the PDS sends the page back to the app (undefined), or shows `stays`. Only one of them happens: the other gives up when the page goes, unheard. */
   const next = async (stays: Locator): Promise<Locator | undefined> => {
-    const leaves = async (): Promise<undefined> => {
-      await page.waitForURL((url) => !onPds(url));
-
-      return undefined;
-    };
     const shows = async (): Promise<Locator> => {
       await stays.first().waitFor();
 

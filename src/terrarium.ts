@@ -463,6 +463,7 @@ export const createTerrarium = async ({
     });
     socket.addEventListener("close", () => {
       if (!disposed && engines.get(new URL(endpoint).host) === engine) {
+        // oxlint-disable-next-line eslint/no-use-before-define -- follow and refollow call each other, so one has to come first; this runs once the firehose drops, long after both exist.
         void refollow(engine, endpoint);
       }
     });
@@ -670,6 +671,7 @@ export const createTerrarium = async ({
     }
 
     const { port, ...secrets } = state.reference;
+    // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts the reference PDS only once it exists.
     const api = await serve(control(terrarium), {
       host: "127.0.0.1",
       port: await freePort()
@@ -753,6 +755,7 @@ export const createTerrarium = async ({
 
       closed = true;
       connection?.close();
+      // oxlint-disable-next-line eslint/no-use-before-define -- the socket's close hangs up and hanging up tells the socket, so one has to come first; this runs only once the socket exists.
       queueMicrotask(() => socket.onclose?.(event));
     };
     const socket: SocketLike = {

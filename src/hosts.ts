@@ -32,31 +32,6 @@ export const APPVIEW_HOSTS: ReadonlySet<string> = new Set([
   "api.bsky.app"
 ]);
 
-/**
- * Whether an address is the sandbox's, without asking a running sandbox: what an interceptor in another process decides by. A DNS-over-HTTPS lookup counts when the handle or lexicon authority it asks about is at a sandbox host.
- */
-export const isSandboxAddress = (url: URL): boolean => {
-  const name = dohHandle(url) ?? dohLexicon(url);
-
-  return (
-    url.hostname === PLC_HOST ||
-    JETSTREAM_HOSTS.has(url.hostname) ||
-    APPVIEW_HOSTS.has(url.hostname) ||
-    isSandboxHost(url.hostname) ||
-    (name !== undefined && isSandboxHost(name))
-  );
-};
-
-/** A request for the DID a handle's own host vouches for: `https://<handle>/.well-known/atproto-did`. */
-export const isWellKnownDid = (url: URL): boolean =>
-  url.pathname === "/.well-known/atproto-did";
-
-/**
- * Whether a request looks a handle up, at any domain: its well-known DID or its `_atproto` TXT record over DNS-over-HTTPS. An account can hold a real domain as its handle, so an interceptor in another process can't tell from the address alone whether the sandbox answers this one, and asks it.
- */
-export const isHandleLookup = (url: URL): boolean =>
-  isWellKnownDid(url) || dohHandle(url) !== undefined;
-
 /** The domain under `prefix` that a DNS-over-HTTPS TXT query asks about, if that's what it is. */
 const dohTxt = (url: URL, prefix: string): string | undefined => {
   if (
@@ -136,3 +111,28 @@ export const isSandboxHost = (hostname: string): boolean =>
   ["test", "internal"].some(
     (tld) => hostname === tld || hostname.endsWith(`.${tld}`)
   );
+
+/**
+ * Whether an address is the sandbox's, without asking a running sandbox: what an interceptor in another process decides by. A DNS-over-HTTPS lookup counts when the handle or lexicon authority it asks about is at a sandbox host.
+ */
+export const isSandboxAddress = (url: URL): boolean => {
+  const name = dohHandle(url) ?? dohLexicon(url);
+
+  return (
+    url.hostname === PLC_HOST ||
+    JETSTREAM_HOSTS.has(url.hostname) ||
+    APPVIEW_HOSTS.has(url.hostname) ||
+    isSandboxHost(url.hostname) ||
+    (name !== undefined && isSandboxHost(name))
+  );
+};
+
+/** A request for the DID a handle's own host vouches for: `https://<handle>/.well-known/atproto-did`. */
+export const isWellKnownDid = (url: URL): boolean =>
+  url.pathname === "/.well-known/atproto-did";
+
+/**
+ * Whether a request looks a handle up, at any domain: its well-known DID or its `_atproto` TXT record over DNS-over-HTTPS. An account can hold a real domain as its handle, so an interceptor in another process can't tell from the address alone whether the sandbox answers this one, and asks it.
+ */
+export const isHandleLookup = (url: URL): boolean =>
+  isWellKnownDid(url) || dohHandle(url) !== undefined;
