@@ -67,7 +67,8 @@ const tunnel = async (proxy: string, target: string): Promise<Socket> =>
 const viaProxy = async (
   proxy: string,
   ca: string,
-  url: string
+  url: string,
+  headers: Record<string, string> = {}
 ): Promise<Answer> => {
   const { hostname, pathname, search } = new URL(url);
   const socket = await tunnel(proxy, `${hostname}:443`);
@@ -77,6 +78,7 @@ const viaProxy = async (
       {
         host: hostname,
         path: `${pathname}${search}`,
+        headers,
         createConnection: () => tlsConnect({ socket, servername: hostname, ca })
       },
       (response) => {
@@ -113,6 +115,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
   let dir: string;
   let server: Server;
   let alice: Account;
+  let bob: Account;
   let control: string;
   /** A team's app, running on "their laptop": here, a port on this machine. */
   let app: HttpServer;
@@ -149,6 +152,10 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     });
     control = `http://${lanAddress ?? ""}:24580`;
     alice = await server.terrarium.createAccount({ name: "alice" });
+    bob = await server.terrarium.createAccount({
+      name: "bob",
+      engine: "reference"
+    });
     app = createHttpServer((incoming, outgoing) => {
       seen.push({
         url: incoming.url ?? "",
@@ -194,6 +201,19 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
         `${alice.endpoint}/xrpc/com.atproto.server.describeServer`
       )
     ).rejects.toThrow();
+  });
+
+  // Every browser accepts compression. The reference PDS's sign-in page, shown as the bytes it was compressed to, is no sign-in page.
+  it("shows a browser what the reference PDS answers, though the browser accepts compression", async () => {
+    const metadata = await viaProxy(
+      `http://${lanAddress ?? ""}:24586`,
+      server.proxy.ca,
+      `${bob.endpoint}/.well-known/oauth-authorization-server`,
+      { "accept-encoding": "gzip, deflate, br, zstd" }
+    );
+
+    expect(metadata.status).toBe(200);
+    expect(JSON.parse(metadata.body)).toMatchObject({ issuer: bob.endpoint });
   });
 
   it("is trusted by a Chrome started as `terrarium browser` starts it, with nothing installed", async () => {
@@ -264,6 +284,17 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     );
 
     expect(described.status).toBe(200);
+  });
+
+  it("lets another laptop reach the reference PDS at its local address too, as it does each Cirrus", async () => {
+    const { local } = (await (
+      await fetch(`${control}/accounts/${bob.name}`)
+    ).json()) as { local: string };
+
+    expect(new URL(local).hostname).toBe(lanAddress);
+    expect(
+      (await fetch(`${local}/xrpc/com.atproto.server.describeServer`)).status
+    ).toBe(200);
   });
 
   it("passes everything it doesn't answer through untouched", async () => {

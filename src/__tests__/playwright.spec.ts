@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 import {
   CompositeDidDocumentResolver,
   LocalActorResolver,
@@ -18,6 +20,9 @@ import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 
 const NOTE = "dev.terrarium.test.note";
 const ROOM = "dev.terrarium.test.room";
+const REFERENCE_BUILT = existsSync(
+  fileURLToPath(new URL("../../dist/reference-child.mjs", import.meta.url))
+);
 
 describe("terrarium inside a Playwright browser", () => {
   let terrarium: Terrarium;
@@ -121,6 +126,70 @@ describe("terrarium inside a Playwright browser", () => {
         (await fetch("https://api.example.internal/moved")).text()
       )
     ).resolves.toBe("arrived");
+  });
+
+  // Chromium adds these only once a request is on the network, after Playwright has handed it to the sandbox. The reference PDS's sign-in page refuses a request without them, and an app's dev server may refuse a cross-site one that isn't a navigation.
+  it("says what started each request, as a browser does on the network", async () => {
+    const said: Record<string, Record<string, string | null>> = {};
+
+    for (const host of ["meta.example.internal", "elsewhere.other.internal"]) {
+      terrarium.mount(host, async (request) => {
+        const { pathname } = new URL(request.url);
+
+        said[`${host}${pathname}`] = Object.fromEntries(
+          ["site", "mode", "dest"].map((name) => [
+            name,
+            request.headers.get(`sec-fetch-${name}`)
+          ])
+        );
+
+        return new Response(
+          pathname === "/"
+            ? `<!doctype html><a href="https://elsewhere.other.internal/linked">away</a>`
+            : "{}",
+          {
+            headers: {
+              "content-type":
+                pathname === "/" ? "text/html" : "application/json",
+              "access-control-allow-origin": "*"
+            }
+          }
+        );
+      });
+    }
+
+    const page = await context.newPage();
+
+    await page.goto("https://meta.example.internal/");
+    await page.evaluate(async () => {
+      await fetch("/own", { mode: "same-origin" });
+      await fetch("https://elsewhere.other.internal/theirs");
+    });
+    await page.getByRole("link", { name: "away" }).click();
+    await page.waitForURL("https://elsewhere.other.internal/linked");
+
+    expect(said).toEqual({
+      "meta.example.internal/": {
+        site: "none",
+        mode: "navigate",
+        dest: "document"
+      },
+      "meta.example.internal/own": {
+        site: "same-origin",
+        mode: "same-origin",
+        dest: "empty"
+      },
+      "elsewhere.other.internal/theirs": {
+        site: "cross-site",
+        mode: "cors",
+        dest: "empty"
+      },
+      "elsewhere.other.internal/linked": {
+        site: "cross-site",
+        mode: "navigate",
+        dest: "document"
+      }
+    });
   });
 
   it("navigates to an account's PDS, as an OAuth redirect does", async () => {
@@ -269,18 +338,21 @@ describe("terrarium inside a Playwright browser", () => {
     const app = "https://oauth.example.internal";
     let client: OAuthClient;
 
-    beforeAll(() => {
-      // The app's own OAuth client, as it would run on its server: it reaches the sandbox through the fetch it's given.
+    /** An app's own OAuth client, as it would run on its server, put inside the sandbox at `host`: it reaches the sandbox through the fetch it's given, and its sign-in sends the page to `account`'s PDS. */
+    const oauthApp = (
+      host: string,
+      scope: string,
+      account: () => Account
+    ): OAuthClient => {
+      const origin = `https://${host}`;
       const sandboxFetch: typeof fetch = async (input, init) =>
         terrarium.fetch(new Request(input, init));
-
-      client = new OAuthClient({
+      const made = new OAuthClient({
         metadata: {
-          client_id: `${app}/client-metadata.json`,
+          client_id: `${origin}/client-metadata.json`,
           client_name: "Example",
-          redirect_uris: [`${app}/callback`],
-          // Her own notes, and rooms of notes (atproto spaces) she may make.
-          scope: `atproto repo:${NOTE} space:${ROOM}?collection=${NOTE}&manage=create`
+          redirect_uris: [`${origin}/callback`],
+          scope
         },
         actorResolver: new LocalActorResolver({
           handleResolver: new WellKnownHandleResolver({ fetch: sandboxFetch }),
@@ -294,24 +366,24 @@ describe("terrarium inside a Playwright browser", () => {
         fetch: sandboxFetch
       });
 
-      terrarium.mount("oauth.example.internal", async (request) => {
+      terrarium.mount(host, async (request) => {
         const url = new URL(request.url);
 
         switch (url.pathname) {
           case "/client-metadata.json":
-            return Response.json(client.metadata);
+            return Response.json(made.metadata);
           case "/sign-in": {
-            const { url: authorize } = await client.authorize({
+            const { url: authorize } = await made.authorize({
               target: {
                 type: "account",
-                identifier: alice.handle as `${string}.${string}`
+                identifier: account().handle as `${string}.${string}`
               }
             });
 
             return Response.redirect(authorize.href, 302);
           }
           case "/callback": {
-            const { session } = await client.callback(url.searchParams);
+            const { session } = await made.callback(url.searchParams);
 
             return new Response(`Signed in as ${session.did}`);
           }
@@ -319,6 +391,17 @@ describe("terrarium inside a Playwright browser", () => {
             return new Response("Not found", { status: 404 });
         }
       });
+
+      return made;
+    };
+
+    beforeAll(() => {
+      // Her own notes, and rooms of notes (atproto spaces) she may make.
+      client = oauthApp(
+        "oauth.example.internal",
+        `atproto repo:${NOTE} space:${ROOM}?collection=${NOTE}&manage=create`,
+        () => alice
+      );
     });
 
     it("signs an account in on its PDS's own page, and the app's session writes as her", async () => {
@@ -410,6 +493,76 @@ describe("terrarium inside a Playwright browser", () => {
       ).rejects.toThrow(
         "alice.test's PDS refused the sign-in: Invalid password"
       );
+    });
+
+    // The reference PDS is what bsky.social runs: an app's sign-in has to get through its page, behind `route`, as it gets through Cirrus's.
+    describe("on the reference PDS", () => {
+      const referenceApp = "https://reference.example.internal";
+      let bob: Account;
+      let referenceClient: OAuthClient;
+
+      beforeAll(async () => {
+        if (!REFERENCE_BUILT) {
+          throw new Error(
+            "dist/reference-child.mjs is missing: build with `vp pack` before testing the reference PDS."
+          );
+        }
+
+        bob = await terrarium.createAccount({
+          name: "bob",
+          engine: "reference"
+        });
+        referenceClient = oauthApp(
+          "reference.example.internal",
+          `atproto repo:${NOTE}`,
+          () => bob
+        );
+      }, 120_000);
+
+      it("signs an account in on its page, which asks for the password and then for consent, and the app's session writes as him", async () => {
+        const page = await context.newPage();
+
+        await page.goto(`${referenceApp}/sign-in`);
+        await signIn(page, bob);
+
+        await expect(page.locator("body").innerText()).resolves.toBe(
+          `Signed in as ${bob.did}`
+        );
+
+        const session = await referenceClient.restore(bob.did);
+        const created = await session.handle(
+          "/xrpc/com.atproto.repo.createRecord",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              repo: bob.did,
+              collection: NOTE,
+              record: { $type: NOTE, text: "signed in" }
+            })
+          }
+        );
+
+        expect(created.status).toBe(200);
+      }, 60_000);
+
+      it("says why it refused", async () => {
+        // A context of its own, with no session from the sign-in before to pick an account from.
+        const fresh = await browser.newContext();
+
+        await route(fresh, terrarium);
+
+        const page = await fresh.newPage();
+
+        await page.goto(`${referenceApp}/sign-in`);
+
+        await expect(
+          signIn(page, { ...bob, password: "not his password" })
+        ).rejects.toThrow(
+          "bob.reference.test's PDS refused the sign-in: Wrong identifier or password"
+        );
+        await fresh.close();
+      }, 60_000);
     });
   });
 });

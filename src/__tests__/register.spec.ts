@@ -66,6 +66,12 @@ console.log(JSON.stringify({
 }));
 `;
 
+/** An app reading the reference PDS's OAuth metadata, as an OAuth client does before it signs anyone in there: long enough for the PDS to compress it for a client that accepts that, as Node's `fetch` does. */
+const METADATA = `
+const response = await fetch(process.argv[2] + "/.well-known/oauth-authorization-server");
+console.log(JSON.stringify({ issuer: (await response.json()).issuer }));
+`;
+
 /** A DNS server that answers every query with "no such name", and remembers the names it was asked, so a test can see what reached a real resolver. */
 const dnsServer = async (): Promise<{
   address: string;
@@ -162,6 +168,7 @@ describe("terrarium in another process", () => {
     await writeFile(join(dir, "app.mjs"), APP);
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
     await writeFile(join(dir, "dns.mjs"), DNS);
+    await writeFile(join(dir, "metadata.mjs"), METADATA);
   }, 60_000);
 
   afterAll(async () => {
@@ -206,6 +213,24 @@ describe("terrarium in another process", () => {
       { listening: true },
       { heard: "heard by the app" }
     ]);
+  }, 60_000);
+
+  // An OAuth client in the dev server fails here first, as "Failed to resolve OAuth server metadata", and no account on the reference PDS can sign in.
+  it("reads what the reference PDS answers, compressed or not", async () => {
+    const bob = await server.terrarium.createAccount({
+      name: "bob",
+      engine: "reference"
+    });
+    const { stdout, stderr } = await run(
+      join(dir, "metadata.mjs"),
+      [bob.endpoint],
+      { TERRARIUM_URL: server.url }
+    );
+
+    expect({ stdout: stdout.trim(), stderr }).toEqual({
+      stdout: JSON.stringify({ issuer: bob.endpoint }),
+      stderr: ""
+    });
   }, 60_000);
 
   it("keeps the process off the internet when asked, saying what it refused, but not off this machine", async () => {

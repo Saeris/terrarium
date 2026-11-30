@@ -72,9 +72,11 @@ await route(context, terrarium); // a BrowserContext or a Page
 await page.goto("https://your.app/");
 ```
 
-Every request a page makes to Terrarium's addresses is answered by the sandbox, including top-level navigations, so an OAuth redirect lands on the account's PDS sign-in page. Jetstream is answered over WebSocket. No TLS or DNS is involved: Playwright hands the request over before it reaches the network.
+Every request a page makes to Terrarium's addresses is answered by the sandbox, including top-level navigations, so an OAuth redirect lands on the account's PDS sign-in page, on either engine. Jetstream is answered over WebSocket. No TLS or DNS is involved: Playwright hands the request over before it reaches the network.
 
-Once the app has sent the page to that sign-in page, `signIn` does what a person would there: types the account's password, presses Allow, and waits for the PDS to send the page back to the app.
+Chromium adds a request's fetch metadata (`Sec-Fetch-Site`, `-Mode` and `-Dest`) only once the request is on the network, so `route` adds what the browser would have said, which the reference PDS's sign-in page refuses a request without. Playwright doesn't say which mode a page's `fetch` asked for, so one to the page's own origin is said to be `same-origin`, as the reference PDS's page asks for its own.
+
+Once the app has sent the page to that sign-in page, `signIn` does what a person would there: types the account's password and presses Allow on Cirrus, or Sign in and then Authorize on the reference PDS, and waits for the PDS to send the page back to the app.
 
 ```ts
 import { route, signIn } from "@saeris/terrarium/playwright";
@@ -84,7 +86,7 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
-If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password`, rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, or `terrarium.mount` for one in the test's own process.
+If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password` (or `Wrong identifier or password`, on the reference PDS), rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, or `terrarium.mount` for one in the test's own process.
 
 ### In another Node process
 
@@ -246,7 +248,7 @@ Every account's PDS hosts [spaces](https://atproto.com), the alpha of permission
 
 What the protocol calls back has to be reachable from the space's host: a syncer's webhook (`authorizeSpaceSync`), a managed space's managing app (`checkAccess`, named as `did:web:<host>#<service>`), an OAuth client's metadata. Put the app inside the sandbox at a `.internal` host, with `terrarium.mount` in the same process, the [Miniflare](#on-cloudflare-workers-with-miniflare) adapters for a Worker, or [`terrarium apps add`](#on-a-lan) for a dev server anywhere on the network, and serve its did:web document there.
 
-Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth. An OAuth client asks for the spaces it works with by type, such as `space:com.example.room?collection=com.example.note&manage=create` to make rooms and write notes in them, and Cirrus refuses a space of any other type with `InsufficientScope`.
+Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth. An OAuth client asks for the spaces it works with by type, such as `space:com.example.room?collection=com.example.note&manage=create` to make rooms and write notes in them, and Cirrus refuses a space of any other type with `InsufficientScope`. The reference PDS grants a scope that names a space type only once it has found that type's lexicon, which nothing in the sandbox publishes: it refuses the sign-in with `invalid_scope: Unable to retrieve space declarations`, whether or not the scope lists collections, so an app that signs in there has to ask for `space:*` instead.
 
 ### The reference PDS
 
@@ -259,7 +261,7 @@ terrarium accounts create bob --engine reference        # or createAccount({ nam
 
 Its native `better-sqlite3` has to be built at install: allow it in your package manager if it holds install scripts back (Yarn's `dependenciesMeta`, pnpm's `onlyBuiltDependencies`).
 
-The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
+The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its own port is on the sandbox's host, as each Cirrus account's is: this machine's loopback unless the sandbox is serving a LAN. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
 
 Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
 
@@ -281,7 +283,7 @@ terrarium browser https://myapp.internal                  # Chrome, through the 
 
 `terrarium browser` starts Chrome (or Edge, Brave or Chromium; `--chrome` for another) on the sandbox's proxy, trusting the certificates it makes for the sandbox's hosts, in a profile of its own that it keeps between launches. PDS sign-in pages at `https://<name>.terrarium.test`, apps at `.internal` hosts, and Jetstream at Bluesky's addresses all load as they would on the network, and everything else goes through the proxy untouched. Nothing is installed on the laptop, and its everyday browser profile isn't touched. To use another browser, install the proxy's certificate authority from `http://<that address>:2586/ca.pem` and set that address as its HTTP and HTTPS proxy. `curl` takes the same two as `--cacert` and `--proxy`, and on Windows also `--ssl-no-revoke`, since the authority publishes no revocation list.
 
-The app is reached at its own address with the path and query it was asked for, and `x-forwarded-host` and `x-forwarded-proto` say what it was addressed to, so an app that builds URLs from its configuration should be configured as `https://myapp.internal`. An app at `localhost`, such as one using atproto OAuth's loopback client, is reached by the browser directly, as Chrome doesn't proxy loopback addresses.
+The app is reached at its own address with the path, query and headers it was asked for, fetch metadata included, so a browser's navigation back to an OAuth callback arrives as a navigation. `x-forwarded-host` and `x-forwarded-proto` say what it was addressed to, so an app that builds URLs from its configuration should be configured as `https://myapp.internal`. An app at `localhost`, such as one using atproto OAuth's loopback client, is reached by the browser directly, as Chrome doesn't proxy loopback addresses.
 
 ### Seeding
 

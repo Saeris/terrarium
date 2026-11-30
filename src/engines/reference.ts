@@ -49,6 +49,8 @@ export interface ReferenceSecrets {
 
 export interface ReferenceOptions {
   readonly secrets: ReferenceSecrets;
+  /** The host it listens on: this machine's loopback, unless the sandbox is serving a LAN. */
+  readonly host: string;
   /** The port it listens on. It also answers there for clients nothing intercepts. */
   readonly port: number;
   /** A control API its interception forwards the sandbox's addresses to. */
@@ -93,7 +95,10 @@ const HOP_BY_HOP = new Set([
 ]);
 
 /** A request on to the PDS's port, saying the host and scheme it was addressed to, which `fetch` won't let a caller set. */
-const forward = async (request: Request, port: number): Promise<Response> => {
+const forward = async (
+  request: Request,
+  { host, port }: { host: string; port: number }
+): Promise<Response> => {
   const url = new URL(request.url);
   const headers: Record<string, string> = {};
 
@@ -105,6 +110,8 @@ const forward = async (request: Request, port: number): Promise<Response> => {
 
   headers["host"] = url.host;
   headers["x-forwarded-proto"] = "https";
+  // Asked for its answer uncompressed, as a `fetch` hands a body on: every consumer reads it as it is, and a browser on the proxy, a preloaded process and a Playwright page would otherwise each get bytes they can't read, or decode twice.
+  headers["accept-encoding"] = "identity";
 
   const body =
     request.method === "GET" || request.method === "HEAD"
@@ -114,7 +121,7 @@ const forward = async (request: Request, port: number): Promise<Response> => {
   return new Promise((resolve, reject) => {
     const asking = httpRequest(
       {
-        host: "127.0.0.1",
+        host,
         port,
         method: request.method,
         path: `${url.pathname}${url.search}`,
@@ -163,11 +170,14 @@ const LOG_LEVEL = process.env["TERRARIUM_REFERENCE_LOG"];
 
 export const startReference = async ({
   secrets,
+  host,
   port,
   control,
   dir
 }: ReferenceOptions): Promise<ReferenceEngine> => {
   const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-reference-")));
+  /** Where this process reaches it: on every address, the loopback is one. */
+  const at = { host: host === "0.0.0.0" ? "127.0.0.1" : host, port };
 
   await mkdir(join(data, "blobs"), { recursive: true });
 
@@ -186,6 +196,8 @@ export const startReference = async ({
         // Nothing it does leaves the sandbox: a request to anywhere else is refused, and says so on stderr.
         TERRARIUM_UNOWNED: "refuse",
         PDS_HOSTNAME: REFERENCE_HOST,
+        // The PDS has no setting for the host it listens on, so the child sets it.
+        TERRARIUM_REFERENCE_HOST: host,
         PDS_PORT: String(port),
         PDS_DATA_DIRECTORY: data,
         PDS_BLOBSTORE_DISK_LOCATION: join(data, "blobs"),
@@ -247,12 +259,12 @@ export const startReference = async ({
   });
 
   return {
-    runtime: `http://127.0.0.1:${String(port)}`,
-    fetch: async (request) => forward(request, port),
+    runtime: `http://${at.host}:${String(port)}`,
+    fetch: async (request) => forward(request, at),
     async upgrade(url) {
       const { pathname, search } = new URL(url);
       const socket = new WebSocket(
-        `ws://127.0.0.1:${String(port)}${pathname}${search}`
+        `ws://${at.host}:${String(port)}${pathname}${search}`
       );
 
       await new Promise<void>((resolve, reject) => {
