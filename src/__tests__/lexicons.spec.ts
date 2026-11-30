@@ -20,7 +20,6 @@ import {
   createTerrarium,
   type Account,
   type EngineName,
-  type LexiconDocument,
   type Terrarium
 } from "../terrarium";
 
@@ -30,13 +29,14 @@ import {
 
 const ROOM = "dev.terrarium.test.room";
 const NOTE = "dev.terrarium.test.note";
+const HALL = "dev.terrarium.test.hall";
 const REFERENCE_BUILT = existsSync(
   fileURLToPath(new URL("../../dist/reference-child.mjs", import.meta.url))
 );
 const CLI = fileURLToPath(new URL("../../dist/cli.mjs", import.meta.url));
 
-/** A room of notes: what an app making rooms declares, as a lexicon of its domain's. */
-const ROOM_LEXICON: LexiconDocument = {
+/** A room of notes: what an app making rooms declares, as a lexicon of its domain's. Not annotated, so typed as a JSON import of its file would be, with `lexicon` a number: publishing it must need no cast. */
+const ROOM_LEXICON = {
   lexicon: 1,
   id: ROOM,
   defs: {
@@ -76,6 +76,14 @@ const consent: Record<
   }
 };
 
+/** A lexicon as a library types one, such as Valicon's `LexiconDoc`: an interface, so with no index signature. */
+interface LibraryLexicon {
+  readonly lexicon: 1;
+  readonly id: string;
+  readonly description?: string;
+  readonly defs: Readonly<Record<string, unknown>>;
+}
+
 describe("lexicons published in the sandbox", () => {
   let terrarium: Terrarium;
   let browser: Browser;
@@ -103,6 +111,23 @@ describe("lexicons published in the sandbox", () => {
   afterAll(async () => {
     await browser.close();
     await terrarium.dispose();
+  });
+
+  it("publishes a lexicon typed by a library's interface, with no cast", async () => {
+    const hall: LibraryLexicon = {
+      lexicon: 1,
+      id: HALL,
+      description: "A hall of rooms.",
+      defs: {
+        main: { type: "space", key: "any", title: "Halls", collections: [] }
+      }
+    };
+
+    const published = await terrarium.publishLexicons("rooms", [hall]);
+
+    expect(published.map(({ uri }) => uri.split("/").slice(-2))).toEqual([
+      ["com.atproto.lexicon.schema", HALL]
+    ]);
   });
 
   it.each<EngineName>(["cirrus", "reference"])(
