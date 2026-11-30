@@ -159,6 +159,55 @@ describe("the sandbox", () => {
     ).rejects.toThrow(/domain name/u);
   });
 
+  // A PDS finds a lexicon by its domain's `_lexicon` TXT record, then in the repo of the DID it names. One record names one DID, so one account publishes each domain's lexicons, and a restart that forgot which would leave every space type its app asks for unresolved.
+  it("publishes lexicons from an account, where a PDS looks them up, and keeps them through a restart", async () => {
+    const room = {
+      lexicon: 1,
+      id: "dev.terrarium.test.room",
+      defs: { main: { type: "space", key: "any", collections: [NOTE] } }
+    } as const;
+    const lookup = async (): Promise<unknown> =>
+      (
+        await get(
+          "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT"
+        )
+      ).json();
+
+    await terrarium.publishLexicons("alice", [room]);
+
+    await expect(lookup()).resolves.toMatchObject({
+      Status: 0,
+      Answer: [{ data: `"did=${alice.did}"` }]
+    });
+    await expect(
+      (
+        await get(
+          `${alice.endpoint}/xrpc/com.atproto.repo.getRecord?repo=${alice.did}&collection=com.atproto.lexicon.schema&rkey=${room.id}`
+        )
+      ).json()
+    ).resolves.toMatchObject({ value: room });
+    await expect(
+      terrarium.publishLexicons("bob", [
+        { ...room, id: "dev.terrarium.test.other" }
+      ])
+    ).rejects.toThrow(
+      /alice already publishes test\.terrarium\.dev's lexicons/u
+    );
+    // A domain nobody publishes isn't the sandbox's to answer.
+    expect(
+      terrarium.owns(
+        "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.example.org&type=TXT"
+      )
+    ).toBe(false);
+
+    await terrarium.dispose();
+    terrarium = await createTerrarium({ dir });
+
+    await expect(lookup()).resolves.toMatchObject({
+      Answer: [{ data: `"did=${alice.did}"` }]
+    });
+  }, 60_000);
+
   it("comes back after a restart with the same identities and records", async () => {
     await terrarium.dispose();
     terrarium = await createTerrarium({ dir });

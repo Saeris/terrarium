@@ -20,6 +20,7 @@ Every account is a real `did:plc`, registered with a local PLC directory that en
 | `https://plc.directory`                                                                                         | Terrarium's PLC directory                        |
 | `https://<name>.terrarium.test`                                                                                 | that account's PDS, as its DID document names it |
 | `https://<handle>/.well-known/atproto-did`, and `_atproto` TXT lookups over DNS-over-HTTPS (Cloudflare, Google) | the account's DID                                |
+| `_lexicon` TXT lookups over DNS-over-HTTPS, for a domain whose [lexicons](#atproto-spaces) an account publishes | that account's DID                               |
 | `wss://jetstream{1,2}.us-{east,west}.bsky.network/subscribe`                                                    | Terrarium's Jetstream                            |
 
 So an app keeps its real configuration: atcute's resolvers with their defaults, Bluesky's Jetstream URL, a PDS from a DID document. Any other `.test` host is Terrarium's too, and gets a 502, so nothing aimed at the sandbox can leak.
@@ -96,7 +97,7 @@ An app’s dev server, or any script, can use a running sandbox (`terrarium star
 TERRARIUM_URL=http://127.0.0.1:2580 node --import @saeris/terrarium/register server.js
 ```
 
-That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
+That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
 
 Or let `terrarium run` do both, in one shell:
 
@@ -133,7 +134,7 @@ export default defineConfig({
 
 `vite dev` then brings the sandbox up with those accounts, and points the dev server's own process at it as `@saeris/terrarium/register` would, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. A sandbox already running (at `TERRARIUM_URL`, or the plugin's `host` and `port`) is used and left running. Otherwise the dev server starts one, keeps it through restarts, and stops it when it closes. The plugin stays out of `vite build`, `vite preview` and Vitest, whose tests make their own sandboxes.
 
-An account is made if it's missing; one that's already there keeps its handle and password. Its `records` are written every time the sandbox starts, replacing what's there by rkey, so the config stays what's there: each needs an `rkey`, since one without would be added again every time. A function is given the account, for records that name it, such as an at:// URI with its DID.
+An account is made if it's missing; one that's already there keeps its handle and password. Its `records` are written every time the sandbox starts, replacing what's there by rkey, so the config stays what's there: each needs an `rkey`, since one without would be added again every time. A function is given the account, for records that name it, such as an at:// URI with its DID. Its `lexicons` are [published](#atproto-spaces) every time too.
 
 `terrarium start` and `terrarium run` read the same options from the `vite.config.*` in the directory they run in, or the file `--config` names, and their flags win over it. A Vite app needs neither: `terrarium start` is for one sandbox several apps share, and `terrarium run` for commands that aren't a Vite dev server.
 
@@ -200,6 +201,7 @@ Then, from another shell, make accounts as you need them and fill them with reco
 terrarium accounts create alice       # alice.test, password "password"
 terrarium accounts create bob --handle bob.example.test --password hunter2
 terrarium seed alice fixtures.json    # or pipe them in: terrarium seed alice -
+terrarium lexicons alice ./lexicons   # publish lexicons from alice: a file, or every .json under a directory
 terrarium accounts                    # DIDs, handles, PDS URLs and passwords
 ```
 
@@ -248,7 +250,33 @@ Every account's PDS hosts [spaces](https://atproto.com), the alpha of permission
 
 What the protocol calls back has to be reachable from the space's host: a syncer's webhook (`authorizeSpaceSync`), a managed space's managing app (`checkAccess`, named as `did:web:<host>#<service>`), an OAuth client's metadata. Put the app inside the sandbox at a `.internal` host, with `terrarium.mount` in the same process, the [Miniflare](#on-cloudflare-workers-with-miniflare) adapters for a Worker, or [`terrarium apps add`](#on-a-lan) for a dev server anywhere on the network, and serve its did:web document there.
 
-Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth. An OAuth client asks for the spaces it works with by type, such as `space:com.example.room?collection=com.example.note&manage=create` to make rooms and write notes in them, and Cirrus refuses a space of any other type with `InsufficientScope`. The reference PDS grants a scope that names a space type only once it has found that type's lexicon, which nothing in the sandbox publishes: it refuses the sign-in with `invalid_scope: Unable to retrieve space declarations`, whether or not the scope lists collections, so an app that signs in there has to ask for `space:*` instead.
+Space methods refuse app-password sessions, as the reference PDS does: sign in with the account's password (`com.atproto.server.createSession`) or through OAuth. An OAuth client asks for the spaces it works with by type, such as `space:com.example.room?manage=create` to make rooms, and Cirrus refuses a space of any other type with `InsufficientScope`.
+
+A PDS looks a space type up in the lexicon its domain publishes: for the title its consent screen shows, and, for a scope that names no collections, as that one doesn't, for the collections the type declares, which are what the grant lets the app write. The reference PDS refuses the sign-in when it can't find the lexicon, with `invalid_scope: Unable to retrieve space declarations`, whether or not the scope lists collections, and Cirrus, without it, grants a scope that names no collections nothing to write. So publish your space types' lexicons in the sandbox, as you would on the network, from the account that holds your domain's:
+
+```ts
+// lexicons/com/example/room.json
+const room = {
+  lexicon: 1,
+  id: "com.example.room",
+  defs: {
+    main: {
+      type: "space",
+      key: "any",
+      title: "Rooms",
+      collections: ["com.example.note"]
+    }
+  }
+};
+
+await terrarium.publishLexicons("rooms", [room]);
+```
+
+```bash
+terrarium lexicons rooms ./lexicons     # every .json under it
+```
+
+Or with the [Vite plugin](#in-a-vite-dev-server), as an account's `lexicons`: `accounts: { rooms: { lexicons: [room] } }`. Each is a `com.atproto.lexicon.schema` record in the account's repo, under its NSID, and the sandbox answers the domain's `_lexicon` TXT lookup with the account's DID: over DNS-over-HTTPS, where Cirrus asks, and through a preloaded process's `node:dns`, where the reference PDS does. A domain's lexicons are one account's: `com.example.room` and `com.example.note` are both `example.com`'s, and `com.example.chat.message` is `chat.example.com`'s. Publish them before an app first asks for them, since the reference PDS remembers for five minutes that it couldn't find one.
 
 ### The reference PDS
 
@@ -306,19 +334,20 @@ A seed file is a list of records, or an object with a `records` list. `$type` de
 
 The CLI is a thin client for the running sandbox's control API on `http://127.0.0.1:2580`, which `curl` can use as well:
 
-| Request                                                  | Does                                                        |
-| -------------------------------------------------------- | ----------------------------------------------------------- |
-| `GET /accounts`                                          | Every account                                               |
-| `POST /accounts` `{ name, handle?, password?, engine? }` | A new account, on its own Cirrus or the reference PDS       |
-| `GET /accounts/:name`                                    | One account                                                 |
-| `POST /accounts/:name/records`                           | Seed records, as in a seed file                             |
-| `GET /jetstream`                                         | Which faults are switched on                                |
-| `POST /jetstream/pause`, `/jetstream/resume`             | Hold events back, then release them                         |
-| `POST /jetstream/ignore/:name`, `/heed/:name`            | Stop, then start, carrying an account                       |
-| `GET /apps`, `POST /apps` `{ host, url }`                | Apps elsewhere on the LAN, put inside the sandbox           |
-| `DELETE /apps/:host`                                     | Take an app out                                             |
-| `GET /proxy`                                             | The proxy's port, and what Chrome needs to trust it         |
-| `GET /health`                                            | The PLC and Jetstream URLs, and how many accounts there are |
+| Request                                                   | Does                                                        |
+| --------------------------------------------------------- | ----------------------------------------------------------- |
+| `GET /accounts`                                           | Every account                                               |
+| `POST /accounts` `{ name, handle?, password?, engine? }`  | A new account, on its own Cirrus or the reference PDS       |
+| `GET /accounts/:name`                                     | One account                                                 |
+| `POST /accounts/:name/records`                            | Seed records, as in a seed file                             |
+| `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]` | Publish lexicons from the account                           |
+| `GET /jetstream`                                          | Which faults are switched on                                |
+| `POST /jetstream/pause`, `/jetstream/resume`              | Hold events back, then release them                         |
+| `POST /jetstream/ignore/:name`, `/heed/:name`             | Stop, then start, carrying an account                       |
+| `GET /apps`, `POST /apps` `{ host, url }`                 | Apps elsewhere on the LAN, put inside the sandbox           |
+| `DELETE /apps/:host`                                      | Take an app out                                             |
+| `GET /proxy`                                              | The proxy's port, and what Chrome needs to trust it         |
+| `GET /health`                                             | The PLC and Jetstream URLs, and how many accounts there are |
 
 ### Without an interceptor
 
@@ -366,7 +395,7 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 ## 🚧 Not yet
 
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
-- **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
+- **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 
 ## 🤝 Contributing

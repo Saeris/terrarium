@@ -4,7 +4,12 @@ import * as v from "valibot";
 import type { Plugin, PluginOption } from "vite";
 import type { Unowned } from "./hosts";
 import type { ServerOptions } from "./server";
-import type { Account, EngineName, SeedRecord } from "./terrarium";
+import type {
+  Account,
+  EngineName,
+  LexiconDocument,
+  SeedRecord
+} from "./terrarium";
 
 /**
  * What a project says about its sandbox: the accounts it needs, what's in them, and where it runs. Written as the Vite plugin's options (`@saeris/terrarium/vite`) in `vite.config.ts`, where `vite dev` and the CLI's `start` and `run` all read it.
@@ -26,6 +31,8 @@ export interface AccountConfig {
     | ((
         account: Account
       ) => readonly SeedRecord[] | Promise<readonly SeedRecord[]>);
+  /** Lexicons it publishes, as the network finds them, every time the sandbox starts: what a PDS looks a space type up by when an app asks for it. Each replaces the one with its NSID. */
+  readonly lexicons?: readonly LexiconDocument[];
 }
 
 export interface TerrariumConfig extends ServerOptions {
@@ -60,7 +67,7 @@ const call = async (
     })
   });
 
-/** The config's accounts on the sandbox at `url`: each made if it's missing, then given its records. */
+/** The config's accounts on the sandbox at `url`: each made if it's missing, then given its records and lexicons. */
 export const provision = async (
   url: string,
   accounts: TerrariumConfig["accounts"] = {}
@@ -68,7 +75,10 @@ export const provision = async (
   const provisioned: Account[] = [];
 
   // One at a time, so each account gets the same PDS port every time the sandbox is made afresh.
-  for (const [name, { records = [], ...account }] of Object.entries(accounts)) {
+  for (const [
+    name,
+    { records = [], lexicons = [], ...account }
+  ] of Object.entries(accounts)) {
     const found = await call(url, `/accounts/${name}`);
     const made = found.ok
       ? found
@@ -94,6 +104,16 @@ export const provision = async (
       if (!seeded.ok) {
         throw new Error(
           `Terrarium refused ${name}'s records: ${await seeded.text()}`
+        );
+      }
+    }
+
+    if (lexicons.length > 0) {
+      const published = await call(url, `/accounts/${name}/lexicons`, lexicons);
+
+      if (!published.ok) {
+        throw new Error(
+          `Terrarium refused ${name}'s lexicons: ${await published.text()}`
         );
       }
     }

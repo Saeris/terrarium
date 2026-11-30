@@ -10,6 +10,7 @@ import type { Account, Terrarium } from "./terrarium";
  * - `POST /accounts` `{ name, handle?, password?, engine? }`: a new account, on its own Cirrus or on the reference PDS.
  * - `GET /accounts/:name`
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
+ * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
@@ -45,6 +46,15 @@ const seedSchema = v.union([
     v.transform(({ records }) => records)
   )
 ]);
+
+/** Lexicon documents, whose ids the sandbox checks when it publishes them. */
+const lexiconsSchema = v.array(
+  v.looseObject({
+    lexicon: v.literal(1),
+    id: v.string(),
+    defs: v.record(v.string(), v.unknown())
+  })
+);
 
 const json = (body: unknown, status = 200): Response =>
   Response.json(body, { status });
@@ -236,6 +246,16 @@ export const control =
       if (sub === "records" && request.method === "POST") {
         return json(
           await terrarium.seed(name, v.parse(seedSchema, await request.json())),
+          201
+        );
+      }
+
+      if (sub === "lexicons" && request.method === "POST") {
+        return json(
+          await terrarium.publishLexicons(
+            name,
+            v.parse(lexiconsSchema, await request.json())
+          ),
           201
         );
       }

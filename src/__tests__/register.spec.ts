@@ -62,6 +62,7 @@ console.log(JSON.stringify({
   sandbox: await callback("_atproto.alice.test"),
   nobody: await txt("_atproto.nobody.test"),
   unheld: await txt("_atproto.example.org"),
+  published: await txt("_lexicon.test.terrarium.dev"),
   other: await txt("_lexicon.example.org")
 }));
 `;
@@ -164,6 +165,14 @@ describe("terrarium in another process", () => {
     });
     await server.terrarium.seed("alice", [
       { collection: NOTE, rkey: "hello", record: { text: "hello, process" } }
+    ]);
+    // The reference PDS looks a space type's lexicon up only through Node's own DNS.
+    await server.terrarium.publishLexicons("alice", [
+      {
+        lexicon: 1,
+        id: "dev.terrarium.test.room",
+        defs: { main: { type: "space", key: "any", collections: [NOTE] } }
+      }
     ]);
     await writeFile(join(dir, "app.mjs"), APP);
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
@@ -276,6 +285,7 @@ describe("terrarium in another process", () => {
         nobody: "ENOTFOUND",
         // What the sandbox doesn't hold goes where it always did.
         unheld: "ENOTFOUND",
+        published: [[`did=${alice.did}`]],
         other: "ENOTFOUND"
       });
       expect(resolver.heard).toEqual([
@@ -302,6 +312,7 @@ describe("terrarium in another process", () => {
         sandbox: [[`did=${alice.did}`]],
         nobody: "ENOTFOUND",
         unheld: "EREFUSED",
+        published: [[`did=${alice.did}`]],
         other: "EREFUSED"
       });
       expect(resolver.heard).toEqual([]);

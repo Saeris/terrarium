@@ -19,6 +19,7 @@ export {
   DEFAULT_PORTS,
   type Account,
   type EngineName,
+  type LexiconDocument,
   type NewAccount,
   type Seeded,
   type SeedRecord,

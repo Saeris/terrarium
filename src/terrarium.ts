@@ -20,10 +20,12 @@ import {
   APPVIEW_HOSTS,
   dohAnswer,
   dohHandle,
+  dohLexicon,
   isSandboxHost,
   isWellKnownDid,
   JETSTREAM_HOSTS,
   JETSTREAM_URL,
+  lexiconAuthority,
   PDS_DOMAIN,
   PLC_HOST
 } from "./hosts";
@@ -131,7 +133,25 @@ const VERSION = 2;
 const stateSchema = v.object({
   version: v.literal(VERSION),
   accounts: v.array(storedAccountSchema),
-  reference: v.optional(referenceSchema)
+  reference: v.optional(referenceSchema),
+  /** Which DID publishes each domain's lexicons, as its `_lexicon` TXT record would say. */
+  lexicons: v.optional(v.record(v.string(), v.string()))
+});
+
+/** The collection a lexicon is published in, one record per lexicon with its NSID as the rkey. */
+const LEXICON_COLLECTION = "com.atproto.lexicon.schema";
+
+/** A lexicon document, checked as far as the sandbox needs: its NSID says where it's published. */
+const lexiconSchema = v.looseObject({
+  lexicon: v.literal(1),
+  id: v.pipe(
+    v.string(),
+    v.regex(
+      /^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\.[a-z][a-z0-9]*$/iu,
+      "A lexicon's id is an NSID, such as com.example.room."
+    )
+  ),
+  defs: v.record(v.string(), v.unknown())
 });
 
 type State = v.InferOutput<typeof stateSchema>;
@@ -216,6 +236,15 @@ export interface Seeded {
   readonly cid: string;
 }
 
+/** A lexicon, as its JSON file has it: `{ lexicon: 1, id, defs }`. */
+export interface LexiconDocument {
+  readonly lexicon: 1;
+  /** Its NSID, such as `com.example.room`. */
+  readonly id: string;
+  readonly defs: Readonly<Record<string, unknown>>;
+  readonly [key: string]: unknown;
+}
+
 export interface Terrarium {
   /** The PLC directory: `https://plc.directory`, as clients already have it. */
   readonly plcUrl: string;
@@ -247,6 +276,15 @@ export interface Terrarium {
   createAccount(account: NewAccount): Promise<Account>;
   /** Write records to an account's repo, as the account. A record whose `rkey` is already there is replaced. */
   seed(name: string, records: readonly SeedRecord[]): Promise<Seeded[]>;
+  /**
+   * Publish lexicons from an account, as the network finds them: each a `com.atproto.lexicon.schema` record in its repo, under the lexicon's NSID, and its domain's `_lexicon` TXT record naming the account's DID, over DNS-over-HTTPS and through a preloaded process's `node:dns`. What a PDS needs of a space type's lexicon to show its title when an app asks for it, and to grant its declared collections to a scope that names none. A lexicon already there is replaced.
+   *
+   * A domain's lexicons are one account's: `com.example.room` and `com.example.note` are both `example.com`'s, and `com.example.chat.message` is `chat.example.com`'s.
+   */
+  publishLexicons(
+    name: string,
+    lexicons: readonly LexiconDocument[]
+  ): Promise<Seeded[]>;
   dispose(): Promise<void>;
 }
 
@@ -443,9 +481,14 @@ export const createTerrarium = async ({
     JETSTREAM_HOSTS.has(url.hostname) ||
     (local !== undefined && url.host === new URL(local.jetstream).host);
 
+  /** The DID that publishes a domain's lexicons, if one of the sandbox's accounts does. */
+  const lexiconPublisher = (authority: string): string | undefined =>
+    state.lexicons?.[authority.toLowerCase()];
+
   const owns = (target: string | URL): boolean => {
     const url = new URL(target);
     const doh = dohHandle(url);
+    const authority = dohLexicon(url);
 
     return (
       url.hostname === PLC_HOST ||
@@ -453,6 +496,7 @@ export const createTerrarium = async ({
       APPVIEW_HOSTS.has(url.hostname) ||
       isSandboxHost(url.hostname) ||
       (doh !== undefined && byHandle(doh) !== undefined) ||
+      (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
       // An account at a real domain owns that domain's handle lookup, and only that.
       (isWellKnownDid(url) && byHandle(url.hostname) !== undefined)
     );
@@ -530,7 +574,13 @@ export const createTerrarium = async ({
     const doh = dohHandle(url);
 
     if (doh !== undefined) {
-      return dohAnswer(doh, byHandle(doh)?.did);
+      return dohAnswer(`_atproto.${doh}`, byHandle(doh)?.did);
+    }
+
+    const authority = dohLexicon(url);
+
+    if (authority !== undefined) {
+      return dohAnswer(`_lexicon.${authority}`, lexiconPublisher(authority));
     }
 
     return new Response(`Terrarium has no service at ${url.origin}.`, {
@@ -953,6 +1003,51 @@ export const createTerrarium = async ({
 
         seeded.push(...v.parse(appliedSchema, await response.json()).results);
       }
+
+      return seeded;
+    },
+    async publishLexicons(name, lexicons) {
+      const account = stored.find((candidate) => candidate.name === name);
+
+      if (!account) {
+        throw new Error(`There's no account called ${name}.`);
+      }
+
+      const documents = lexicons.map((lexicon) =>
+        v.parse(lexiconSchema, lexicon)
+      );
+      const authorities = new Set(
+        documents.map(({ id }) => lexiconAuthority(id).toLowerCase())
+      );
+
+      for (const authority of authorities) {
+        const publisher = lexiconPublisher(authority);
+        const holder = stored.find(({ did }) => did === publisher);
+
+        if (holder && holder !== account) {
+          throw new Error(
+            `${holder.name} already publishes ${authority}'s lexicons, and a domain's _lexicon record names one DID.`
+          );
+        }
+      }
+
+      const seeded = await terrarium.seed(
+        name,
+        documents.map((lexicon) => ({
+          collection: LEXICON_COLLECTION,
+          rkey: lexicon.id,
+          record: lexicon
+        }))
+      );
+
+      // Only once they're there, so a lookup never names a DID that hasn't got them.
+      state.lexicons = {
+        ...state.lexicons,
+        ...Object.fromEntries(
+          [...authorities].map((each) => [each, account.did])
+        )
+      };
+      await save();
 
       return seeded;
     },

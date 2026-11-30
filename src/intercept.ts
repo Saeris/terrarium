@@ -10,6 +10,7 @@ import { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./control";
 import { JETSTREAM_SOCKETS } from "./jetstream";
 import {
   dohHandle,
+  dohLexicon,
   isHandleLookup,
   isLoopback,
   isSandboxAddress,
@@ -21,7 +22,7 @@ import {
 /**
  * This process, pointed at a running sandbox: every request it makes to the sandbox's addresses goes to the sandbox's control API, and Jetstream connections to its local Jetstream, while everything else goes where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine. What `@saeris/terrarium/register` and the Vite plugin do to the process they're in.
  *
- * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS. Once per process: a second call, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place.
+ * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS, and domains' `_lexicon` records. Once per process: a second call, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place.
  */
 
 export interface InterceptOptions {
@@ -142,12 +143,15 @@ export const intercept = async ({
         ({ request }) => isSandboxAddress(new URL(request.url)),
         async ({ request }) => forward(request)
       ),
-      // A handle lookup at a real domain is the sandbox's only if one of its accounts holds that handle, which only the sandbox knows: ask it, and send the lookup on where it was going when the answer is no.
+      // A handle lookup at a real domain is the sandbox's only if one of its accounts holds that handle, and a lexicon lookup only if one of them publishes that domain's lexicons, which only the sandbox knows: ask it, and send the lookup on where it was going when the answer is no.
       http.all(
         ({ request }) => {
           const url = new URL(request.url);
 
-          return isHandleLookup(url) && outside(url);
+          return (
+            (isHandleLookup(url) || dohLexicon(url) !== undefined) &&
+            outside(url)
+          );
         },
         async ({ request }) => {
           const answer = await forward(request);
@@ -241,7 +245,7 @@ export const intercept = async ({
       callback: dns.resolveTxt
     };
 
-    /** A TXT lookup through `node:dns`. A handle's `_atproto` record is the sandbox's to answer when one of its accounts holds the handle, as it is over DNS-over-HTTPS: otherwise a resolver that asks DNS first would find a real domain's own record, and a real account's DID, before the sandbox's answer over HTTPS. Anything else goes to this machine's resolver, or, when refusing, nowhere. */
+    /** A TXT lookup through `node:dns`. A handle's `_atproto` record is the sandbox's to answer when one of its accounts holds the handle, as it is over DNS-over-HTTPS: otherwise a resolver that asks DNS first would find a real domain's own record, and a real account's DID, before the sandbox's answer over HTTPS. So is a domain's `_lexicon` record when one of its accounts publishes that domain's lexicons, which the reference PDS looks up only this way. Anything else goes to this machine's resolver, or, when refusing, nowhere. */
     const resolveTxt = async (name: string): Promise<string[][]> => {
       // Asked of the sandbox as the DNS-over-HTTPS lookup it already answers.
       const query = new URL("https://cloudflare-dns.com/dns-query");
@@ -249,9 +253,9 @@ export const intercept = async ({
       query.searchParams.set("name", name);
       query.searchParams.set("type", "TXT");
 
-      const handle = dohHandle(query);
+      const domain = dohHandle(query) ?? dohLexicon(query);
 
-      if (handle !== undefined) {
+      if (domain !== undefined) {
         const answer = await forward(
           new Request(query, { headers: { accept: "application/dns-json" } })
         );
@@ -273,8 +277,8 @@ export const intercept = async ({
           ]);
         }
 
-        // A .test or .internal handle no account holds can't be anywhere else either.
-        if (isSandboxHost(handle)) {
+        // A .test or .internal domain the sandbox has no record for can't be anywhere else either.
+        if (isSandboxHost(domain)) {
           throw dnsError(name, "ENOTFOUND");
         }
       }

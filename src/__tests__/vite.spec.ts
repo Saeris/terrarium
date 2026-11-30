@@ -85,6 +85,15 @@ describe("the Vite plugin", () => {
                 rkey: "menu",
                 record: { text: `at ${venue.did}` }
               }
+            ],
+            lexicons: [
+              {
+                lexicon: 1,
+                id: "dev.terrarium.test.table",
+                defs: {
+                  main: { type: "space", key: "any", collections: [NOTE] }
+                }
+              }
             ]
           }
         }
@@ -104,6 +113,20 @@ describe("the Vite plugin", () => {
         ).text()
       ).resolves.toBe(venue.did);
       await expect(notesOf(venue.did)).resolves.toEqual([`at ${venue.did}`]);
+    });
+
+    it("publishes the config's lexicons, where a PDS looks a space type up", async () => {
+      const venue = await accountAt(url, "venue");
+      const answer = (await (
+        await fetch(
+          "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT",
+          { headers: { accept: "application/dns-json" } }
+        )
+      ).json()) as { Answer?: { data: string }[] };
+
+      expect(answer.Answer?.map(({ data }) => data)).toEqual([
+        `"did=${venue.did}"`
+      ]);
     });
 
     it("keeps the sandbox through a restart, and writes the config's records again", async () => {

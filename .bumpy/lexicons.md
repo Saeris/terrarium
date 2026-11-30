@@ -1,0 +1,8 @@
+---
+"@saeris/terrarium": minor
+---
+
+Lexicons published in the sandbox, as the network finds them, so an app built on spaces can ask for its real scopes on either engine.
+
+- `terrarium.publishLexicons(name, lexicons)` (or `terrarium lexicons <name> <path>`, `POST /accounts/:name/lexicons`, or an account's `lexicons` in the Vite plugin) writes each lexicon to the account's repo as a `com.atproto.lexicon.schema` record under its NSID, and answers its domain's `_lexicon` TXT lookup with the account's DID: over DNS-over-HTTPS, where Cirrus asks, and through a preloaded process's `node:dns`, where the reference PDS does. The domains an account publishes for are kept with the sandbox's state. A PDS needs a space type's lexicon to show its title on the consent screen and to grant the collections it declares to a scope that names none, and the reference PDS refused any scope naming a type without it (`invalid_scope: Unable to retrieve space declarations`), so an app signing in there had to ask for `space:*`. A domain's lexicons are one account's, as its one `_lexicon` record names one DID.
+- `LexiconDocument` is exported from `@saeris/terrarium`.
