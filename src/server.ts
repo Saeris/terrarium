@@ -105,7 +105,8 @@ export const startServer = async ({
     host,
     port: ports.proxy ?? port + PROXY_OFFSET,
     file: dir === undefined ? undefined : join(dir, "proxy.json"),
-    upgrade: subscribe
+    upgrade: subscribe,
+    apps
   });
   const api = await serve(control(terrarium, { apps, proxy }), { host, port });
   // Whatever host a client used, it's the PLC directory it asked for.

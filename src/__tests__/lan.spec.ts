@@ -16,7 +16,7 @@ import { connect as tlsConnect } from "node:tls";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { chromeFlags } from "../browser";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
@@ -384,6 +384,57 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     expect(JSON.parse(await readFile(join(dir, "apps.json"), "utf8"))).toEqual([
       { host: "team.internal", url: appUrl }
     ]);
+  });
+
+  // A dev server's page keeps a WebSocket open to it, for Vite's hot reloading and the tools an app's framework adds to the page. Without it, the page at the app's sandbox host never updates as the code changes.
+  it("carries a WebSocket from a browser on the proxy to a team's app", async () => {
+    let asked: { url: string; host: string | undefined } | undefined;
+    const hmr = createHttpServer();
+    const sockets = new WebSocketServer({ server: hmr });
+
+    sockets.on("connection", (socket, incoming) => {
+      asked = {
+        url: incoming.url ?? "",
+        host: incoming.headers["x-forwarded-host"]?.toString()
+      };
+      socket.on("message", (data: Buffer) => {
+        socket.send(`echo: ${data.toString("utf8")}`);
+      });
+    });
+
+    await server.apps.add({ host: "hmr.internal", url: await listen(hmr) });
+
+    const socket = await tunnel(
+      `http://${lanAddress ?? ""}:24586`,
+      "hmr.internal:443"
+    );
+    const echoed = await new Promise<string>((resolve, reject) => {
+      const client = new WebSocket("wss://hmr.internal/hmr?token=abc", {
+        createConnection: () =>
+          tlsConnect({
+            socket,
+            servername: "hmr.internal",
+            ca: server.proxy.ca
+          })
+      });
+
+      client.on("open", () => {
+        client.send("ping");
+      });
+      client.on("message", (data: Buffer) => {
+        client.close();
+        resolve(data.toString("utf8"));
+      });
+      client.on("error", reject);
+    });
+
+    await server.apps.remove("hmr.internal");
+    sockets.close();
+    hmr.close();
+    expect({ echoed, asked }).toEqual({
+      echoed: "echo: ping",
+      asked: { url: "/hmr?token=abc", host: "hmr.internal" }
+    });
   });
 
   it("won't put an app at a host that could exist outside the sandbox", async () => {
