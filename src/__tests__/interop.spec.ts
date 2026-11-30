@@ -187,7 +187,9 @@ describe.each<[EngineName, EngineName]>([
         .map(({ repo }) => repo);
 
       if (!writers.includes(member.did)) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 250);
+        });
       }
     }
 

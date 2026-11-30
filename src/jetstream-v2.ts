@@ -149,6 +149,10 @@ const payloadOf = (event: JetstreamEvent, seq: number): object => {
     case "account": {
       return { $type: `${ID}#account`, ...common, account: event.account };
     }
+    default: {
+      // Every kind of event is handled above.
+      return event satisfies never;
+    }
   }
 };
 

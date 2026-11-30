@@ -265,27 +265,21 @@ interface Flags {
 }
 
 /** The sandbox's settings: the flags given, then the Vite config's Terrarium options, then the defaults. */
-const configure = async ({
-  config: file,
-  dir,
-  host,
-  port
-}: Flags): Promise<
-  TerrariumConfig & { dir: string; host: string; port: number }
-> => {
-  const found = await loadConfig(file);
+const configure = async (
+  flags: Flags
+): Promise<TerrariumConfig & { dir: string; host: string; port: number }> => {
+  const found = await loadConfig(flags.config);
 
   return {
     ...found,
-    dir: dir ?? found?.dir ?? ".terrarium",
-    host: host ?? found?.host ?? DEFAULT_HOST,
-    port: port ?? found?.port ?? DEFAULT_CONTROL_PORT
+    dir: flags.dir ?? found?.dir ?? ".terrarium",
+    host: flags.host ?? found?.host ?? DEFAULT_HOST,
+    port: flags.port ?? found?.port ?? DEFAULT_CONTROL_PORT
   };
 };
 
 const start = async (flags: Flags): Promise<void> => {
   const { accounts: wanted, unowned: _, ...options } = await configure(flags);
-  const { dir } = options;
   // A person at a terminal gets a summary; a script or an agent gets one line of JSON to read.
   const human = process.stdout.isTTY;
   const progress = human ? spinner() : undefined;
@@ -294,7 +288,7 @@ const start = async (flags: Flags): Promise<void> => {
     intro("terrarium");
   }
 
-  progress?.start(`Starting the sandbox in ${dir}`);
+  progress?.start(`Starting the sandbox in ${options.dir}`);
 
   const server = await startServer(options);
 
@@ -340,7 +334,7 @@ const start = async (flags: Flags): Promise<void> => {
         jetstream: server.terrarium.jetstreamUrl,
         local: { plc: server.plcUrl, jetstream: server.jetstreamUrl },
         proxy: server.proxy.url,
-        dir,
+        dir: options.dir,
         accounts
       })
     );
@@ -378,12 +372,12 @@ if (!result.ok) {
       break;
     }
     case "/run": {
-      const { command, url: running, unowned } = result.model;
+      const { command: line, url: running, unowned } = result.model;
       const settings = await configure(result.model);
 
       process.exitCode = await run({
         ...settings,
-        command,
+        command: line,
         url: running ?? `http://${settings.host}:${String(settings.port)}`,
         ...(unowned !== undefined && { unowned })
       });
@@ -485,6 +479,10 @@ if (!result.ok) {
     case "/health": {
       await call(result.model.url, "/health");
       break;
+    }
+    default: {
+      // The router only parses to the routes above.
+      result satisfies never;
     }
   }
 }
