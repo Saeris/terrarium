@@ -285,6 +285,7 @@ export interface Terrarium {
     name: string,
     lexicons: readonly LexiconDocument[]
   ): Promise<Seeded[]>;
+  /** Stop every PDS and let go of every port. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as the README says under "Without an interceptor". */
   dispose(): Promise<void>;
 }
 
