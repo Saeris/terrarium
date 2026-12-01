@@ -334,6 +334,10 @@ export const startProxy = async (
     });
   });
 
+  // An idle connection is its client's to close, as the sandbox's own servers leave theirs (`./serve`): Node closes one after 6 seconds by default, and a connection with a request already waiting in it when its process is busy as that time runs out, which loses the request.
+  inner.keepAliveTimeout = 0;
+  outer.keepAliveTimeout = 0;
+
   outer.on("connect", (incoming: IncomingMessage, socket: Socket, head) => {
     const { hostname, port: targetPort } = new URL(
       `https://${incoming.url ?? ""}`
