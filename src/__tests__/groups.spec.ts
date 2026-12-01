@@ -573,6 +573,38 @@ describe.skipIf(COMMAND === undefined)(
           }).toMatchObject({ status: 200 });
         }, 120_000);
 
+        // A deployed host's proxy sends every path but the host's own to its console, at the host's address, so apps link there: atmo.rsvp's "Make a group" goes to `/new`, and its "Manage at" to `/g/<handle>`.
+        it("answers a link to a console page at the host's address, and still serves the host's own paths there", async () => {
+          const context = await browser.newContext();
+
+          try {
+            await route(context, terrarium);
+
+            const page = await context.newPage();
+
+            for (const path of ["/new", `/g/${club.handle}`]) {
+              // oxlint-disable-next-line eslint/no-await-in-loop -- one page, one link after another.
+              const opened = await page.goto(
+                `https://groups.terrarium.test${path}`
+              );
+
+              expect({ status: opened?.status(), url: page.url() }).toEqual({
+                status: 200,
+                // The console's own address, where its sign-in and session are: it can't be an OAuth client at a .test name.
+                url: `https://groups.internal${path}`
+              });
+            }
+
+            const health = await terrarium.fetch(
+              new Request("https://groups.terrarium.test/xrpc/_health")
+            );
+
+            await expect(health.json()).resolves.toHaveProperty("version");
+          } finally {
+            await context.close();
+          }
+        }, 60_000);
+
         it("narrows what the app gets to the approving member's roles, and the host refuses what they don't hold", async () => {
           const written = await signInAndPost(carol);
 

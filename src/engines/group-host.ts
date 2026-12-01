@@ -20,8 +20,11 @@ export const GROUP_HOST = "groups.terrarium.test";
 /** The domain groups' handles are under: `club.groups.test`. */
 export const GROUP_HANDLE_DOMAIN = "groups.test";
 
-/** Where its console is, inside the sandbox: a `.internal` host, since it's an OAuth client of each member's PDS. */
+/** Where its console is, inside the sandbox: a `.internal` host, since it's an OAuth client of each member's PDS, and the host won't be one at a `.test` name. */
 export const GROUP_CONSOLE_HOST = "groups.internal";
+
+/** The paths a deployment's proxy sends to the host itself, as the host's `docs/deploying.md` has it. It sends everything else at the host's address to the console, which apps link to there (`/new`, `/g/<handle>`). */
+const HOST_PATHS = /^\/(?:xrpc|oauth|\.well-known|img)\//u;
 
 export interface GroupHostOptions {
   /** The command that starts the host, and its arguments. Run as it is, with Terrarium's settings in its environment. */
@@ -300,7 +303,21 @@ export const startGroupHost = async (
     return {
       runtimes,
       ...(console && { console }),
-      fetch: async (request) => forward(request, at),
+      async fetch(request) {
+        const { hostname, pathname, search } = new URL(request.url);
+
+        // A console page asked for at the host's address, where a deployment serves it: sent to the console's own, where its sign-in and session cookie are.
+        if (console && hostname === GROUP_HOST && !HOST_PATHS.test(pathname)) {
+          return new Response(null, {
+            status: 307,
+            headers: {
+              location: `https://${GROUP_CONSOLE_HOST}${pathname}${search}`
+            }
+          });
+        }
+
+        return forward(request, at);
+      },
       async upgrade(url) {
         const { pathname, search } = new URL(url);
         const socket = new WebSocket(
