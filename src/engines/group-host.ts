@@ -35,6 +35,8 @@ export interface GroupHostOptions {
   readonly port?: number | undefined;
   /** The port its console listens on, at `127.0.0.1`. A free one when left out. */
   readonly consolePort?: number | undefined;
+  /** The port of the proxy the host sends its requests through, on this machine: at `127.0.0.1`, or at Windows' address on the WSL network when the host runs in WSL. A free one when left out. */
+  readonly proxyPort?: number | undefined;
   /** Where the host keeps its database, blobs and keys. A temporary directory, removed on dispose, when left out. */
   readonly dir?: string | undefined;
 }
@@ -176,7 +178,14 @@ const answers = async (
 
 export const startGroupHost = async (
   terrarium: Terrarium,
-  { command, console: consoleCommand, port, consolePort, dir }: GroupHostOptions
+  {
+    command,
+    console: consoleCommand,
+    port,
+    consolePort,
+    proxyPort = 0,
+    dir
+  }: GroupHostOptions
 ): Promise<GroupHostEngine> => {
   const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-groups-")));
   const hostPort = port ?? (await freePort());
@@ -184,7 +193,7 @@ export const startGroupHost = async (
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
   const proxy: Proxy = await startProxy(terrarium, {
     host: wsl ? wslAddress() : "127.0.0.1",
-    port: 0,
+    port: proxyPort,
     unowned: "refuse",
     upgrade(_, socket) {
       socket.close(1008, "The group host has no Jetstream to follow.");

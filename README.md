@@ -484,7 +484,7 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
 | Groups, their roles and members      | `groups`          |                     | None                                                           |
 
-The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own.
+The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out.
 
 Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 

@@ -251,6 +251,8 @@ export interface GroupHostConfig {
   readonly port?: number | undefined;
   /** The port its console listens on. A free one when left out. */
   readonly consolePort?: number | undefined;
+  /** The port of the proxy that hands the host's requests to the sandbox, on this machine (on the WSL network's address when the host runs in WSL). A free one when left out. */
+  readonly proxyPort?: number | undefined;
 }
 
 export interface NewGroup {
@@ -973,6 +975,7 @@ export const createTerrarium = async ({
       console: config.console,
       port: config.port,
       consolePort: config.consolePort,
+      proxyPort: config.proxyPort,
       dir: dir === undefined ? undefined : resolve(dir, "groups")
     });
     const engine: Engine = {

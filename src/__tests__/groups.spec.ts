@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
+import { connect } from "node:net";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CompositeDidDocumentResolver,
@@ -47,12 +48,22 @@ const REFERENCE_BUILT = existsSync(
 const COMMAND = parse("TERRARIUM_GROUP_HOST");
 const CONSOLE = parse("TERRARIUM_GROUP_CONSOLE");
 
-/** Ports in WSL's range for the host, and in Terrarium's own for its console, which runs here. */
+/** Ports in WSL's range for the host, and in Terrarium's own for its console and its proxy, which run here. */
 const groupHost = (port: number): GroupHostConfig => ({
   command: COMMAND ?? [],
   ...(CONSOLE && { console: CONSOLE, consolePort: port - 31_100 + 25_000 }),
-  port
+  port,
+  proxyPort: port - 31_100 + 25_200
 });
+
+/** Where the host's proxy listens: this machine's loopback, or its address on the WSL network for a host in WSL, which is all a Linux process there reaches it at. */
+const PROXY_ADDRESS =
+  process.platform === "win32" && /^wsl(?:\.exe)?$/iu.test(COMMAND?.[0] ?? "")
+    ? Object.entries(networkInterfaces())
+        .filter(([name]) => name.startsWith("vEthernet (WSL"))
+        .flatMap(([, addresses]) => addresses ?? [])
+        .find(({ family, internal }) => family === "IPv4" && !internal)?.address
+    : "127.0.0.1";
 
 const json = async <T>(response: Response): Promise<T> => {
   if (!response.ok) {
@@ -190,6 +201,28 @@ describe.skipIf(COMMAND === undefined)(
             serviceEndpoint: "https://groups.terrarium.test"
           })
         );
+      });
+
+      // A project keeps every port it uses in a range of its own, clear of other work on the machine: the host's proxy took any free one, such as 64619.
+      it("sends the host's requests through a proxy on the port it was given", async () => {
+        const socket = connect({ host: PROXY_ADDRESS, port: 25_200 });
+
+        try {
+          const answer = await new Promise<string>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("data", (data: Buffer) => {
+              resolve(data.toString("latin1"));
+            });
+            // As the host asks for the PLC directory.
+            socket.write(
+              "CONNECT plc.directory:443 HTTP/1.1\r\nHost: plc.directory:443\r\n\r\n"
+            );
+          });
+
+          expect(answer).toMatch(/^HTTP\/1\.1 200 Connection Established/u);
+        } finally {
+          socket.destroy();
+        }
       });
 
       it("declares itself a group in its public repo, which is how apps discover groups", async () => {
