@@ -18,6 +18,7 @@ import {
 } from "./engines/reference";
 import {
   APPVIEW_HOSTS,
+  CDN_HOST,
   dohAnswer,
   dohHandle,
   dohLexicon,
@@ -31,6 +32,7 @@ import {
   SLINGSHOT_HOSTS
 } from "./hosts";
 import { appview, type Profile } from "./appview";
+import { cdn } from "./cdn";
 import { slingshot } from "./slingshot";
 import {
   accept,
@@ -513,6 +515,7 @@ export const createTerrarium = async ({
       isJetstream(url) ||
       APPVIEW_HOSTS.has(url.hostname) ||
       SLINGSHOT_HOSTS.has(url.hostname) ||
+      url.hostname === CDN_HOST ||
       isSandboxHost(url.hostname) ||
       (doh !== undefined && byHandle(doh) !== undefined) ||
       (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
@@ -557,6 +560,21 @@ export const createTerrarium = async ({
     async (request) => plc.fetch(request)
   );
 
+  const images = cdn(async (did, cid) => {
+    const account = stored.find((candidate) => candidate.did === did);
+    const engine = account && engines.get(new URL(account.endpoint).host);
+
+    if (!account || !engine) {
+      return undefined;
+    }
+
+    return engine.fetch(
+      new Request(
+        `${account.endpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
+      )
+    );
+  });
+
   const route = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -577,6 +595,10 @@ export const createTerrarium = async ({
 
     if (SLINGSHOT_HOSTS.has(url.hostname)) {
       return microcosm(request);
+    }
+
+    if (url.hostname === CDN_HOST) {
+      return images(request);
     }
 
     const engine = engines.get(url.host);

@@ -23,6 +23,7 @@ Every account is a real `did:plc`, registered with a local PLC directory that en
 | `_lexicon` TXT lookups over DNS-over-HTTPS, for a domain whose [lexicons](#atproto-spaces) an account publishes | that account's DID                               |
 | `wss://jetstream{,1,2}.us-{east,west}.bsky.network/subscribe`, and [v2](#jetstream)'s path there                | Terrarium's Jetstream                            |
 | `https://slingshot.microcosm.blue/xrpc/com.bad-example.identity.resolveMiniDoc`                                 | the account's DID, handle, PDS and signing key   |
+| `https://cdn.bsky.app/img/<preset>/plain/<did>/<cid>@<format>`                                                  | the blob from the account's PDS, as uploaded     |
 
 So an app keeps its real configuration: atcute's resolvers with their defaults, Bluesky's Jetstream URL, a PDS from a DID document. Any other `.test` host is Terrarium's too, and gets a 502, so nothing aimed at the sandbox can leak.
 

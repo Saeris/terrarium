@@ -39,6 +39,9 @@ export const SLINGSHOT_HOSTS: ReadonlySet<string> = new Set([
   "slingshot.microcosm.blue"
 ]);
 
+/** Bluesky's image CDN, where apps show avatars, banners and pictures from. */
+export const CDN_HOST = "cdn.bsky.app";
+
 /** The domain under `prefix` that a DNS-over-HTTPS TXT query asks about, if that's what it is. */
 const dohTxt = (url: URL, prefix: string): string | undefined => {
   if (
@@ -130,6 +133,7 @@ export const isSandboxAddress = (url: URL): boolean => {
     JETSTREAM_HOSTS.has(url.hostname) ||
     APPVIEW_HOSTS.has(url.hostname) ||
     SLINGSHOT_HOSTS.has(url.hostname) ||
+    url.hostname === CDN_HOST ||
     isSandboxHost(url.hostname) ||
     (name !== undefined && isSandboxHost(name))
   );

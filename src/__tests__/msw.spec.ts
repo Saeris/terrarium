@@ -48,6 +48,12 @@ const messages = (
   };
 };
 
+/** A one-pixel PNG. */
+const PICTURE = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  "base64"
+);
+
 /** What Slingshot says of an account, as Contrail asks it. */
 const miniDoc = async (identifier: string): Promise<Response> =>
   fetch(
@@ -226,6 +232,61 @@ describe("terrarium behind Mock Service Worker", () => {
     );
     // Nobody the sandbox has, as Slingshot answers a handle that doesn't resolve.
     expect((await miniDoc("nobody.test")).status).toBe(400);
+  });
+
+  // Apps show pictures from Bluesky's image CDN, which can't serve a blob only the sandbox has: every avatar and picture was broken.
+  it("shows a picture an account uploaded at Bluesky's image CDN address, from her PDS", async () => {
+    const { accessJwt } = (await (
+      await fetch(
+        "https://alice.terrarium.test/xrpc/com.atproto.server.createSession",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            identifier: alice.did,
+            password: alice.password
+          })
+        }
+      )
+    ).json()) as { accessJwt: string };
+    const { blob } = (await (
+      await fetch(
+        "https://alice.terrarium.test/xrpc/com.atproto.repo.uploadBlob",
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessJwt}`,
+            "content-type": "image/png"
+          },
+          body: PICTURE
+        }
+      )
+    ).json()) as { blob: { ref: { $link: string } } };
+
+    // Kept, as a PDS keeps a blob a record uses.
+    await terrarium.seed("alice", [
+      {
+        collection: "app.bsky.actor.profile",
+        rkey: "self",
+        record: { displayName: "Alice Liddell", avatar: blob }
+      }
+    ]);
+
+    const picture = await fetch(
+      `https://cdn.bsky.app/img/avatar/plain/${alice.did}/${blob.ref.$link}@jpeg`
+    );
+
+    expect(picture.status).toBe(200);
+    expect(picture.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await picture.arrayBuffer())).toEqual(PICTURE);
+    // Nobody's picture the sandbox has, rather than one from the network.
+    expect(
+      (
+        await fetch(
+          `https://cdn.bsky.app/img/avatar/plain/did:plc:nobody/${blob.ref.$link}@jpeg`
+        )
+      ).status
+    ).toBe(404);
   });
 
   // A test file may make a sandbox per suite, each with its own handlers. Each call used to link every Jetstream address afresh, and each link leaves a listener on a channel Mock Service Worker shares across the process, so Node warned of a leak that wasn't the app's.
