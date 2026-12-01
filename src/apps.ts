@@ -7,7 +7,7 @@ import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
 /**
- * Apps running somewhere else on the LAN, such as a hackathon team's dev server on their own laptop, put inside the sandbox at a `.internal` host: every PDS reaches the app there, for its OAuth client metadata, its did:web document as a space's managing app, or a syncer's webhooks, and so does a browser using the sandbox's proxy. Each request is sent on to the app's own address, saying in `x-forwarded-host` and `x-forwarded-proto` what it was addressed to.
+ * Apps running somewhere else on the LAN, such as a hackathon team's dev server on their own laptop, put inside the sandbox at a `.internal` host: every PDS reaches the app there, for its OAuth client metadata, its did:web document as a space's managing app, or a syncer's webhooks, and so does a browser using the sandbox's proxy. Each request is sent on to the app's own address with the Host it was addressed to, as a reverse proxy sends it, and `x-forwarded-host` and `x-forwarded-proto` saying the same.
  */
 
 export interface App {
@@ -59,8 +59,7 @@ const HOP_BY_HOP = new Set([
   "keep-alive",
   "proxy-connection",
   "transfer-encoding",
-  "upgrade",
-  "host"
+  "upgrade"
 ]);
 
 /**
@@ -78,6 +77,8 @@ const forwardTo =
       }
     }
 
+    // Addressed as it was asked for, as a reverse proxy passes it on: a framework builds the request's URL from Host, and checks a request's Origin against it.
+    headers["host"] = url.host;
     headers["x-forwarded-host"] = url.host;
     headers["x-forwarded-proto"] = url.protocol.replace(/:$/u, "");
     // Asked for uncompressed, as a `fetch` would hand it on: whatever reads it next reads it as it is.
@@ -165,11 +166,11 @@ const upgradeTo = (
   early: Buffer
 ): void => {
   const to = new URL(`${url.pathname}${url.search}`, origin);
-  const { host: _, ...headers } = incoming.headers;
   const asking = (to.protocol === "https:" ? httpsRequest : httpRequest)(to, {
     method: incoming.method,
     headers: {
-      ...headers,
+      ...incoming.headers,
+      host: url.host,
       "x-forwarded-host": url.host,
       "x-forwarded-proto": "https"
     }

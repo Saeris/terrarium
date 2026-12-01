@@ -18,6 +18,7 @@ import {
 } from "./engines/reference";
 import {
   APPVIEW_HOSTS,
+  CDN_HOST,
   dohAnswer,
   dohHandle,
   dohLexicon,
@@ -27,9 +28,12 @@ import {
   JETSTREAM_URL,
   lexiconAuthority,
   PDS_DOMAIN,
-  PLC_HOST
+  PLC_HOST,
+  SLINGSHOT_HOSTS
 } from "./hosts";
 import { appview, type Profile } from "./appview";
+import { cdn } from "./cdn";
+import { slingshot } from "./slingshot";
 import {
   accept,
   createJetstream,
@@ -510,6 +514,8 @@ export const createTerrarium = async ({
       url.hostname === PLC_HOST ||
       isJetstream(url) ||
       APPVIEW_HOSTS.has(url.hostname) ||
+      SLINGSHOT_HOSTS.has(url.hostname) ||
+      url.hostname === CDN_HOST ||
       isSandboxHost(url.hostname) ||
       (doh !== undefined && byHandle(doh) !== undefined) ||
       (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
@@ -549,6 +555,26 @@ export const createTerrarium = async ({
     }))
   );
 
+  const microcosm = slingshot(
+    () => stored,
+    async (request) => plc.fetch(request)
+  );
+
+  const images = cdn(async (did, cid) => {
+    const account = stored.find((candidate) => candidate.did === did);
+    const engine = account && engines.get(new URL(account.endpoint).host);
+
+    if (!account || !engine) {
+      return undefined;
+    }
+
+    return engine.fetch(
+      new Request(
+        `${account.endpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
+      )
+    );
+  });
+
   const route = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -565,6 +591,14 @@ export const createTerrarium = async ({
 
     if (APPVIEW_HOSTS.has(url.hostname)) {
       return bluesky(request);
+    }
+
+    if (SLINGSHOT_HOSTS.has(url.hostname)) {
+      return microcosm(request);
+    }
+
+    if (url.hostname === CDN_HOST) {
+      return images(request);
     }
 
     const engine = engines.get(url.host);
@@ -654,6 +688,23 @@ export const createTerrarium = async ({
     return kemKey;
   };
 
+  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, past the reference PDS's. */
+  const nextPdsPort = (): number => {
+    let port =
+      Math.max(
+        ports.pds - 1,
+        ...stored
+          .filter((account) => account.engine !== "reference")
+          .map((account) => account.port)
+      ) + 1;
+
+    while (port === state.reference?.port) {
+      port += 1;
+    }
+
+    return port;
+  };
+
   /** The reference PDS, started the first time an account needs it. Its interception reaches the sandbox through a control API of its own on a loopback port, so it works whether or not this sandbox is listening. */
   const startReferencePds = async (): Promise<{
     engine: Engine;
@@ -664,7 +715,8 @@ export const createTerrarium = async ({
         jwtSecret: randomBytes(32).toString("hex"),
         adminPassword: randomBytes(16).toString("hex"),
         rotationKey: await newKey(),
-        port: await freePort()
+        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports; otherwise on any, as Miniflare picks a Cirrus's.
+        port: listen ? nextPdsPort() : await freePort()
       };
       await save();
     }
@@ -906,13 +958,7 @@ export const createTerrarium = async ({
         return publicView(account);
       }
 
-      const port =
-        Math.max(
-          ports.pds - 1,
-          ...stored
-            .filter((account) => account.engine !== "reference")
-            .map((account) => account.port)
-        ) + 1;
+      const port = nextPdsPort();
       const endpoint = `https://${name}.${PDS_DOMAIN}`;
       const signingKey = await newKey();
       const rotationKey = await newKey();

@@ -23,6 +23,20 @@ describe("an app put inside the sandbox", () => {
     apps = await createApps(terrarium);
     app = createServer((incoming, outgoing) => {
       heard = incoming.headers;
+      // As a framework's dev server does, such as SvelteKit's: the request's URL is built from Host, and a POST from anywhere else is refused, as is an OAuth library's sign-in.
+      const self = new URL(`https://${incoming.headers.host ?? ""}`).hostname;
+      const origin = incoming.headers.origin;
+
+      if (
+        incoming.method === "POST" &&
+        (origin === undefined || new URL(origin).hostname !== self)
+      ) {
+        outgoing.writeHead(403, { "content-type": "text/plain" });
+        outgoing.end(`Cross-site POST to ${self} from ${String(origin)}`);
+
+        return;
+      }
+
       outgoing.writeHead(200, { "content-type": "text/plain" });
       outgoing.end("signed in");
     });
@@ -66,5 +80,22 @@ describe("an app put inside the sandbox", () => {
       "x-forwarded-host": "callback.internal",
       "x-forwarded-proto": "https"
     });
+  });
+
+  // A page at the app's sandbox host posting its sign-in form to the app. Given the app's own address as Host, the app took itself to be somewhere else and refused its own page.
+  it("is addressed by the host it was asked for, so a framework takes the request to be its own", async () => {
+    const answer = await terrarium.fetch(
+      new Request("https://callback.internal/oauth/login", {
+        method: "POST",
+        headers: {
+          origin: "https://callback.internal",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: "handle=alice.test"
+      })
+    );
+
+    await expect(answer.text()).resolves.toBe("signed in");
+    expect(heard?.host).toBe("callback.internal");
   });
 });

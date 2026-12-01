@@ -206,6 +206,7 @@ describe("the Vite plugin", () => {
         ]);
       });
 
+      // Addressed to web.internal, as the browser asked for it, which Vite refuses unless it's one of its allowed hosts.
       const page = await running.terrarium.fetch(
         new Request("https://web.internal/")
       );

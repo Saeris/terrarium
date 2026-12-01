@@ -5,8 +5,10 @@
 /** Where did:plc documents live. */
 export const PLC_HOST = "plc.directory";
 
-/** Bluesky's public Jetstream instances: a client may be configured with any of them. */
+/** Bluesky's public Jetstream instances: a client may be configured with any of them. `jetstream.<region>.bsky.network` is where `@bsky/jetstream` and Contrail look for v2 by default, and the numbered hosts are aliases of it. */
 export const JETSTREAM_HOSTS: ReadonlySet<string> = new Set([
+  "jetstream.us-east.bsky.network",
+  "jetstream.us-west.bsky.network",
   "jetstream1.us-east.bsky.network",
   "jetstream2.us-east.bsky.network",
   "jetstream1.us-west.bsky.network",
@@ -31,6 +33,14 @@ export const APPVIEW_HOSTS: ReadonlySet<string> = new Set([
   "public.api.bsky.app",
   "api.bsky.app"
 ]);
+
+/** Slingshot, microcosm's identity and record cache, where indexers such as Contrail learn handles. */
+export const SLINGSHOT_HOSTS: ReadonlySet<string> = new Set([
+  "slingshot.microcosm.blue"
+]);
+
+/** Bluesky's image CDN, where apps show avatars, banners and pictures from. */
+export const CDN_HOST = "cdn.bsky.app";
 
 /** The domain under `prefix` that a DNS-over-HTTPS TXT query asks about, if that's what it is. */
 const dohTxt = (url: URL, prefix: string): string | undefined => {
@@ -122,6 +132,8 @@ export const isSandboxAddress = (url: URL): boolean => {
     url.hostname === PLC_HOST ||
     JETSTREAM_HOSTS.has(url.hostname) ||
     APPVIEW_HOSTS.has(url.hostname) ||
+    SLINGSHOT_HOSTS.has(url.hostname) ||
+    url.hostname === CDN_HOST ||
     isSandboxHost(url.hostname) ||
     (name !== undefined && isSandboxHost(name))
   );

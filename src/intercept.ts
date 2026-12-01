@@ -1,5 +1,8 @@
 import dns from "node:dns";
+import nodeHttp, { type ClientRequest, type RequestOptions } from "node:http";
+import nodeHttps from "node:https";
 import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import { callbackify } from "node:util";
 import { passthrough } from "msw";
 import { http } from "msw/http";
@@ -15,6 +18,7 @@ import {
   isLoopback,
   isSandboxAddress,
   isSandboxHost,
+  JETSTREAM_HOSTS,
   refuse,
   type Unowned
 } from "./hosts";
@@ -50,6 +54,30 @@ const socketFrameSchema = v.object({
 const dohAnswerSchema = v.object({
   Answer: v.optional(v.array(v.object({ data: v.string() })))
 });
+
+/** Whether `http.request` or `https.request` was asked, with options as the `ws` package asks, to open a WebSocket to one of Bluesky's Jetstream hosts. */
+const isJetstreamUpgrade = (options: unknown): options is RequestOptions => {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    options instanceof URL
+  ) {
+    return false;
+  }
+
+  const { host, hostname, headers } = options as RequestOptions;
+
+  return (
+    JETSTREAM_HOSTS.has(String(hostname ?? host)) &&
+    headers !== undefined &&
+    !Array.isArray(headers) &&
+    Object.entries(headers).some(
+      ([name, value]) =>
+        name.toLowerCase() === "upgrade" &&
+        String(value).toLowerCase() === "websocket"
+    )
+  );
+};
 
 /** A TXT lookup that failed, as `node:dns` reports one, so a resolver takes it as no such record. */
 const dnsError = (name: string, code: string, detail = ""): Error =>
@@ -312,6 +340,46 @@ export const intercept = async ({
         network.callback = bound;
       }
     });
+    /** This process's own HTTP requests, for everything but a WebSocket to Jetstream. */
+    const requests = { http: nodeHttp.request, https: nodeHttps.request };
+    /** A WebSocket the `ws` package opens, as `@atproto/ws-client` does in Node and so `@bsky/jetstream` and others built on it, is an HTTP upgrade request, which Mock Service Worker can only answer as an ordinary request. One to Jetstream is sent to the sandbox's own Jetstream port instead, where the global `WebSocket`'s go. */
+    const upgrading =
+      (original: typeof nodeHttp.request): typeof nodeHttp.request =>
+      (...args: unknown[]): ClientRequest => {
+        const [options] = args;
+
+        if (jetstreamUrl === undefined || !isJetstreamUpgrade(options)) {
+          return Reflect.apply(original, undefined, args);
+        }
+
+        const { hostname, port } = jetstreamUrl;
+
+        // `ws` gives its options alone, and listens for the answer itself.
+        return requests.http({
+          ...options,
+          protocol: "http:",
+          host: hostname,
+          hostname,
+          port,
+          defaultPort: 80,
+          agent: undefined,
+          // Instead of the TLS connection `ws` makes for `wss:`.
+          createConnection: () => net.connect(Number(port), hostname)
+        });
+      };
+
+    for (const [target, original] of [
+      [nodeHttp, requests.http],
+      [nodeHttps, requests.https]
+    ] as const) {
+      Object.defineProperty(target, "request", {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: upgrading(original)
+      });
+    }
+
     // So modules that imported them by name, as `@atproto/identity` does, get these too.
     syncBuiltinESMExports();
 
@@ -324,6 +392,18 @@ export const intercept = async ({
           [dns, network.callback]
         ] as const) {
           Object.defineProperty(target, "resolveTxt", {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value
+          });
+        }
+
+        for (const [target, value] of [
+          [nodeHttp, requests.http],
+          [nodeHttps, requests.https]
+        ] as const) {
+          Object.defineProperty(target, "request", {
             configurable: true,
             enumerable: true,
             writable: true,
