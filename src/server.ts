@@ -10,6 +10,7 @@ import {
   createTerrarium,
   DEFAULT_HOST,
   DEFAULT_PORTS,
+  type GroupHostConfig,
   type Terrarium
 } from "./terrarium";
 
@@ -33,6 +34,8 @@ export interface ServerOptions {
     /** The proxy for browsers (default six above the control API's port: 2586). */
     readonly proxy?: number;
   };
+  /** A group host, for Atmosphere Groups: how to start it. */
+  readonly groupHost?: GroupHostConfig | undefined;
 }
 
 export interface Server {
@@ -64,10 +67,12 @@ export const startServer = async ({
   dir,
   host = DEFAULT_HOST,
   port = DEFAULT_CONTROL_PORT,
-  ports = DEFAULT_PORTS
+  ports = DEFAULT_PORTS,
+  groupHost
 }: ServerOptions = {}): Promise<Server> => {
   const terrarium = await createTerrarium({
     ...(dir !== undefined && { dir }),
+    groupHost,
     host,
     ports,
     listen: true

@@ -159,6 +159,56 @@ const app = command(
     url
   ),
   command(
+    name("groups"),
+    description(
+      "List the groups on the sandbox's group host (its groupHost, set in the Vite config)"
+    ),
+    url,
+    command(
+      name("create"),
+      description(
+        "Start a group, <name>.groups.test, with an account as its founder and first admin"
+      ),
+      argument(name("name"), schema(v.string())),
+      option(
+        name("founder"),
+        description("The account that starts it"),
+        schema(v.string())
+      ),
+      option(
+        name("policy"),
+        description(
+          'How someone gets in: "open", "approval" (the default) or "invite"'
+        ),
+        schema(v.optional(v.picklist(["open", "approval", "invite"])))
+      ),
+      url
+    ),
+    command(
+      name("join"),
+      description(
+        "Ask to join a group as an account, as its app would: admitted at once if it's open, or waiting"
+      ),
+      argument(name("group"), schema(v.string())),
+      argument(name("account"), schema(v.string())),
+      url
+    ),
+    command(
+      name("admit"),
+      description(
+        "Let an account that asked to join into a group, or change a member's roles, as its founder"
+      ),
+      argument(name("group"), schema(v.string())),
+      argument(name("account"), schema(v.string())),
+      option(
+        name("roles"),
+        description("Its roles, comma-separated (member is always one)"),
+        schema(v.optional(v.string()))
+      ),
+      url
+    )
+  ),
+  command(
     name("jetstream"),
     description("Whether Jetstream is paused, and which accounts it ignores"),
     url,
@@ -279,7 +329,12 @@ const configure = async (
 };
 
 const start = async (flags: Flags): Promise<void> => {
-  const { accounts: wanted, unowned: _, ...options } = await configure(flags);
+  const {
+    accounts: wanted,
+    groups,
+    unowned: _,
+    ...options
+  } = await configure(flags);
   // A person at a terminal gets a summary; a script or an agent gets one line of JSON to read.
   const human = process.stdout.isTTY;
   const progress = human ? spinner() : undefined;
@@ -293,7 +348,7 @@ const start = async (flags: Flags): Promise<void> => {
   const server = await startServer(options);
 
   try {
-    await provision(server.url, wanted);
+    await provision(server.url, wanted, groups);
   } catch (error) {
     await server.close();
     throw error;
@@ -425,6 +480,43 @@ if (!result.ok) {
       await call(base, `/accounts/${account}/lexicons`, {
         method: "POST",
         body: JSON.stringify(lexicons)
+      });
+      break;
+    }
+    case "/groups": {
+      await call(result.model.url, "/groups");
+      break;
+    }
+    case "/groups/create": {
+      const { url: base, policy, ...group } = result.model;
+
+      await call(base, "/groups", {
+        method: "POST",
+        body: JSON.stringify({
+          ...group,
+          ...(policy !== undefined && { joinPolicy: policy })
+        })
+      });
+      break;
+    }
+    case "/groups/join": {
+      const { url: base, group, account } = result.model;
+
+      await call(base, `/groups/${group}/join`, {
+        method: "POST",
+        body: JSON.stringify({ account })
+      });
+      break;
+    }
+    case "/groups/admit": {
+      const { url: base, group, account, roles } = result.model;
+
+      await call(base, `/groups/${group}/admit`, {
+        method: "POST",
+        body: JSON.stringify({
+          account,
+          ...(roles !== undefined && { roles: roles.split(",") })
+        })
       });
       break;
     }

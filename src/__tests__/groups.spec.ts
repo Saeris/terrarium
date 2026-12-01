@@ -12,8 +12,10 @@ import {
 import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
 import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { provision } from "../config";
 import { serviceAuth } from "../groups";
 import { route, signIn, signInAsGroup } from "../playwright";
+import { startServer, type Server } from "../server";
 import {
   createTerrarium,
   type Account,
@@ -607,6 +609,57 @@ describe.skipIf(COMMAND === undefined)(
         );
       }
     );
+
+    describe("groups in a project's config, as the Vite plugin and the CLI make them", () => {
+      let server: Server;
+
+      beforeAll(async () => {
+        server = await startServer({
+          port: 27_500,
+          ports: { plc: 27_502, jetstream: 27_504, pds: 27_520, proxy: 27_506 },
+          groupHost: groupHost(31_150)
+        });
+      }, 180_000);
+
+      afterAll(async () => {
+        await server?.close();
+      });
+
+      it("makes a config's groups once, with their members, and leaves them be when the dev server starts again", async () => {
+        const accounts = { alice: {}, bob: {} };
+        const groups = {
+          club: {
+            founder: "alice",
+            joinPolicy: "approval" as const,
+            members: { bob: ["member"] }
+          }
+        };
+
+        await provision(server.url, accounts, groups);
+
+        const [club] = await json<Group[]>(await fetch(`${server.url}/groups`));
+
+        // Again, as a restarted dev server does: the group is there, so it isn't made a second time, which the host would refuse.
+        await provision(server.url, accounts, groups);
+
+        await expect(
+          json<Group[]>(await fetch(`${server.url}/groups`))
+        ).resolves.toEqual([club]);
+        expect(club).toMatchObject({
+          name: "club",
+          handle: "club.groups.test",
+          founder: "alice"
+        });
+        await expect(
+          json<{ groupHost?: string; groups?: number }>(
+            await fetch(`${server.url}/health`)
+          )
+        ).resolves.toMatchObject({
+          groupHost: "https://groups.terrarium.test",
+          groups: 1
+        });
+      }, 120_000);
+    });
 
     describe("a sandbox started again from its directory", () => {
       let dir: string;

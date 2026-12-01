@@ -8,6 +8,7 @@ import type {
   Account,
   EngineName,
   LexiconDocument,
+  NewGroup,
   SeedRecord
 } from "./terrarium";
 
@@ -35,9 +36,14 @@ export interface AccountConfig {
   readonly lexicons?: readonly LexiconDocument[];
 }
 
+/** A group, as `createGroup` takes it, but for its name: its founder, join policy, roles and members. Used when the group is made. */
+export type GroupConfig = Omit<NewGroup, "name">;
+
 export interface TerrariumConfig extends ServerOptions {
   /** Accounts by name, made if they aren't there yet. */
   readonly accounts?: Readonly<Record<string, AccountConfig>>;
+  /** Groups by name, made on the sandbox's group host (`groupHost`) if they aren't there yet, once the accounts are. One that's already there is left as it is. */
+  readonly groups?: Readonly<Record<string, GroupConfig>>;
   /** What the dev server's requests to addresses the sandbox doesn't own do: `"network"` (the default) or `"refuse"`. */
   readonly unowned?: Unowned;
   /**
@@ -119,16 +125,41 @@ const provisionOne = async (
   return ready;
 };
 
-/** The config's accounts on the sandbox at `url`: each made if it's missing, then given its records and lexicons. */
+/** One of the config's groups on the sandbox at `url`, made if it's missing. */
+const provisionGroup = async (
+  url: string,
+  name: string,
+  group: GroupConfig
+): Promise<void> => {
+  if ((await call(url, `/groups/${name}`)).ok) {
+    return;
+  }
+
+  const made = await call(url, "/groups", { name, ...group });
+
+  if (!made.ok) {
+    throw new Error(
+      `Terrarium couldn't make the group ${name}: ${await made.text()}`
+    );
+  }
+};
+
+/** The config's accounts on the sandbox at `url`: each made if it's missing, then given its records and lexicons. Then its groups, each made if it's missing. */
 export const provision = async (
   url: string,
-  accounts: TerrariumConfig["accounts"] = {}
+  accounts: TerrariumConfig["accounts"] = {},
+  groups: TerrariumConfig["groups"] = {}
 ): Promise<Account[]> => {
   const provisioned: Account[] = [];
 
   for (const [name, account] of Object.entries(accounts)) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- one at a time, so each account gets the same PDS port every time the sandbox is made afresh.
     provisioned.push(await provisionOne(url, name, account));
+  }
+
+  for (const [name, group] of Object.entries(groups)) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each group's writes as its founder come one after another's.
+    await provisionGroup(url, name, group);
   }
 
   return provisioned;

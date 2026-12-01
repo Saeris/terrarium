@@ -8,7 +8,12 @@ import {
 import type { Interception } from "./intercept";
 import type { Server } from "./server";
 
-export type { AccountConfig, TerrariumConfig, TerrariumPlugin } from "./config";
+export type {
+  AccountConfig,
+  GroupConfig,
+  TerrariumConfig,
+  TerrariumPlugin
+} from "./config";
 
 /**
  * Terrarium as a Vite plugin: `vite dev` brings the sandbox up with the accounts and records its options name, and points the dev server's own process at it, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. With `app`, the dev server goes inside the sandbox at that host too, where PDSes reach an OAuth client. A sandbox already running is used and left running; one the dev server started stops with it. The CLI's `start` and `run` read the same options from `vite.config.ts`.
@@ -40,6 +45,7 @@ const open = async (
   {
     accounts: _,
     app: __,
+    groups: ___,
     unowned = "network",
     dir = ".terrarium",
     ...options
@@ -107,7 +113,11 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       }
 
       // Every time, a restart included: the config may have changed.
-      const accounts = await provision(sandbox.url, options.accounts);
+      const accounts = await provision(
+        sandbox.url,
+        options.accounts,
+        options.groups
+      );
 
       server.config.logger.info(
         `terrarium: ${sandbox.started ? "started a sandbox" : "using the sandbox"} at ${sandbox.url}${accounts.length > 0 ? `, with ${accounts.map(({ handle }) => handle).join(", ")}` : ""}`,
