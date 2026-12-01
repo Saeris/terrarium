@@ -790,7 +790,7 @@ describe.skipIf(COMMAND === undefined)(
         await rm(dir, { recursive: true, force: true, maxRetries: 5 });
       });
 
-      it("keeps its groups, at the host and in the PLC directory alike, so the next group and the next write still work", async () => {
+      it("keeps its groups, at the host, in the PLC directory and on Jetstream alike, so the next group and the next write still work", async () => {
         const first = await createTerrarium({
           dir,
           groupHost: groupHost(31_120)
@@ -826,6 +826,18 @@ describe.skipIf(COMMAND === undefined)(
 
           await expect(resolved.text()).resolves.toBe(club.did);
           expect(document.status).toBe(200);
+
+          // Its declaration is still on Jetstream for an app reading from before the restart, as an account's writes are: how an app finds the groups made before it first read.
+          const socket = again.connect(
+            `${again.jetstreamUrl}?wantedCollections=org.atgrp.declaration&cursor=0`
+          );
+          const declared: string[] = [];
+
+          socket.onmessage = ({ data }) => {
+            declared.push((JSON.parse(data) as { did: string }).did);
+          };
+          await expect.poll(() => declared).toContain(club.did);
+          socket.close();
           // The host still holds the group, and still signs for it: someone joins, and a second group gets a DID of its own.
           await expect(again.joinGroup("club", "bob")).resolves.toBe(
             "admitted"

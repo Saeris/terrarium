@@ -534,7 +534,7 @@ export const createTerrarium = async ({
   let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
-  const jetstream = createJetstream();
+  const jetstream = createJetstream(dir && join(dir, "jetstream.jsonl"));
   const local = listen
     ? {
         plc: `http://${host}:${String(ports.plc)}`,

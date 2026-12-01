@@ -1,3 +1,9 @@
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  writeFileSync
+} from "node:fs";
 import * as CBOR from "@atcute/cbor";
 import { fromUint8Array } from "@atcute/car";
 import * as CID from "@atcute/cid";
@@ -182,18 +188,68 @@ interface Logged {
   readonly event: JetstreamEvent;
 }
 
-export const createJetstream = (): Jetstream => {
-  const events: Logged[] = [];
+/** A kept event's line in Jetstream's file: its seq and the event, as it was sent. */
+const loggedSchema = v.object({
+  seq: v.number(),
+  event: v.custom<JetstreamEvent>(
+    (value) => typeof value === "object" && value !== null
+  )
+});
+
+/** The file's first line: since when it has kept everything. */
+const sinceSchema = v.object({ since: v.number() });
+
+/** A line of the file, or nothing for one cut short when the sandbox was stopped mid-write. */
+const lineOf = (line: string): unknown => {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+};
+
+/** What `file` kept, its last `RETAIN` events, written back as only those, or a new file. */
+const reopen = (file: string): { since: number; kept: Logged[] } => {
+  const [first = "", ...rest] = existsSync(file)
+    ? readFileSync(file, "utf8").split("\n").filter(Boolean)
+    : [];
+  const parsed = v.safeParse(sinceSchema, lineOf(first));
+  const kept = parsed.success
+    ? rest
+        .slice(-RETAIN)
+        .map((line) => v.safeParse(loggedSchema, lineOf(line)))
+        .flatMap((each) => (each.success ? [each.output] : []))
+    : [];
+  const since = parsed.success
+    ? rest.length > RETAIN
+      ? (kept[0]?.event.time_us ?? parsed.output.since)
+      : parsed.output.since
+    : Date.now() * 1000;
+
+  writeFileSync(
+    file,
+    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join("")
+  );
+
+  return { since, kept };
+};
+
+/**
+ * A Jetstream, kept in memory. With a `file`, everything it keeps is written there as it happens and read back when it starts again, as Bluesky's keeps its history through a restart of its own: a client resuming from a cursor, or reading from a while back, gets what happened before.
+ */
+export const createJetstream = (file?: string): Jetstream => {
+  const reopened = file === undefined ? undefined : reopen(file);
+  const events: Logged[] = reopened?.kept ?? [];
   const subscribers = new Set<{
     filter: Filter;
     listener: (event: JetstreamEvent, seq: number) => void;
   }>();
   const ignored = new Set<string>();
-  const started = Date.now() * 1000;
+  const started = reopened?.since ?? Date.now() * 1000;
   let paused = false;
   let held: Logged[] = [];
-  let last = 0;
-  let next = 1;
+  let last = events.at(-1)?.event.time_us ?? 0;
+  let next = (events.at(-1)?.seq ?? 0) + 1;
   let dropped = false;
 
   /** Microseconds since the epoch, never repeating and never going back: it's every subscriber's cursor. */
@@ -216,6 +272,11 @@ export const createJetstream = (): Jetstream => {
 
     next += 1;
     events.push(logged);
+
+    if (file !== undefined) {
+      // One at a time, in order, and on disk before anyone hears of it: the sandbox can be stopped at any moment.
+      appendFileSync(file, `${JSON.stringify(logged)}\n`);
+    }
 
     if (events.length > RETAIN) {
       events.splice(0, events.length - RETAIN);

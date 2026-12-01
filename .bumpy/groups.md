@@ -7,3 +7,5 @@ Atmosphere Groups: a sandbox can run Bluesky's reference group host, built with 
 The reference PDS's calls for apps through `atproto-proxy` now reach the sandbox. They went out through an undici agent of its own, which its interception never saw, so they failed on DNS.
 
 The proxy for browsers, and the group host's, leave an idle connection they decrypt for its client to close, as the sandbox's own servers already do. They closed one after 6 seconds idle, and when the sandbox's process was busy as that time ran out, a request already waiting in it was lost to a reset.
+
+Jetstream keeps its history in the state directory, `jetstream.jsonl`, so it goes on through a restart for accounts and groups alike, with the times things happened at. It started empty after every restart, so an app reading from before it found nothing. `createJetstream` takes the file to keep it in.
