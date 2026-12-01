@@ -1,0 +1,18 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,7 +28,7 @@ axum = { version = "0.8", default-features = false, features = ["form", "http1",
+ futures = "0.3"
+ hmac = "0.12"
+ rand_core = { version = "0.6", features = ["getrandom"] }
+-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "gzip"] }
++reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "http2", "gzip"] }
+ rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+@@ -59,3 +59,6 @@ strip = true
+ inherits = "release"
+ lto = false
+ codegen-units = 16
++
++[patch.atproto]
++atproto-client = { path = "vendor/atproto-client" }

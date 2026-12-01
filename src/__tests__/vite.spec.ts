@@ -258,6 +258,8 @@ describe("the config's accounts", () => {
       port: 27_500,
       ports: { plc: 27_510, jetstream: 27_520, pds: 27_600 }
     });
+    // Made here, not by the tests' first `provision`: starting her PDS can take seconds on a loaded machine, and isn't what they check.
+    await server.terrarium.createAccount({ name: "alice" });
   }, 60_000);
 
   afterAll(async () => {

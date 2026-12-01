@@ -54,10 +54,16 @@ const PICTURE = Buffer.from(
   "base64"
 );
 
-/** What Slingshot says of an account, as Contrail asks it. */
-const miniDoc = async (identifier: string): Promise<Response> =>
+/** The name Slingshot means to keep for `resolveMiniDoc`. */
+const STABLE = "blue.microcosm.identity.resolveMiniDoc";
+
+/** What Slingshot says of an account, as Contrail asks it, or by another of the method's names. */
+const miniDoc = async (
+  identifier: string,
+  method = "com.bad-example.identity.resolveMiniDoc"
+): Promise<Response> =>
   fetch(
-    `https://slingshot.microcosm.blue/xrpc/com.bad-example.identity.resolveMiniDoc?identifier=${identifier}`
+    `https://slingshot.microcosm.blue/xrpc/${method}?identifier=${identifier}`
   );
 
 describe("terrarium behind Mock Service Worker", () => {
@@ -232,6 +238,18 @@ describe("terrarium behind Mock Service Worker", () => {
     );
     // Nobody the sandbox has, as Slingshot answers a handle that doesn't resolve.
     expect((await miniDoc("nobody.test")).status).toBe(400);
+  });
+
+  // Slingshot answers the same lookup as `blue.microcosm.identity.resolveMiniDoc`, the name it means to keep, and a client that calls that name first would otherwise find nobody's handle.
+  it("tells an indexer the same at Slingshot's stable name for the method", async () => {
+    const expected = await (await miniDoc(alice.did)).json();
+    const byDid = await miniDoc(alice.did, STABLE);
+    const byHandle = await miniDoc("alice.test", STABLE);
+
+    expect([byDid.status, byHandle.status]).toEqual([200, 200]);
+    await expect(byDid.json()).resolves.toEqual(expected);
+    await expect(byHandle.json()).resolves.toEqual(expected);
+    expect((await miniDoc("nobody.test", STABLE)).status).toBe(400);
   });
 
   // Apps show pictures from Bluesky's image CDN, which can't serve a blob only the sandbox has: every avatar and picture was broken.

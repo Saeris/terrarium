@@ -9,7 +9,8 @@ import { chromeFlags, proxyOf } from "./browser";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
-import type { Account, Terrarium } from "./terrarium";
+import { GROUP_CONSOLE_HOST } from "./engines/group-host";
+import type { Account, Group, Terrarium } from "./terrarium";
 
 /**
  * Terrarium inside a Playwright browser: every request a page makes to an address Terrarium owns is answered by the sandbox, including top-level navigations, so an OAuth redirect to an account's PDS lands on that PDS's real sign-in page. Bluesky's Jetstream addresses are answered too, over WebSocket. Nothing else is touched.
@@ -381,5 +382,69 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
 
   if ((await next(refusal)) !== undefined) {
     throw await refusedTheSignIn(refusal);
+  }
+};
+
+/** Whether the page is on the group host's console. */
+const onConsole = (url: URL): boolean => url.hostname === GROUP_CONSOLE_HOST;
+
+/**
+ * Approve an app's sign-in as a group, as a member does, once the app under test has sent the page to the group's host: on the host's console at `https://groups.internal`, the member signs in as themselves first if they haven't in this browser (their handle, then their own PDS's page, as `signIn` does it), then signs the app in as the group with what their roles allow. Resolves when the host has sent the page back to the app. When the member can't sign it in as that group, it throws with what the page says.
+ *
+ *     await page.getByRole("button", { name: "Sign in as a group" }).click();
+ *     await signInAsGroup(page, bob, club);
+ */
+export const signInAsGroup = async (
+  page: Page,
+  member: Account,
+  group: Pick<Group, "did" | "handle">
+): Promise<void> => {
+  /** The approval page, once its script is running: its sign-in dialog and its way back to the app need it. */
+  const approval = async (): Promise<void> => {
+    await page.waitForURL(
+      (url) => onConsole(url) && url.pathname === "/authorize"
+    );
+    await page.locator("html[data-hydrated]").waitFor({ state: "attached" });
+  };
+
+  await approval();
+
+  const asGroup = page
+    .locator("form")
+    .filter({ has: page.locator(`input[name="group"][value="${group.did}"]`) })
+    // Its own button, not the Decline beside it, which posts the form elsewhere.
+    .locator('button[type="submit"]:not([formaction])');
+  const signedOut = page
+    .getByRole("main")
+    .getByRole("button", { name: "Sign in" });
+
+  if ((await signedOut.count()) > 0 && (await asGroup.count()) === 0) {
+    await signedOut.first().click();
+
+    const handle = page
+      .getByRole("dialog", { name: "Sign in with your Atmosphere account" })
+      .getByRole("combobox", { name: "Handle" });
+
+    await handle.fill(member.handle);
+    await handle.press("Enter");
+    await signIn(page, member);
+    await approval();
+  }
+
+  if ((await asGroup.count()) === 0) {
+    throw new Error(
+      `${member.handle} can't sign the app in as ${group.handle}: ${await page.getByRole("main").innerText()}`
+    );
+  }
+
+  await asGroup.click();
+
+  try {
+    await page.waitForURL((url) => !onConsole(url));
+  } catch (error) {
+    throw new Error(
+      `The group host kept the page at ${page.url()} instead of sending it back to the app: ${await page.locator("body").innerText()}`,
+      { cause: error }
+    );
   }
 };

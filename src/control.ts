@@ -11,6 +11,9 @@ import type { Account, Terrarium } from "./terrarium";
  * - `GET /accounts/:name`
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
  * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
+ * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members? }`, `GET /groups/:name`: groups on the sandbox's group host.
+ * - `POST /groups/:name/join` `{ account }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, and the group's founder lets it in.
+ * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
@@ -46,6 +49,32 @@ const seedSchema = v.union([
     v.transform(({ records }) => records)
   )
 ]);
+
+const newGroupSchema = v.object({
+  name: v.string(),
+  founder: v.string(),
+  displayName: v.optional(v.string()),
+  description: v.optional(v.string()),
+  joinPolicy: v.optional(v.picklist(["open", "approval", "invite"])),
+  roles: v.optional(
+    v.array(
+      v.object({
+        id: v.string(),
+        displayName: v.optional(v.string()),
+        description: v.optional(v.string()),
+        permissions: v.optional(v.array(v.string())),
+        canAssign: v.optional(v.array(v.string())),
+        default: v.optional(v.boolean())
+      })
+    )
+  ),
+  members: v.optional(v.record(v.string(), v.array(v.string())))
+});
+
+const memberSchema = v.object({
+  account: v.string(),
+  roles: v.optional(v.array(v.string()))
+});
 
 /** Lexicon documents, whose ids the sandbox checks when it publishes them. */
 const lexiconsSchema = v.array(
@@ -103,6 +132,54 @@ const jetstream = (
   }
 
   return problem(`Jetstream has no ${String(action)}.`, 404);
+};
+
+/** The group host's groups: listed, made, and joined. */
+const groups = async (
+  terrarium: Terrarium,
+  request: Request,
+  name: string | undefined,
+  action: string | undefined
+): Promise<Response> => {
+  if (name === undefined || name === "") {
+    return request.method === "POST"
+      ? json(
+          await terrarium.createGroup(
+            v.parse(newGroupSchema, await request.json())
+          ),
+          201
+        )
+      : json(terrarium.groups());
+  }
+
+  const group = terrarium.group(name);
+
+  if (!group) {
+    return problem(`There's no group called ${name}.`, 404);
+  }
+
+  if (
+    request.method === "POST" &&
+    (action === "join" || action === "admit" || action === "confirm")
+  ) {
+    const { account, roles } = v.parse(memberSchema, await request.json());
+
+    if (action === "join") {
+      return json({ status: await terrarium.joinGroup(name, account) });
+    }
+
+    if (action === "confirm") {
+      await terrarium.confirmMembership(name, account);
+
+      return json({ confirmed: account });
+    }
+
+    await terrarium.admit(name, account, roles);
+
+    return json({ admitted: account });
+  }
+
+  return json(group);
 };
 
 /** The header carrying the address a forwarded request was really for. */
@@ -189,7 +266,11 @@ export const control =
               jetstream: reachable(terrarium.local.jetstream)
             }
           }),
-          accounts: terrarium.accounts().length
+          accounts: terrarium.accounts().length,
+          ...(terrarium.groupHost !== undefined && {
+            groupHost: terrarium.groupHost,
+            groups: terrarium.groups().length
+          })
         });
       }
 
@@ -221,6 +302,10 @@ export const control =
         }
 
         return json(apps.list());
+      }
+
+      if (area === "groups") {
+        return await groups(terrarium, request, name, sub);
       }
 
       if (area !== "accounts") {

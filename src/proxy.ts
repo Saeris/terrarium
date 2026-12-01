@@ -17,7 +17,7 @@ import forge from "node-forge";
 import * as v from "valibot";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Apps } from "./apps";
-import { DOH_HOSTS, JETSTREAM_HOSTS } from "./hosts";
+import { DOH_HOSTS, JETSTREAM_HOSTS, refuse, type Unowned } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -28,6 +28,7 @@ import type { Terrarium } from "./terrarium";
 
 export interface ProxyOptions {
   readonly host: string;
+  /** The port to listen on, or 0 for any free one. */
   readonly port: number;
   /** Where to keep the certificate authority, so a browser that trusts it keeps trusting it after a restart. A new one each time when left out. */
   readonly file?: string | undefined;
@@ -35,6 +36,8 @@ export interface ProxyOptions {
   readonly upgrade: (url: URL, socket: WebSocket) => void;
   /** Apps running elsewhere, to carry a WebSocket opened to one through to. */
   readonly apps?: Pick<Apps, "upgrade">;
+  /** What to do with a request for anywhere the sandbox doesn't own: send it there (the default), as a browser's proxy does, or refuse it with a 502, for a server that must never leave the sandbox. */
+  readonly unowned?: Unowned;
 }
 
 export interface Proxy {
@@ -241,7 +244,7 @@ const respond = async (
 
 export const startProxy = async (
   terrarium: Terrarium,
-  { host, port, file, upgrade, apps }: ProxyOptions
+  { host, port, file, upgrade, apps, unowned = "network" }: ProxyOptions
 ): Promise<Proxy> => {
   const authority = await loadAuthority(file);
   const contexts = new Map<string, SecureContext>();
@@ -275,7 +278,11 @@ export const startProxy = async (
     terrarium.accounts().some(({ handle }) => handle === hostname);
 
   const answer = async (request: Request): Promise<Response> =>
-    terrarium.owns(request.url) ? terrarium.fetch(request) : upstream(request);
+    terrarium.owns(request.url)
+      ? terrarium.fetch(request)
+      : unowned === "refuse"
+        ? new Response(refuse(request.url), { status: 502 })
+        : upstream(request);
 
   /** Requests inside the connections the proxy decrypts. */
   const inner = createServer((incoming, outgoing) => {
@@ -327,6 +334,10 @@ export const startProxy = async (
     });
   });
 
+  // An idle connection is its client's to close, as the sandbox's own servers leave theirs (`./serve`): Node closes one after 6 seconds by default, and a connection with a request already waiting in it when its process is busy as that time runs out, which loses the request.
+  inner.keepAliveTimeout = 0;
+  outer.keepAliveTimeout = 0;
+
   outer.on("connect", (incoming: IncomingMessage, socket: Socket, head) => {
     const { hostname, port: targetPort } = new URL(
       `https://${incoming.url ?? ""}`
@@ -339,6 +350,13 @@ export const startProxy = async (
     socket.on("error", () => {
       socket.destroy();
     });
+
+    if (!intercepts(hostname) && unowned === "refuse") {
+      refuse(`https://${incoming.url ?? ""}`);
+      socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+
+      return;
+    }
 
     if (!intercepts(hostname)) {
       const tunnel = connect(Number(targetPort || 443), hostname, () => {
@@ -382,8 +400,10 @@ export const startProxy = async (
     outer.listen(port, host, resolve);
   });
 
+  const address = outer.address();
+
   return {
-    url: `http://${host}:${String(port)}`,
+    url: `http://${host}:${String(typeof address === "object" && address !== null ? address.port : port)}`,
     spki: [spkiHash(authority.caCert), spkiHash(authority.hostKey)],
     ca: authority.caCert,
     close: async () =>

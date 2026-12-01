@@ -21,6 +21,7 @@ export const run = async ({
   url,
   unowned,
   accounts,
+  groups,
   register = new URL("./register.mjs", import.meta.url),
   ...options
 }: RunOptions): Promise<number> => {
@@ -30,7 +31,7 @@ export const run = async ({
   const control = started?.url ?? url;
 
   try {
-    await provision(control, accounts);
+    await provision(control, accounts, groups);
   } catch (error) {
     await started?.close();
     throw error;

@@ -65,7 +65,7 @@ const HOP_BY_HOP = new Set([
 /**
  * Send a request addressed to the app's sandbox host on to where it runs, as it was made. Not with `fetch`, which says every request it sends is a `cors` one: a navigation the app's dev server would let through, such as an OAuth callback, would arrive as a cross-site request it refuses.
  */
-const forwardTo =
+export const forwardTo =
   (origin: string) =>
   async (request: Request): Promise<Response> => {
     const url = new URL(request.url);

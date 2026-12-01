@@ -2,7 +2,7 @@ import * as v from "valibot";
 import { PLC_HOST } from "./hosts";
 
 /**
- * The part of Slingshot, microcosm's identity and record cache at `slingshot.microcosm.blue`, that apps learn handles from: `com.bad-example.identity.resolveMiniDoc`, an account's DID, handle, PDS and signing key in one answer. Indexers such as Contrail ask it first, and without an answer show an account by its DID. Answered from the sandbox's own accounts and their DID documents, so nothing is asked of the real Slingshot. Anything else gets "not implemented" rather than a trip to the network.
+ * The part of Slingshot, microcosm's identity and record cache at `slingshot.microcosm.blue`, that apps learn handles from: `com.bad-example.identity.resolveMiniDoc`, or its alias `blue.microcosm.identity.resolveMiniDoc`, an account's DID, handle, PDS and signing key in one answer. Indexers such as Contrail ask it first, and without an answer show an account by its DID. Answered from the sandbox's own accounts and groups and their DID documents, so nothing is asked of the real Slingshot. Anything else gets "not implemented" rather than a trip to the network.
  */
 
 export interface SlingshotAccount {
@@ -27,6 +27,12 @@ const didDocumentSchema = v.looseObject({
     v.looseObject({ id: v.string(), serviceEndpoint: v.string() })
   )
 });
+
+/** The method's names: Slingshot's first, and `blue.microcosm`'s, an alias it means to keep, which some clients call first. */
+const RESOLVE_MINI_DOC: ReadonlySet<string> = new Set([
+  "com.bad-example.identity.resolveMiniDoc",
+  "blue.microcosm.identity.resolveMiniDoc"
+]);
 
 /** Slingshot's refusals are all a 400 `InvalidRequest`. */
 const invalid = (message: string): Response =>
@@ -69,7 +75,7 @@ export const slingshot = (
     const url = new URL(request.url);
     const method = url.pathname.replace(/^\/xrpc\//u, "");
 
-    if (method !== "com.bad-example.identity.resolveMiniDoc") {
+    if (!RESOLVE_MINI_DOC.has(method)) {
       return Response.json(
         {
           error: "MethodNotImplemented",

@@ -1,0 +1,11 @@
+#!/bin/sh
+# The group host as Terrarium starts it: until Terrarium closes this script's input, which reaches a process in WSL where a signal to wsl.exe doesn't. Its output and exit are the host's.
+here=$(dirname "$0")
+exec 3<&0
+"$here/group-host" </dev/null &
+host=$!
+{
+  cat <&3 >/dev/null
+  kill "$host" 2>/dev/null
+} &
+wait "$host"

@@ -47,6 +47,39 @@ const elsewhere = async (
   return { server, target: `127.0.0.1:${String(port)}` };
 };
 
+/** Stops this thread outright, as a busy sandbox's process does: nothing it serves is read until it's done. */
+const busy = (milliseconds: number): void => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+};
+
+/** The status line of the next whole response on a connection, or why it ended first. */
+const statusLine = async (socket: Socket): Promise<string> =>
+  new Promise((resolve, reject) => {
+    let received = "";
+    const onClose = (): void => {
+      reject(new Error("The connection closed before an answer."));
+    };
+    const onData = (chunk: Buffer): void => {
+      received += chunk.toString("latin1");
+
+      const [head = "", body = ""] = received.split("\r\n\r\n");
+      const length = Number(
+        /content-length: (?<length>\d+)/iu.exec(head)?.groups?.["length"] ?? 0
+      );
+
+      if (received.includes("\r\n\r\n") && body.length >= length) {
+        socket.off("data", onData);
+        socket.off("error", reject);
+        socket.off("close", onClose);
+        resolve(head.split("\r\n")[0] ?? "");
+      }
+    };
+
+    socket.on("data", onData);
+    socket.once("error", reject);
+    socket.once("close", onClose);
+  });
+
 const closes = async (proxy: Proxy): Promise<"closed" | "still open"> =>
   Promise.race([
     (async (): Promise<"closed"> => {
@@ -125,4 +158,97 @@ describe("closing the proxy for browsers", () => {
       hangsUp.server.close();
     }
   });
+});
+
+describe("a proxy for a server that must stay in the sandbox", () => {
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium();
+  });
+
+  afterAll(async () => {
+    await terrarium.dispose();
+  });
+
+  // The group host's proxy: everything it asks is the sandbox's, or nowhere, so a group host built for the sandbox can't reach the real network through it.
+  it("refuses, rather than tunnels, a server's connection to anywhere the sandbox doesn't own, and still answers what it does own", async () => {
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 26_702,
+      upgrade: () => undefined,
+      unowned: "refuse"
+    });
+    let reached = false;
+    const outside = await elsewhere(() => {
+      reached = true;
+    });
+    const { hostname, port } = new URL(proxy.url);
+    const refused = connect({ host: hostname, port: Number(port) });
+    const answer = await new Promise<string>((resolve) => {
+      refused.on("error", () => undefined);
+      refused.write(
+        `CONNECT ${outside.target} HTTP/1.1\r\nHost: ${outside.target}\r\n\r\n`
+      );
+      refused.once("data", (data: Buffer) => {
+        resolve(data.toString("utf8"));
+      });
+    });
+    const owned = tlsConnect({
+      socket: await tunnel(proxy, "plc.directory:443"),
+      servername: "plc.directory",
+      ca: proxy.ca
+    });
+
+    owned.on("error", () => undefined);
+    owned.write("GET /_health HTTP/1.1\r\nHost: plc.directory\r\n\r\n");
+
+    try {
+      expect(answer).toMatch(/^HTTP\/1\.1 502/u);
+      expect(reached).toBe(false);
+      await expect(
+        new Promise<string>((resolve) => {
+          owned.once("data", (data: Buffer) => {
+            resolve(data.toString("utf8"));
+          });
+        })
+      ).resolves.toMatch(/^HTTP\/1\.1 200/u);
+    } finally {
+      refused.destroy();
+      owned.destroy();
+      outside.server.close();
+      await proxy.close();
+    }
+  });
+
+  // The group host's client keeps a connection through the proxy open between requests, as any HTTP client does. If the proxy closes it while a request is already waiting in it, which a Node server does when its process is busy just as the connection's idle time runs out, the request is lost: the host saw `error sending request` for a PLC lookup, after waiting out its own 10-second timeout.
+  it("still answers a request sent on a connection it decrypts while the sandbox was busy past Node's keep-alive timeout", async () => {
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 26_703,
+      upgrade: () => undefined,
+      unowned: "refuse"
+    });
+    const owned = tlsConnect({
+      socket: await tunnel(proxy, "plc.directory:443"),
+      servername: "plc.directory",
+      ca: proxy.ca
+    });
+
+    try {
+      owned.write("GET /_health HTTP/1.1\r\nHost: plc.directory\r\n\r\n");
+      await expect(statusLine(owned)).resolves.toBe("HTTP/1.1 200 OK");
+
+      const second = statusLine(owned);
+
+      owned.write("GET /_health HTTP/1.1\r\nHost: plc.directory\r\n\r\n");
+      // Longer than a Node server leaves a connection idle by default (the 5 seconds it tells clients, and 1 more to spare), with the request already waiting in it.
+      busy(6500);
+
+      await expect(second).resolves.toBe("HTTP/1.1 200 OK");
+    } finally {
+      owned.destroy();
+      await proxy.close();
+    }
+  }, 15_000);
 });

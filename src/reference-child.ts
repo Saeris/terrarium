@@ -51,6 +51,47 @@ const { PDS, envToCfg, envToSecrets, readEnv } =
 
 const env = readEnv();
 const pds = await PDS.create(envToCfg(env), envToSecrets(env));
+
+/** Headers as undici takes them: an object, or a flat array of names and values. */
+const headersOf = (headers: unknown): Record<string, string> => {
+  if (Array.isArray(headers)) {
+    const pairs: Record<string, string> = {};
+
+    for (let at = 0; at < headers.length; at += 2) {
+      pairs[String(headers[at])] = String(headers[at + 1]);
+    }
+
+    return pairs;
+  }
+
+  return typeof headers === "object" && headers !== null
+    ? Object.fromEntries(
+        Object.entries(headers).map(([name, value]) => [name, String(value)])
+      )
+    : {};
+};
+
+const sandbox = new URL(process.env["TERRARIUM_URL"] ?? "http://127.0.0.1");
+
+// What it proxies for an app (`atproto-proxy`, to a group host or any service a DID document names) goes out through undici with an agent of its own, which the preloaded interception never sees: handed to the sandbox's control API instead, as every other request of its is.
+Object.assign(pds.ctx, {
+  proxyAgent: pds.ctx.proxyAgent.compose(
+    (dispatch) =>
+      (options, handler): boolean =>
+        dispatch(
+          {
+            ...options,
+            origin: sandbox.origin,
+            path: "/_proxy",
+            headers: {
+              ...headersOf(options.headers),
+              "x-terrarium-url": new URL(options.path, options.origin).href
+            }
+          },
+          handler
+        )
+  )
+});
 const listen = pds.app.listen.bind(pds.app);
 
 // It's given only a port, which on its own is every address this machine has, the LAN's included: it listens where the sandbox does instead.
