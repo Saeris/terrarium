@@ -205,6 +205,9 @@ terrarium accounts create bob --handle bob.example.test --password hunter2
 terrarium seed alice fixtures.json    # or pipe them in: terrarium seed alice -
 terrarium lexicons alice ./lexicons   # publish lexicons from alice: a file, or every .json under a directory
 terrarium accounts                    # DIDs, handles, PDS URLs and passwords
+terrarium groups create club --founder alice --policy open   # with a group host: club.groups.test
+terrarium groups join club bob        # bob asks to join, as his app would
+terrarium groups admit club bob --roles poster   # and alice lets him in, or changes his roles
 ```
 
 An account comes back as:
@@ -295,6 +298,85 @@ The reference PDS is multi-user, so its accounts share one host, `https://refere
 
 Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
 
+### Atmosphere Groups
+
+A sandbox can have a group host, for [Atmosphere Groups](https://tangled.org/atmospheregroups.org/spec) (`org.atgrp`, in beta): a group is an account of its own on a group host, which is its PDS, the authority for its spaces, and its OAuth server, where a member signs an app in as the group with what their roles allow. Terrarium runs Bluesky's reference host, [`bluesky-social/group-host`](https://github.com/bluesky-social/group-host) 0.8.0, at `https://groups.terrarium.test` (its DID is `did:web:groups.terrarium.test`), its groups' handles are under `.groups.test` (`club.groups.test`), and its console, where a member approves an app, is at `https://groups.internal`.
+
+The host is a Rust server, so it isn't in the package: you build it, with two small changes so its requests reach the sandbox, and Terrarium does the rest. In a checkout of the host at 0.8.0, on Linux, macOS or WSL, with Rust from `rustup`, run the script in Terrarium's repository at [`engines/group-host`](./engines/group-host):
+
+```bash
+git clone --branch v0.8.0 https://github.com/bluesky-social/group-host
+sh path/to/terrarium/engines/group-host/build.sh group-host   # a few minutes, the first time
+```
+
+It copies `atproto-client` 0.7.1 from cargo's cache beside the host and makes two changes, each a patch in that directory. The host asks the servers others' data names (a member's PDS, an app's client metadata) through a client of that crate that ignores `HTTPS_PROXY`: it takes the proxy from the environment as the host's other clients already do. And the host trusts only the certificate authorities compiled into it: it trusts the system's too, which `SSL_CERT_FILE` names. Nothing else changes, and it still asks only `https`, at the addresses its guard allows. The script puts `terrarium-group-host` beside the binary, which is what Terrarium starts.
+
+The console is a SvelteKit app in the host's `web` directory. Build it with Node, anywhere:
+
+```bash
+cd group-host/web && npm ci --ignore-scripts && npx svelte-kit sync && npm run build
+```
+
+Then tell Terrarium how to start both:
+
+```ts
+const terrarium = await createTerrarium({
+  groupHost: {
+    command: [
+      "wsl",
+      "-e",
+      "/home/me/group-host/target/release/terrarium-group-host"
+    ], // or the path itself, off Windows
+    console: ["node", "C:/src/group-host/web/build"]
+  }
+});
+
+await terrarium.createAccount({ name: "alice" });
+await terrarium.createAccount({ name: "bob" });
+
+const club = await terrarium.createGroup({
+  name: "club", // club.groups.test
+  founder: "alice", // its first admin
+  joinPolicy: "approval", // or "open", or "invite"
+  roles: [
+    { id: "poster", permissions: ["repo:com.example.post"], canAssign: [] }
+  ],
+  members: { bob: ["poster"] } // each asks to join, and is let in with its roles
+});
+```
+
+Terrarium gives the host its settings, a data directory in the state directory's `groups` folder (a temporary one in memory), and a proxy of its own, which hands everything the host asks to the sandbox and refuses anything else. It starts the console beside it, and publishes Atmosphere Groups' lexicons from an account at `atgrp.org`, so a member's PDS finds `include:org.atgrp.authParticipate` when an app asks for it. `createGroup`, `joinGroup` and `admit` do what members' apps do, over the network: service auth from each person's own PDS, and a group token from the host for writing roles and memberships as the group, never the host's database. A group's handle resolves as anyone's does, by its host's `/.well-known/atproto-did` and over DNS, and its public repo is on Jetstream. With a state directory, its groups survive a restart, at the host and in the PLC directory alike.
+
+In the [Vite plugin](#in-a-vite-dev-server), the same goes in `groupHost`, and a project's groups in `groups`, made once their founders and members are, and left as they are once they're there:
+
+```ts
+terrarium({
+  groupHost: { command: [...], console: [...] },
+  accounts: { alice: {}, bob: {} },
+  groups: { club: { founder: "alice", members: { bob: [] } } }
+});
+```
+
+An app signs in as a group as it signs in as anyone, by its handle: the host sends the page to its console, where a member signs in as themselves at their own PDS and signs the app in as the group, and the app's token response names the member beside the group, as `member`. Under Playwright, `signInAsGroup` does what the member would:
+
+```ts
+import { route, signInAsGroup } from "@saeris/terrarium/playwright";
+
+await page.getByRole("button", { name: "Sign in as a group" }).click(); // your app's own
+await signInAsGroup(page, bob, club);
+```
+
+The app gets what it asked for as far as the member's roles allow, and the host checks those roles again at every write. Its own permission sets have to be published in the sandbox for the host to read them, as [lexicons](#atproto-spaces) are.
+
+| Where the host runs | Works                                                                                                                                                                                                                                                    |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WSL 2, from Windows | Tested. The command starts `wsl` (`wsl -d <distro> -e <path>`): Terrarium passes its settings through `WSLENV`, and listens for the host on the WSL network's address alone, not the LAN's. Keep the host on WSL's own disk; its data may be on Windows' |
+| Linux               | Expected to, with the host's own path as the command; not tested                                                                                                                                                                                         |
+| macOS               | Expected to, likewise; not tested                                                                                                                                                                                                                        |
+| Windows, natively   | Not tried: the host isn't built for it                                                                                                                                                                                                                   |
+
+Set `TERRARIUM_GROUP_HOST_LOG=info` (or another level, as `RUST_LOG` takes it) to see the host's logs. A process in WSL outlives the `wsl.exe` that started it, so `terrarium-group-host` stops the host when Terrarium closes its input: start the host through it.
+
 ### On a LAN
 
 One machine runs the sandbox, and everyone else develops against it from their own laptops, as at a hackathon. Start it on an address the others can reach (its LAN address, or `0.0.0.0` for all of them), and let the control API's port (2580), Jetstream's (2584) and the proxy's (2586) through that machine's firewall. The PLC directory's port (2582) and the PDS ports (from 2600) matter only to clients nothing intercepts, such as `curl` at an account's `local` address, which the control API gives at the address its caller reached it by:
@@ -338,20 +420,23 @@ A seed file is a list of records, or an object with a `records` list. `$type` de
 
 The CLI is a thin client for the running sandbox's control API on `http://127.0.0.1:2580`, which `curl` can use as well:
 
-| Request                                                   | Does                                                        |
-| --------------------------------------------------------- | ----------------------------------------------------------- |
-| `GET /accounts`                                           | Every account                                               |
-| `POST /accounts` `{ name, handle?, password?, engine? }`  | A new account, on its own Cirrus or the reference PDS       |
-| `GET /accounts/:name`                                     | One account                                                 |
-| `POST /accounts/:name/records`                            | Seed records, as in a seed file                             |
-| `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]` | Publish lexicons from the account                           |
-| `GET /jetstream`                                          | Which faults are switched on                                |
-| `POST /jetstream/pause`, `/jetstream/resume`              | Hold events back, then release them                         |
-| `POST /jetstream/ignore/:name`, `/heed/:name`             | Stop, then start, carrying an account                       |
-| `GET /apps`, `POST /apps` `{ host, url }`                 | Apps elsewhere on the LAN, put inside the sandbox           |
-| `DELETE /apps/:host`                                      | Take an app out                                             |
-| `GET /proxy`                                              | The proxy's port, and what Chrome needs to trust it         |
-| `GET /health`                                             | The PLC and Jetstream URLs, and how many accounts there are |
+| Request                                                                          | Does                                                        |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `GET /accounts`                                                                  | Every account                                               |
+| `POST /accounts` `{ name, handle?, password?, engine? }`                         | A new account, on its own Cirrus or the reference PDS       |
+| `GET /accounts/:name`                                                            | One account                                                 |
+| `POST /accounts/:name/records`                                                   | Seed records, as in a seed file                             |
+| `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]`                        | Publish lexicons from the account                           |
+| `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members? }` | The group host's groups, and a new one                      |
+| `GET /groups/:name`                                                              | One group                                                   |
+| `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`          | An account asks to join, then its founder lets it in        |
+| `GET /jetstream`                                                                 | Which faults are switched on                                |
+| `POST /jetstream/pause`, `/jetstream/resume`                                     | Hold events back, then release them                         |
+| `POST /jetstream/ignore/:name`, `/heed/:name`                                    | Stop, then start, carrying an account                       |
+| `GET /apps`, `POST /apps` `{ host, url }`                                        | Apps elsewhere on the LAN, put inside the sandbox           |
+| `DELETE /apps/:host`                                                             | Take an app out                                             |
+| `GET /proxy`                                                                     | The proxy's port, and what Chrome needs to trust it         |
+| `GET /health`                                                                    | The PLC and Jetstream URLs, and how many accounts there are |
 
 ### Without an interceptor
 
@@ -394,6 +479,8 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | Accounts, their records and lexicons | `accounts`        |                     | None                                                           |
 | Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
 | The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                          |
+| A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
+| Groups, their roles and members      | `groups`          |                     | None                                                           |
 
 The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own.
 
@@ -404,6 +491,8 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
+- **Searching for people in the group host's console**: it reads handles from the PLC directory's `/export`, which Terrarium's hasn't got, so typing a handle there suggests nobody.
+- **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost` from the Vite config alone.
 
 ## 🤝 Contributing
 
