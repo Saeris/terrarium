@@ -243,6 +243,7 @@ describe.skipIf(COMMAND === undefined)(
 
     describe("joining a group", () => {
       let terrarium: Terrarium;
+      let alice: Account;
       let bob: Account;
       let carol: Account;
 
@@ -299,9 +300,60 @@ describe.skipIf(COMMAND === undefined)(
           )
         ).request;
 
+      /** What the host tells `account` about their own place in `group`: a member, and whether they've accepted, by their confirmation. */
+      const viewerOf = async (
+        account: Account,
+        group: Group
+      ): Promise<{ member: boolean; accepted?: boolean }> => {
+        const { member, accepted } = (
+          await asPerson<{
+            group: { viewer: { member: boolean; accepted?: boolean } };
+          }>(account, "org.atgrp.internal.getGroup", { group: group.did })
+        ).group.viewer;
+
+        return { member, ...(accepted !== undefined && { accepted }) };
+      };
+
+      /** Whether `account`'s own repo, at their own PDS, holds their side of a membership of `group`. */
+      const confirmed = async (
+        account: Account,
+        group: Group
+      ): Promise<boolean> => {
+        const { accessJwt } = await json<{ accessJwt: string }>(
+          await terrarium.fetch(
+            new Request(
+              `${account.endpoint}/xrpc/com.atproto.server.createSession`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  identifier: account.did,
+                  password: account.password
+                })
+              }
+            )
+          )
+        );
+        const found = await terrarium.fetch(
+          new Request(
+            `${account.endpoint}/xrpc/com.atproto.space.getRecord?${new URLSearchParams(
+              {
+                space: `at:space/${group.did}/org.atgrp.members/self`,
+                repo: account.did,
+                collection: "org.atgrp.confirmation",
+                rkey: "self"
+              }
+            ).toString()}`,
+            { headers: { authorization: `Bearer ${accessJwt}` } }
+          )
+        );
+
+        return found.ok;
+      };
+
       beforeAll(async () => {
         terrarium = await createTerrarium({ groupHost: groupHost(31_110) });
-        await terrarium.createAccount({ name: "alice" });
+        alice = await terrarium.createAccount({ name: "alice" });
         bob = await terrarium.createAccount({ name: "bob" });
         carol = await terrarium.createAccount({ name: "carol" });
       }, 180_000);
@@ -368,6 +420,40 @@ describe.skipIf(COMMAND === undefined)(
 
         expect(rolesOf(bob)).toEqual(["captain", "member"]);
         expect(rolesOf(carol)).toEqual(["member"]);
+      });
+
+      // A membership is two records: the group's, and the member's own confirmation in their own repo, which only their app can write. An admin who admits someone writes the first alone, so an app under test that writes the second once someone's in has to find it missing.
+      it("admits a member with the group's side of their membership alone, leaving their own side for their app to write", async () => {
+        const circle = await terrarium.createGroup({
+          name: "circle",
+          founder: "alice",
+          joinPolicy: "approval",
+          members: { bob: [] }
+        });
+
+        await terrarium.joinGroup("circle", "carol");
+        await terrarium.admit("circle", "carol");
+
+        // Both are in, as the group wrote, and neither has said so.
+        await expect(viewerOf(bob, circle)).resolves.toEqual({
+          member: true,
+          accepted: false
+        });
+        await expect(viewerOf(carol, circle)).resolves.toEqual({
+          member: true,
+          accepted: false
+        });
+        await expect(confirmed(bob, circle)).resolves.toBe(false);
+        await expect(confirmed(carol, circle)).resolves.toBe(false);
+        // The founder made the group through their own app, which wrote theirs.
+        await expect(confirmed(alice, circle)).resolves.toBe(true);
+
+        await terrarium.confirmMembership("circle", "carol");
+
+        await expect(confirmed(carol, circle)).resolves.toBe(true);
+        await expect
+          .poll(async () => viewerOf(carol, circle))
+          .toEqual({ member: true, accepted: true });
       });
     });
 

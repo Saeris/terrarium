@@ -13,6 +13,7 @@ import type { Account, Terrarium } from "./terrarium";
  * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
  * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members? }`, `GET /groups/:name`: groups on the sandbox's group host.
  * - `POST /groups/:name/join` `{ account }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, and the group's founder lets it in.
+ * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
@@ -157,11 +158,20 @@ const groups = async (
     return problem(`There's no group called ${name}.`, 404);
   }
 
-  if (request.method === "POST" && (action === "join" || action === "admit")) {
+  if (
+    request.method === "POST" &&
+    (action === "join" || action === "admit" || action === "confirm")
+  ) {
     const { account, roles } = v.parse(memberSchema, await request.json());
 
     if (action === "join") {
       return json({ status: await terrarium.joinGroup(name, account) });
+    }
+
+    if (action === "confirm") {
+      await terrarium.confirmMembership(name, account);
+
+      return json({ confirmed: account });
     }
 
     await terrarium.admit(name, account, roles);

@@ -208,6 +208,7 @@ terrarium accounts                    # DIDs, handles, PDS URLs and passwords
 terrarium groups create club --founder alice --policy open   # with a group host: club.groups.test
 terrarium groups join club bob        # bob asks to join, as his app would
 terrarium groups admit club bob --roles poster   # and alice lets him in, or changes his roles
+terrarium groups confirm club bob     # bob's own side of it, as his app writes it once he's in
 ```
 
 An account comes back as:
@@ -345,7 +346,7 @@ const club = await terrarium.createGroup({
 });
 ```
 
-Terrarium gives the host its settings, a data directory in the state directory's `groups` folder (a temporary one in memory), and a proxy of its own, which hands everything the host asks to the sandbox and refuses anything else. It starts the console beside it, and publishes Atmosphere Groups' lexicons from an account at `atgrp.org`, so a member's PDS finds `include:org.atgrp.authParticipate` when an app asks for it. `createGroup`, `joinGroup` and `admit` do what members' apps do, over the network: service auth from each person's own PDS, and a group token from the host for writing roles and memberships as the group, never the host's database. A group's handle resolves as anyone's does, by its host's `/.well-known/atproto-did` and over DNS, and its public repo is on Jetstream. With a state directory, its groups survive a restart, at the host and in the PLC directory alike.
+Terrarium gives the host its settings, a data directory in the state directory's `groups` folder (a temporary one in memory), and a proxy of its own, which hands everything the host asks to the sandbox and refuses anything else. It starts the console beside it, and publishes Atmosphere Groups' lexicons from an account at `atgrp.org`, so a member's PDS finds `include:org.atgrp.authParticipate` when an app asks for it. `createGroup`, `joinGroup` and `admit` do what members' apps do, over the network: service auth from each person's own PDS, and a group token from the host for writing roles and memberships as the group, never the host's database. A membership is two records, as Atmosphere Groups has it: the group's `org.atgrp.membership`, and the member's own `org.atgrp.confirmation` in their own repo, which only their app writes and without which the host lists them as not having accepted. So `admit`, and a group's `members`, write the group's side alone, leaving the member's for the app under test to write; `confirmMembership(group, account)` writes it as their app would. `createGroup` writes the founder's, as the app they made it with would, and `joinGroup` writes the joiner's when an open group lets them in at once. A group's handle resolves as anyone's does, by its host's `/.well-known/atproto-did` and over DNS, and its public repo is on Jetstream. With a state directory, its groups survive a restart, at the host and in the PLC directory alike.
 
 In the [Vite plugin](#in-a-vite-dev-server), the same goes in `groupHost`, and a project's groups in `groups`, made once their founders and members are, and left as they are once they're there:
 
@@ -430,6 +431,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members? }` | The group host's groups, and a new one                      |
 | `GET /groups/:name`                                                              | One group                                                   |
 | `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`          | An account asks to join, then its founder lets it in        |
+| `POST /groups/:name/confirm` `{ account }`                                       | The account's side of its membership, as its app writes it  |
 | `GET /jetstream`                                                                 | Which faults are switched on                                |
 | `POST /jetstream/pause`, `/jetstream/resume`                                     | Hold events back, then release them                         |
 | `POST /jetstream/ignore/:name`, `/heed/:name`                                    | Stop, then start, carrying an account                       |

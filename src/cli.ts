@@ -196,7 +196,7 @@ const app = command(
     command(
       name("admit"),
       description(
-        "Let an account that asked to join into a group, or change a member's roles, as its founder"
+        "Let an account that asked to join into a group, or change a member's roles, as its founder: its membership, which is all the group writes"
       ),
       argument(name("group"), schema(v.string())),
       argument(name("account"), schema(v.string())),
@@ -205,6 +205,15 @@ const app = command(
         description("Its roles, comma-separated (member is always one)"),
         schema(v.optional(v.string()))
       ),
+      url
+    ),
+    command(
+      name("confirm"),
+      description(
+        "Write an account's side of its membership, its confirmation, as its app does once it's let in"
+      ),
+      argument(name("group"), schema(v.string())),
+      argument(name("account"), schema(v.string())),
       url
     )
   ),
@@ -499,10 +508,13 @@ if (!result.ok) {
       });
       break;
     }
-    case "/groups/join": {
+    case "/groups/join":
+    case "/groups/confirm": {
       const { url: base, group, account } = result.model;
 
-      await call(base, `/groups/${group}/join`, {
+      const action = result.route === "/groups/join" ? "join" : "confirm";
+
+      await call(base, `/groups/${group}/${action}`, {
         method: "POST",
         body: JSON.stringify({ account })
       });

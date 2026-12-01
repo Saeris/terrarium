@@ -265,7 +265,7 @@ export interface NewGroup {
   readonly joinPolicy?: JoinPolicy | undefined;
   /** Roles to make, or change: `admin` and `member` are there already. */
   readonly roles?: readonly GroupRole[] | undefined;
-  /** Accounts to let in, by name, each with its roles (`member` is always one). */
+  /** Accounts to let in, by name, each with its roles (`member` is always one). Their memberships only, which the group writes: each one's confirmation is its app's to write, or `confirmMembership`'s. */
   readonly members?: Readonly<Record<string, readonly string[]>> | undefined;
 }
 
@@ -364,17 +364,19 @@ export interface Terrarium {
   groups(): readonly Group[];
   group(name: string): Group | undefined;
   /**
-   * Start a group on the group host, as its founder's app would: with service auth from the founder's PDS. Its roles are written as the group, and each of its members asks to join and is admitted with their roles, as their own apps and an admin's would.
+   * Start a group on the group host, as its founder's app would: with service auth from the founder's PDS, and the founder's confirmation in their own repo. Its roles are written as the group, and each of its members asks to join and is admitted with their roles, as their own apps and an admin's would. A member's confirmation is left to their app, as `admit` leaves it: `confirmMembership` writes it.
    */
   createGroup(group: NewGroup): Promise<Group>;
-  /** Ask to join a group as an account, as its app does: `admitted` at once under an open policy, or `pending` until a member admits it. */
+  /** Ask to join a group as an account, as its app does: `admitted` at once under an open policy, with the account's confirmation written as its app writes it then, or `pending` until a member admits it. */
   joinGroup(group: string, account: string): Promise<"admitted" | "pending">;
-  /** Let an account that asked to join into a group, or change a member's roles, as the group's founder writes it. `member` is always one of its roles. */
+  /** Let an account that asked to join into a group, or change a member's roles, as the group's founder writes it: its membership, which is all the group writes. `member` is always one of its roles. The account's own side, its confirmation, is its app's to write, or `confirmMembership`'s. */
   admit(
     group: string,
     account: string,
     roles?: readonly string[]
   ): Promise<void>;
+  /** Write an account's side of its membership of a group, an `org.atgrp.confirmation` in its own repo in the group's members space, as its app does once it's let in. The host lists a member who hasn't as not having accepted. */
+  confirmMembership(group: string, account: string): Promise<void>;
   /** Stop every PDS and let go of every port. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as the README says under "Without an interceptor". */
   dispose(): Promise<void>;
 }
@@ -1312,13 +1314,14 @@ export const createTerrarium = async ({
       storedGroups.push(group);
       await save();
 
-      // The founder's side of their membership, as their app writes it.
+      // The founder's side of their membership, as the app they made it with writes it.
       await confirm(groupClient, person(founder), did);
 
       for (const [member, memberRoles] of Object.entries(members)) {
         if (member !== founder) {
+          // Only their request, which the group's write admits: their own side is their app's to write, once they're in.
           // oxlint-disable-next-line eslint/no-await-in-loop -- each member's writes as the group are one commit after another's.
-          await terrarium.joinGroup(name, member);
+          await requestJoin(groupClient, person(member), did);
         }
 
         // oxlint-disable-next-line eslint/no-await-in-loop -- each member's writes as the group are one commit after another's.
@@ -1357,7 +1360,10 @@ export const createTerrarium = async ({
         member.did,
         roles
       );
-      await confirm(groupClient, member, group.did);
+    },
+    async confirmMembership(name, account) {
+      needGroupHost();
+      await confirm(groupClient, person(account), storedGroup(name).did);
     },
     async dispose() {
       disposed = true;
