@@ -5,8 +5,10 @@
 /** Where did:plc documents live. */
 export const PLC_HOST = "plc.directory";
 
-/** Bluesky's public Jetstream instances: a client may be configured with any of them. */
+/** Bluesky's public Jetstream instances: a client may be configured with any of them. `jetstream.<region>.bsky.network` is where `@bsky/jetstream` and Contrail look for v2 by default, and the numbered hosts are aliases of it. */
 export const JETSTREAM_HOSTS: ReadonlySet<string> = new Set([
+  "jetstream.us-east.bsky.network",
+  "jetstream.us-west.bsky.network",
   "jetstream1.us-east.bsky.network",
   "jetstream2.us-east.bsky.network",
   "jetstream1.us-west.bsky.network",

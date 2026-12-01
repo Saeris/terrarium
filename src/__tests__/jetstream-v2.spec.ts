@@ -167,6 +167,31 @@ describe("jetstream's v2 stream", () => {
     feed.socket.close();
   });
 
+  // Where `@bsky/jetstream` and Contrail look for v2 unless told otherwise. Not answered, an unconfigured client went to the real network, or was refused.
+  it.for(["jetstream.us-east.bsky.network", "jetstream.us-west.bsky.network"])(
+    "answers at %s, where v2 clients look unless told otherwise",
+    async (host) => {
+      const socket = terrarium.connect(
+        `wss://${host}/xrpc/${ID}?dids=${bob.did}`
+      );
+      const feed = stream(socket);
+
+      await new Promise<void>((resolve) => {
+        socket.onopen = (): void => {
+          resolve();
+        };
+      });
+
+      const arrived = feed.next();
+
+      await note(bob, `at ${host}`);
+      await expect(arrived).resolves.toMatchObject({
+        payload: { record: { text: `at ${host}` } }
+      });
+      socket.close();
+    }
+  );
+
   it("resumes from a seq inclusively, so a client that drops misses nothing", async () => {
     const live = await subscribe(`dids=${bob.did}`);
     const first = live.next();
