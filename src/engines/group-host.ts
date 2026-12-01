@@ -1,0 +1,323 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { networkInterfaces, tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
+import { WebSocket } from "ws";
+import { forwardTo } from "../apps";
+import { startProxy, type Proxy } from "../proxy";
+import type { Terrarium } from "../terrarium";
+import { forward, freePort } from "./reference";
+
+/**
+ * Bluesky's reference group host, `bluesky-social/group-host`, as the sandbox's group host: a PDS for group accounts, the authority for each group's spaces, and each group's OAuth server. It's a Rust server, so Terrarium can't ship it: the command that starts it is the caller's, built with the patch in `engines/group-host` so that its requests to others' servers go through a proxy and trust the proxy's certificate authority. Everything else is Terrarium's: its configuration, the proxy that hands its requests to the sandbox and refuses the rest, and its console, the SvelteKit app where a member approves an app's request to act as a group.
+ */
+
+/** Where the group host lives, as its `PUBLIC_URL` says and its DID (`did:web:groups.terrarium.test`) names it. */
+export const GROUP_HOST = "groups.terrarium.test";
+
+/** The domain groups' handles are under: `club.groups.test`. */
+export const GROUP_HANDLE_DOMAIN = "groups.test";
+
+/** Where its console is, inside the sandbox: a `.internal` host, since it's an OAuth client of each member's PDS. */
+export const GROUP_CONSOLE_HOST = "groups.internal";
+
+export interface GroupHostOptions {
+  /** The command that starts the host, and its arguments. Run as it is, with Terrarium's settings in its environment. */
+  readonly command: readonly string[];
+  /** The command that starts its console (`node build` in the host's `web` directory, once built), which an app's sign-in as a group needs. Without it, groups work but apps can't sign in as one. */
+  readonly console?: readonly string[] | undefined;
+  /** The port the host listens on, where Terrarium reaches it at `127.0.0.1`. A free one when left out. */
+  readonly port?: number | undefined;
+  /** The port its console listens on, at `127.0.0.1`. A free one when left out. */
+  readonly consolePort?: number | undefined;
+  /** Where the host keeps its database, blobs and keys. A temporary directory, removed on dispose, when left out. */
+  readonly dir?: string | undefined;
+}
+
+export interface GroupHostEngine {
+  /** Send a request to the host, as if it arrived at the host it names. */
+  fetch(request: Request): Promise<Response>;
+  /** Open its firehose. */
+  upgrade(url: string): Promise<WebSocket>;
+  /** Its console, when it has one: a request to `https://groups.internal`. */
+  readonly console?: (request: Request) => Promise<Response>;
+  /** Where the host and its console really listen: Terrarium's own traffic, which an interceptor must let through. */
+  readonly runtimes: readonly string[];
+  dispose(): Promise<void>;
+}
+
+/** Whether a command runs in WSL, from Windows: it's started by `wsl.exe`, which hands a Linux process only the variables `WSLENV` names, and can reach Windows only at the WSL network's own address. */
+const inWsl = (command: readonly string[]): boolean =>
+  process.platform === "win32" &&
+  /^wsl(?:\.exe)?$/iu.test(basename(command[0] ?? ""));
+
+/** The address Windows has on the WSL network, which a Linux process in WSL reaches it at, and nothing on the LAN does. */
+const wslAddress = (): string => {
+  const found = Object.entries(networkInterfaces())
+    .filter(([name]) => name.startsWith("vEthernet (WSL"))
+    .flatMap(([, addresses]) => addresses ?? [])
+    .find(({ family, internal }) => family === "IPv4" && !internal);
+
+  if (found === undefined) {
+    throw new Error(
+      "Terrarium found no WSL network adapter (vEthernet (WSL)) to listen for the group host on. Start WSL once, then try again."
+    );
+  }
+
+  return found.address;
+};
+
+/** A process Terrarium starts and stops. It's asked to stop by closing its input, which a wrapper in WSL can hear where a signal to `wsl.exe` never reaches the Linux process, then by a signal. */
+interface Started {
+  readonly child: ChildProcess;
+  /** Every line it has printed on stderr, for saying why it stopped. */
+  readonly stderr: string[];
+  readonly exited: Promise<number | null>;
+  stop(): Promise<void>;
+}
+
+/** How much of the group host's own logging to show: `TERRARIUM_GROUP_HOST_LOG=info`, as `RUST_LOG` takes it. */
+const LOG_LEVEL = process.env["TERRARIUM_GROUP_HOST_LOG"];
+
+const start = (
+  command: readonly string[],
+  env: Readonly<Record<string, string>>,
+  paths: readonly string[]
+): Started => {
+  const [file = "", ...args] = command;
+  const names = [
+    ...Object.keys(env).filter((name) => !paths.includes(name)),
+    ...paths.map((name) => `${name}/p`)
+  ];
+  const child = spawn(file, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ...env,
+      // What wsl.exe hands the Linux process, with paths made Linux paths. Nothing reads it anywhere else.
+      ...(process.platform === "win32" && {
+        WSLENV: [process.env["WSLENV"], ...names].filter(Boolean).join(":")
+      })
+    }
+  });
+  const stderr: string[] = [];
+  const exited = new Promise<number | null>((resolve) => {
+    child.once("exit", resolve);
+    child.once("error", () => {
+      resolve(null);
+    });
+  });
+
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr.push(chunk.toString("utf8"));
+
+    if (LOG_LEVEL !== undefined) {
+      process.stderr.write(chunk);
+    }
+  });
+
+  return {
+    child,
+    stderr,
+    exited,
+    async stop() {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+
+      child.stdin.end();
+
+      const signal = setTimeout(() => {
+        child.kill();
+      }, 5000);
+      const kill = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 10_000);
+
+      await exited;
+      clearTimeout(signal);
+      clearTimeout(kill);
+    }
+  };
+};
+
+/** Until `url` answers at all: for a server that says nothing when it's ready, and for one in WSL, whose port reaches Windows a moment after it's listening. */
+const answers = async (
+  what: string,
+  url: string,
+  started: Started
+): Promise<void> => {
+  for (let tries = 0; tries < 600; tries++) {
+    if (started.child.exitCode !== null) {
+      throw new Error(
+        `${what} stopped before it was ready (exit ${String(started.child.exitCode)}):\n${started.stderr.join("")}`
+      );
+    }
+
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits on the one before.
+      await fetch(url);
+
+      return;
+    } catch {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits on the one before.
+      await sleep(100);
+    }
+  }
+
+  throw new Error(`${what} never answered at ${url}.`);
+};
+
+export const startGroupHost = async (
+  terrarium: Terrarium,
+  { command, console: consoleCommand, port, consolePort, dir }: GroupHostOptions
+): Promise<GroupHostEngine> => {
+  const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-groups-")));
+  const hostPort = port ?? (await freePort());
+  const wsl = inWsl(command);
+  /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
+  const proxy: Proxy = await startProxy(terrarium, {
+    host: wsl ? wslAddress() : "127.0.0.1",
+    port: 0,
+    unowned: "refuse",
+    upgrade(_, socket) {
+      socket.close(1008, "The group host has no Jetstream to follow.");
+    }
+  });
+  const ca = join(data, "terrarium-ca.pem");
+  const stopping: Started[] = [];
+  const cleanUp = async (): Promise<void> => {
+    await Promise.all(stopping.map(async (each) => each.stop()));
+    await proxy.close();
+
+    if (dir === undefined) {
+      await rm(data, { recursive: true, force: true, maxRetries: 5 });
+    }
+  };
+
+  try {
+    await mkdir(data, { recursive: true });
+    await writeFile(ca, proxy.ca);
+
+    const host = start(
+      command,
+      {
+        PORT: String(hostPort),
+        PUBLIC_URL: `https://${GROUP_HOST}`,
+        DATA_DIR: data,
+        PLC_URL: "https://plc.directory",
+        HANDLE_DOMAIN: `.${GROUP_HANDLE_DOMAIN}`,
+        // A handle's own /.well-known/atproto-did, which the sandbox answers for every handle it holds, rather than Bluesky's AppView.
+        HANDLE_RESOLVERS: "well-known",
+        CONSOLE_URL: `https://${GROUP_CONSOLE_HOST}`,
+        // Every request here comes from one address, the sandbox's.
+        RATE_LIMITS: "off",
+        // Anyone in the sandbox may start a group, and no relay is asked to crawl it: Jetstream follows its firehose.
+        GROUP_FOUNDERS: "",
+        PDS_CRAWLERS: "",
+        // Handles found in the PLC directory's export, not a typeahead service outside the sandbox.
+        ACTOR_SEARCH: "plc",
+        HTTPS_PROXY: proxy.url,
+        HTTP_PROXY: proxy.url,
+        NO_PROXY: "localhost,127.0.0.1",
+        SSL_CERT_FILE: ca,
+        ...(LOG_LEVEL !== undefined && { RUST_LOG: LOG_LEVEL })
+      },
+      ["DATA_DIR", "SSL_CERT_FILE"]
+    );
+
+    stopping.push(host);
+
+    await new Promise<void>((resolve, reject) => {
+      let ready = false;
+      // Read to the end: a pipe nobody reads fills up and stops the host mid-write.
+      const lines = createInterface({
+        input: host.child.stdout ?? process.stdin
+      });
+
+      lines.on("line", (line) => {
+        if (!ready && line.startsWith("listening on")) {
+          ready = true;
+          resolve();
+        } else if (LOG_LEVEL !== undefined) {
+          process.stderr.write(`${line}\n`);
+        }
+      });
+      host.child.once("exit", (code) => {
+        if (!ready) {
+          reject(
+            new Error(
+              `The group host stopped before it was ready (exit ${String(code)}):\n${host.stderr.join("")}`
+            )
+          );
+        }
+      });
+    });
+    await answers(
+      "The group host",
+      `http://127.0.0.1:${String(hostPort)}/xrpc/_health`,
+      host
+    );
+
+    const at = { host: "127.0.0.1", port: hostPort };
+    const runtimes = [`http://127.0.0.1:${String(hostPort)}`];
+    let console: ((request: Request) => Promise<Response>) | undefined;
+
+    if (consoleCommand !== undefined) {
+      const webPort = consolePort ?? (await freePort());
+      const web = start(
+        consoleCommand,
+        {
+          PORT: String(webPort),
+          HOST: "127.0.0.1",
+          GROUP_HOST: `http://127.0.0.1:${String(hostPort)}`,
+          ORIGIN: `https://${GROUP_CONSOLE_HOST}`,
+          // As much as the host takes in one upload, past the Node adapter's 512K.
+          BODY_SIZE_LIMIT: "64M"
+        },
+        []
+      );
+
+      stopping.push(web);
+      web.child.stdout?.resume();
+
+      const origin = `http://127.0.0.1:${String(webPort)}`;
+
+      await answers(
+        "The group host's console",
+        `${origin}/_app/version.json`,
+        web
+      );
+      console = forwardTo(origin);
+      runtimes.push(origin);
+    }
+
+    return {
+      runtimes,
+      ...(console && { console }),
+      fetch: async (request) => forward(request, at),
+      async upgrade(url) {
+        const { pathname, search } = new URL(url);
+        const socket = new WebSocket(
+          `ws://127.0.0.1:${String(hostPort)}${pathname}${search}`
+        );
+
+        await new Promise<void>((resolve, reject) => {
+          socket.once("open", () => {
+            resolve();
+          });
+          socket.once("error", reject);
+        });
+
+        return socket;
+      },
+      dispose: cleanUp
+    };
+  } catch (error) {
+    await cleanUp();
+    throw error;
+  }
+};

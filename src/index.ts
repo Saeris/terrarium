@@ -19,6 +19,9 @@ export {
   DEFAULT_PORTS,
   type Account,
   type EngineName,
+  type Group,
+  type GroupHostConfig,
+  type NewGroup,
   type LexiconDocument,
   type NewAccount,
   type Seeded,
@@ -27,6 +30,7 @@ export {
   type Terrarium,
   type TerrariumOptions
 } from "./terrarium";
+export type { GroupRole, JoinPolicy } from "./groups";
 export {
   createJetstream,
   filterFrom,

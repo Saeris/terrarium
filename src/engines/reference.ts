@@ -95,7 +95,7 @@ const HOP_BY_HOP = new Set([
 ]);
 
 /** A request on to the PDS's port, saying the host and scheme it was addressed to, which `fetch` won't let a caller set. */
-const forward = async (
+export const forward = async (
   request: Request,
   { host, port }: { host: string; port: number }
 ): Promise<Response> => {
