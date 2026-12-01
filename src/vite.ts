@@ -91,6 +91,11 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
     apply: (_, { command }) =>
       command === "serve" && process.env["VITEST"] === undefined,
     api: { options },
+    // Requests reach the dev server addressed to the app's host, which Vite refuses unless it's allowed.
+    config: () =>
+      options.app === undefined
+        ? undefined
+        : { server: { allowedHosts: [options.app] } },
     async configureServer(server) {
       const { app } = options;
       const { httpServer } = server;

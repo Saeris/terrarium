@@ -389,14 +389,18 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
 
   // A dev server's page keeps a WebSocket open to it, for Vite's hot reloading and the tools an app's framework adds to the page. Without it, the page at the app's sandbox host never updates as the code changes.
   it("carries a WebSocket from a browser on the proxy to a team's app", async () => {
-    let asked: { url: string; host: string | undefined } | undefined;
+    let asked:
+      | { url: string; host: string | undefined; forwarded: string | undefined }
+      | undefined;
     const hmr = createHttpServer();
     const sockets = new WebSocketServer({ server: hmr });
 
     sockets.on("connection", (socket, incoming) => {
       asked = {
         url: incoming.url ?? "",
-        host: incoming.headers["x-forwarded-host"]?.toString()
+        // Vite checks the Host a hot-reloading socket is opened with, as it checks every request's.
+        host: incoming.headers.host,
+        forwarded: incoming.headers["x-forwarded-host"]?.toString()
       };
       socket.on("message", (data: Buffer) => {
         socket.send(`echo: ${data.toString("utf8")}`);
@@ -434,7 +438,11 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     hmr.close();
     expect({ echoed, asked }).toEqual({
       echoed: "echo: ping",
-      asked: { url: "/hmr?token=abc", host: "hmr.internal" }
+      asked: {
+        url: "/hmr?token=abc",
+        host: "hmr.internal",
+        forwarded: "hmr.internal"
+      }
     });
   });
 

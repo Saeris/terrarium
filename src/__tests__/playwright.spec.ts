@@ -11,7 +11,8 @@ import {
 import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
 import { chromium, type Browser, type BrowserContext } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { route, signIn } from "../playwright";
+import { launchOptions, route, signIn } from "../playwright";
+import { startServer, type Server } from "../server";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 
 /**
@@ -34,11 +35,12 @@ describe("terrarium inside a Playwright browser", () => {
   const oauthApp = (
     host: string,
     scope: string,
-    account: () => Account
+    account: () => Account,
+    sandbox: Terrarium = terrarium
   ): OAuthClient => {
     const origin = `https://${host}`;
     const sandboxFetch: typeof fetch = async (input, init) =>
-      terrarium.fetch(new Request(input, init));
+      sandbox.fetch(new Request(input, init));
     const made = new OAuthClient({
       metadata: {
         client_id: `${origin}/client-metadata.json`,
@@ -58,7 +60,7 @@ describe("terrarium inside a Playwright browser", () => {
       fetch: sandboxFetch
     });
 
-    terrarium.mount(host, async (request) => {
+    sandbox.mount(host, async (request) => {
       const url = new URL(request.url);
 
       switch (url.pathname) {
@@ -495,6 +497,47 @@ describe("terrarium inside a Playwright browser", () => {
       ).rejects.toThrow(
         "alice.test's PDS refused the sign-in: Invalid password"
       );
+    });
+
+    // A test can't `route` to a sandbox in another process, such as the one an app's dev server runs under the Vite plugin: it has only the control API's address, and drives a browser on the sandbox's proxy.
+    describe("in a sandbox the test reaches only by its control API", () => {
+      let server: Server;
+      let remote: Browser;
+
+      beforeAll(async () => {
+        server = await startServer({
+          port: 26_860,
+          ports: { plc: 26_862, jetstream: 26_864, pds: 26_870, proxy: 26_866 }
+        });
+        const carol = await server.terrarium.createAccount({ name: "carol" });
+
+        oauthApp(
+          "remote.example.internal",
+          `atproto repo:${NOTE}`,
+          () => carol,
+          server.terrarium
+        );
+        remote = await chromium.launch(await launchOptions(server.url));
+      }, 60_000);
+
+      afterAll(async () => {
+        await remote.close();
+        await server.close();
+      });
+
+      it("signs an account in through a browser launched on its proxy, as the control API gives the account", async () => {
+        const carol = (await (
+          await fetch(`${server.url}/accounts/carol`)
+        ).json()) as Account;
+        const page = await remote.newPage();
+
+        await page.goto("https://remote.example.internal/sign-in");
+        await signIn(page, carol);
+
+        await expect(page.locator("body").innerText()).resolves.toBe(
+          `Signed in as ${carol.did}`
+        );
+      }, 60_000);
     });
 
     // The reference PDS is what bsky.social runs: an app's sign-in has to get through its page, behind `route`, as it gets through Cirrus's.

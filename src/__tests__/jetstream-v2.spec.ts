@@ -1,6 +1,11 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setupServer } from "msw/node";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { intercept } from "../intercept";
+import { createJetstream, type Jetstream } from "../jetstream";
+import { subscribeEvents } from "../jetstream-v2";
 import { handlers } from "../msw";
 import { startServer } from "../server";
 import {
@@ -91,6 +96,33 @@ const settle = async (): Promise<void> =>
     setTimeout(resolve, 300);
   });
 
+/** The names of the notices a client asking from `cursor` is sent first. */
+const notices = (jetstream: Jetstream, cursor: number): string[] => {
+  const sent: string[] = [];
+  const connection = subscribeEvents(
+    jetstream,
+    new URL(`${V2}?cursor=${String(cursor)}`),
+    {
+      send(frame) {
+        sent.push(frame);
+      },
+      close() {
+        // Not refused.
+      }
+    }
+  );
+
+  connection.close();
+
+  return sent
+    .map(
+      (frame) =>
+        (JSON.parse(frame) as Frame & { payload: { name?: string } }).payload
+    )
+    .filter((payload) => payload.$type === `${ID}#info`)
+    .map((payload) => payload.name ?? "");
+};
+
 /** The first message on a real (or intercepted) WebSocket, parsed, or how it closed. */
 const firstOn = async (socket: WebSocket): Promise<Frame | Closed> =>
   new Promise((resolve) => {
@@ -165,6 +197,31 @@ describe("jetstream's v2 stream", () => {
     feed.socket.close();
   });
 
+  // Where `@bsky/jetstream` and Contrail look for v2 unless told otherwise. Not answered, an unconfigured client went to the real network, or was refused.
+  it.for(["jetstream.us-east.bsky.network", "jetstream.us-west.bsky.network"])(
+    "answers at %s, where v2 clients look unless told otherwise",
+    async (host) => {
+      const socket = terrarium.connect(
+        `wss://${host}/xrpc/${ID}?dids=${bob.did}`
+      );
+      const feed = stream(socket);
+
+      await new Promise<void>((resolve) => {
+        socket.onopen = (): void => {
+          resolve();
+        };
+      });
+
+      const arrived = feed.next();
+
+      await note(bob, `at ${host}`);
+      await expect(arrived).resolves.toMatchObject({
+        payload: { record: { text: `at ${host}` } }
+      });
+      socket.close();
+    }
+  );
+
   it("resumes from a seq inclusively, so a client that drops misses nothing", async () => {
     const live = await subscribe(`dids=${bob.did}`);
     const first = live.next();
@@ -228,6 +285,55 @@ describe("jetstream's v2 stream", () => {
     });
     expect(texts(events)).toEqual(["on the stream", "after the time"]);
     feed.socket.close();
+  });
+
+  // An indexer starting with a sandbox asks for what happened a little before now, which for a sandbox started moments ago is before it started. Told its cursor is outdated, Contrail gives up on the read, so every read in a new sandbox's first seconds failed.
+  it("doesn't say a time from shortly before it started is outdated, when it has dropped nothing", () => {
+    const jetstream = createJetstream();
+
+    expect(notices(jetstream, (Date.now() - 20_000) * 1000)).toEqual([]);
+    // From long before it started, it may have: a sandbox started again without its state directory had events in an earlier run that it doesn't keep.
+    expect(notices(jetstream, (Date.now() - 3_600_000) * 1000)).toEqual([
+      "OutdatedCursor"
+    ]);
+  });
+
+  // A Jetstream started again from its file, after keeping more than it keeps, has dropped what came before its oldest event. A client asking from a moment before that has missed something, however recently the sandbox started, and has to be told so to catch up some other way.
+  it("says a time from shortly before its oldest event is outdated, once it has dropped some before a restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "terrarium-jetstream-trimmed-"));
+
+    try {
+      const file = join(dir, "jetstream.jsonl");
+      const first = (Date.now() - 3_600_000) * 1000;
+      // One more event than it keeps (10,000), a millisecond apart: the first is dropped when it opens the file.
+      const events = Array.from({ length: 10_001 }, (_, index) => ({
+        seq: index + 1,
+        event: {
+          did: "did:plc:alice",
+          time_us: first + index * 1000,
+          kind: "identity",
+          identity: { did: "did:plc:alice", seq: index + 1, time: "" }
+        }
+      }));
+
+      await writeFile(
+        file,
+        [{ since: first }, ...events]
+          .map((line) => `${JSON.stringify(line)}\n`)
+          .join("")
+      );
+
+      const jetstream = createJetstream(file);
+      const oldest = first + 1000;
+
+      expect(jetstream.history).toMatchObject({ floor: 2, since: oldest });
+      expect(notices(jetstream, oldest - 20_000_000)).toEqual([
+        "OutdatedCursor"
+      ]);
+      expect(notices(jetstream, oldest)).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("says first when a seq hasn't happened yet, then carries on live", async () => {

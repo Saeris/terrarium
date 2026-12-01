@@ -35,6 +35,7 @@ import {
 } from "./engines/reference";
 import {
   APPVIEW_HOSTS,
+  CDN_HOST,
   dohAnswer,
   dohHandle,
   dohLexicon,
@@ -44,9 +45,12 @@ import {
   JETSTREAM_URL,
   lexiconAuthority,
   PDS_DOMAIN,
-  PLC_HOST
+  PLC_HOST,
+  SLINGSHOT_HOSTS
 } from "./hosts";
 import { appview, type Profile } from "./appview";
+import { cdn } from "./cdn";
+import { slingshot } from "./slingshot";
 import {
   accept,
   createJetstream,
@@ -60,7 +64,7 @@ import { serve, type Listening } from "./serve";
 /**
  * The sandbox: a PLC directory, one Cirrus PDS per account, and a Jetstream fed by their firehoses, answering at the addresses the network uses. `plc.directory` is its PLC directory, Bluesky's Jetstream hosts are its Jetstream, and each account's DID document names its PDS at `https://<name>.terrarium.test`. A client under test keeps its real configuration; an interceptor (`./msw`, `./playwright`, or Miniflare's outbound service) hands `fetch` whatever `owns` says is Terrarium's.
  *
- * Accounts are made on demand (`createAccount`), each a real did:plc on its own PDS, and seeded with records (`seed`). With a directory, all of it survives a restart: same DIDs, same keys, same records. Jetstream's history doesn't: it starts empty, as a real one would for a client that's been away longer than its retention.
+ * Accounts are made on demand (`createAccount`), each a real did:plc on its own PDS, and seeded with records (`seed`). With a directory, all of it survives a restart: same DIDs, same keys, same records, and Jetstream's history.
  */
 
 export const DEFAULT_HOST = "127.0.0.1";
@@ -631,6 +635,8 @@ export const createTerrarium = async ({
       url.hostname === PLC_HOST ||
       isJetstream(url) ||
       APPVIEW_HOSTS.has(url.hostname) ||
+      SLINGSHOT_HOSTS.has(url.hostname) ||
+      url.hostname === CDN_HOST ||
       isSandboxHost(url.hostname) ||
       (doh !== undefined && didOfHandle(doh) !== undefined) ||
       (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
@@ -670,6 +676,26 @@ export const createTerrarium = async ({
     }))
   );
 
+  const microcosm = slingshot(
+    () => stored,
+    async (request) => plc.fetch(request)
+  );
+
+  const images = cdn(async (did, cid) => {
+    const account = stored.find((candidate) => candidate.did === did);
+    const engine = account && engines.get(new URL(account.endpoint).host);
+
+    if (!account || !engine) {
+      return undefined;
+    }
+
+    return engine.fetch(
+      new Request(
+        `${account.endpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
+      )
+    );
+  });
+
   const route = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -686,6 +712,14 @@ export const createTerrarium = async ({
 
     if (APPVIEW_HOSTS.has(url.hostname)) {
       return bluesky(request);
+    }
+
+    if (SLINGSHOT_HOSTS.has(url.hostname)) {
+      return microcosm(request);
+    }
+
+    if (url.hostname === CDN_HOST) {
+      return images(request);
     }
 
     const engine = engines.get(url.host);
@@ -780,6 +814,23 @@ export const createTerrarium = async ({
     return kemKey;
   };
 
+  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, past the reference PDS's. */
+  const nextPdsPort = (): number => {
+    let port =
+      Math.max(
+        ports.pds - 1,
+        ...stored
+          .filter((account) => account.engine !== "reference")
+          .map((account) => account.port)
+      ) + 1;
+
+    while (port === state.reference?.port) {
+      port += 1;
+    }
+
+    return port;
+  };
+
   /** The reference PDS, started the first time an account needs it. Its interception reaches the sandbox through a control API of its own on a loopback port, so it works whether or not this sandbox is listening. */
   const startReferencePds = async (): Promise<{
     engine: Engine;
@@ -790,7 +841,8 @@ export const createTerrarium = async ({
         jwtSecret: randomBytes(32).toString("hex"),
         adminPassword: randomBytes(16).toString("hex"),
         rotationKey: await newKey(),
-        port: await freePort()
+        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports; otherwise on any, as Miniflare picks a Cirrus's.
+        port: listen ? nextPdsPort() : await freePort()
       };
       await save();
     }
@@ -1111,13 +1163,7 @@ export const createTerrarium = async ({
         return publicView(account);
       }
 
-      const port =
-        Math.max(
-          ports.pds - 1,
-          ...stored
-            .filter((account) => account.engine !== "reference")
-            .map((account) => account.port)
-        ) + 1;
+      const port = nextPdsPort();
       const endpoint = `https://${name}.${PDS_DOMAIN}`;
       const signingKey = await newKey();
       const rotationKey = await newKey();

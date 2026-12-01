@@ -81,7 +81,7 @@ export interface Jetstream {
     filter: Filter,
     listener: (event: JetstreamEvent, seq: number) => void
   ): () => void;
-  /** What it can replay: every event from seq `floor` up to `next` (the seq the next event gets), which is everything since `since` (unix microseconds). Before that, events were dropped, or happened before this Jetstream started. */
+  /** What it can replay: every event from seq `floor` up to `next` (the seq the next event gets), which is everything since `since` (unix microseconds). Before that, events were dropped, or happened before this Jetstream started: `since` is a minute before it first started (in its file, if it has one) until it drops one, as a client starting with it may ask from a little before then. */
   readonly history: {
     readonly floor: number;
     readonly next: number;
@@ -103,6 +103,9 @@ export interface Jetstream {
 
 /** How many events to keep for replaying from a cursor. */
 const RETAIN = 10_000;
+
+/** How long before it started, in microseconds, a client can ask to replay from without being told it may have missed something. A client starting with a sandbox often asks for what happened a little before now, which is before a sandbox started moments ago; nothing can be missing then but the last events of a sandbox restarted within that minute without its file. A file keeps the time a minute before it was first started, through restarts, until it drops events: then nothing before the oldest it keeps is vouched for. Bluesky's Jetstream keeps far more than a minute, so it never says so of a time that recent. */
+const STARTING = 60 * 1_000_000;
 
 /** Jetstream's query string, as a filter. */
 export const filterFrom = (url: URL): Filter => {
@@ -224,7 +227,7 @@ const reopen = (file: string): { since: number; kept: Logged[] } => {
     ? rest.length > RETAIN
       ? (kept[0]?.event.time_us ?? parsed.output.since)
       : parsed.output.since
-    : Date.now() * 1000;
+    : Date.now() * 1000 - STARTING;
 
   writeFileSync(
     file,
@@ -245,7 +248,8 @@ export const createJetstream = (file?: string): Jetstream => {
     listener: (event: JetstreamEvent, seq: number) => void;
   }>();
   const ignored = new Set<string>();
-  const started = reopened?.since ?? Date.now() * 1000;
+  /** Since when it has kept everything, until it drops an event. */
+  const keptSince = reopened?.since ?? Date.now() * 1000 - STARTING;
   let paused = false;
   let held: Logged[] = [];
   let last = events.at(-1)?.event.time_us ?? 0;
@@ -414,7 +418,7 @@ export const createJetstream = (file?: string): Jetstream => {
       return {
         floor: oldest?.seq ?? next,
         next,
-        since: dropped && oldest ? oldest.event.time_us : started
+        since: dropped && oldest ? oldest.event.time_us : keptSince
       };
     },
     seqAt(time) {

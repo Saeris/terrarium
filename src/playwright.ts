@@ -5,6 +5,7 @@ import type {
   Request as PageRequest,
   Route
 } from "playwright-core";
+import { chromeFlags, proxyOf } from "./browser";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
@@ -261,7 +262,22 @@ export const route = async (
 };
 
 /**
- * Sign an account in on its PDS's own page, as a person would, once the app under test has sent the page there: on Cirrus, the password, then Allow; on the reference PDS, the password and Sign in, then Authorize. Resolves when the PDS has sent the page back to the app. When the PDS won't let it through, it throws with what the page says, rather than leaving a test to time out on a page that never moves.
+ * What to launch a Playwright Chromium with for a sandbox in another process, such as the one the Vite plugin or `terrarium start` runs, which `route` can't reach, given its control API: the sandbox's proxy for browsers, and trust in the certificates the proxy makes, as `terrarium browser` starts a browser. Its pages then reach the sandbox at the network's addresses, apps at `.internal` hosts included, and everything else through the proxy untouched.
+ *
+ *     const browser = await chromium.launch(await launchOptions("http://127.0.0.1:2580"));
+ *
+ * Chromium trusts the certificates only in a profile of its own, which `launch` and `launchPersistentContext` both give it.
+ */
+export const launchOptions = async (
+  control: string
+): Promise<{ args: string[] }> => {
+  const { proxy, spki } = await proxyOf(control);
+
+  return { args: chromeFlags(proxy, spki) };
+};
+
+/**
+ * Sign an account in on its PDS's own page, as a person would, once the app under test has sent the page there: on Cirrus, the password, then Allow; on the reference PDS, the password and Sign in, then Authorize. Resolves when the PDS has sent the page back to the app. The account is as the sandbox gives it, in this process or from its control API's `GET /accounts/:name`. When the PDS won't let it through, it throws with what the page says, rather than leaving a test to time out on a page that never moves.
  *
  *     await page.getByRole("button", { name: "Sign in" }).click();
  *     await signIn(page, alice);

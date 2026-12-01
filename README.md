@@ -21,7 +21,9 @@ Every account is a real `did:plc`, registered with a local PLC directory that en
 | `https://<name>.terrarium.test`                                                                                 | that account's PDS, as its DID document names it |
 | `https://<handle>/.well-known/atproto-did`, and `_atproto` TXT lookups over DNS-over-HTTPS (Cloudflare, Google) | the account's DID                                |
 | `_lexicon` TXT lookups over DNS-over-HTTPS, for a domain whose [lexicons](#atproto-spaces) an account publishes | that account's DID                               |
-| `wss://jetstream{1,2}.us-{east,west}.bsky.network/subscribe`                                                    | Terrarium's Jetstream                            |
+| `wss://jetstream{,1,2}.us-{east,west}.bsky.network/subscribe`, and [v2](#jetstream)'s path there                | Terrarium's Jetstream                            |
+| `https://slingshot.microcosm.blue/xrpc/com.bad-example.identity.resolveMiniDoc`                                 | the account's DID, handle, PDS and signing key   |
+| `https://cdn.bsky.app/img/<preset>/plain/<did>/<cid>@<format>`                                                  | the blob from the account's PDS, as uploaded     |
 
 So an app keeps its real configuration: atcute's resolvers with their defaults, Bluesky's Jetstream URL, a PDS from a DID document. Any other `.test` host is Terrarium's too, and gets a 502, so nothing aimed at the sandbox can leak.
 
@@ -87,6 +89,19 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
+`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `GET /accounts/:name` gives it.
+
+```ts
+import { chromium } from "playwright";
+import { launchOptions, signIn } from "@saeris/terrarium/playwright";
+
+const control = "http://127.0.0.1:2580";
+const browser = await chromium.launch(await launchOptions(control));
+const alice = await (await fetch(`${control}/accounts/alice`)).json();
+```
+
+Its pages reach the sandbox through the proxy as [`terrarium browser`](#on-a-lan)'s do, apps at `.internal` hosts included, with no TLS or DNS of their own to set up. For Edge, see what it needs [on a LAN](#on-a-lan).
+
 If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password` (or `Wrong identifier or password`, on the reference PDS), rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, the [Vite plugin](#in-a-vite-dev-server)'s `app` for a dev server, or `terrarium.mount` for one in the test's own process.
 
 ### In another Node process
@@ -97,7 +112,7 @@ An app’s dev server, or any script, can use a running sandbox (`terrarium star
 TERRARIUM_URL=http://127.0.0.1:2580 node --import @saeris/terrarium/register server.js
 ```
 
-That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
+That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, whether it opens them with the global `WebSocket` or the `ws` package (as `@atproto/ws-client`, and so `@bsky/jetstream`, does in Node), and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
 
 Or let `terrarium run` do both, in one shell:
 
@@ -134,7 +149,7 @@ export default defineConfig({
 
 `vite dev` then brings the sandbox up with those accounts, and points the dev server's own process at it as `@saeris/terrarium/register` would, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. A sandbox already running (at `TERRARIUM_URL`, or the plugin's `host` and `port`) is used and left running. Otherwise the dev server starts one, keeps it through restarts, and stops it when it closes. The plugin stays out of `vite build`, `vite preview` and Vitest, whose tests make their own sandboxes.
 
-An OAuth client has to be inside the sandbox, at a `.internal` host, for each PDS to fetch its client metadata. Say where with `app`: `terrarium({ app: "myapp.internal", accounts })` puts the dev server there once it's listening, as [`terrarium apps add`](#on-a-lan) would, and takes it out again when it closes, so every PDS and every browser on the sandbox's proxy reach it at `https://myapp.internal`. It goes in at the address it listens on, so not in middleware mode, where it has none of its own, and not for a sandbox on another machine, which needs `terrarium apps add` with this machine's LAN address.
+An OAuth client has to be inside the sandbox, at a `.internal` host, for each PDS to fetch its client metadata. Say where with `app`: `terrarium({ app: "myapp.internal", accounts })` puts the dev server there once it's listening, as [`terrarium apps add`](#on-a-lan) would, and takes it out again when it closes, so every PDS and every browser on the sandbox's proxy reach it at `https://myapp.internal`. Its requests arrive addressed to `myapp.internal`, so the plugin adds that host to `server.allowedHosts`. It goes in at the address it listens on, so not in middleware mode, where it has none of its own, and not for a sandbox on another machine, which needs `terrarium apps add` with this machine's LAN address.
 
 An account is made if it's missing; one that's already there keeps its handle and password. Its `records` are written every time the sandbox starts, replacing what's there by rkey, so the config stays what's there: each needs an `rkey`, since one without would be added again every time. A function is given the account, for records that name it, such as an at:// URI with its DID. Its `lexicons` are [published](#atproto-spaces) every time too.
 
@@ -233,7 +248,7 @@ The same events and query parameters as Bluesky's Jetstream (`wantedDids`, `want
 Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstream.subscribeEvents` on the same hosts:
 
 - Frames are the lexicon's `{ $type: "message", payload }`.
-- Every event carries a `seq` to resume from, inclusively. A `cursor` of 10¹⁵ or more is a time in microseconds instead, and one older than what's kept is clamped, with an `OutdatedCursor` notice first.
+- Every event carries a `seq` to resume from, inclusively. A `cursor` of 10¹⁵ or more is a time in microseconds instead, and one older than what's kept is clamped, with an `OutdatedCursor` notice first. A time up to a minute before the sandbox started (with a state directory, first started there) gets no notice while nothing has been dropped, since a client starting with the sandbox often asks for what happened a little before now, and Bluesky's, which keeps far longer, would say nothing of it.
 - The filters are `kinds`, `dids` and `collections`, and `collections` narrows only commits.
 - What it refuses closes the socket at once, with code 1008 and the error as the reason: `CursorTooOld: …` for a seq older than what's kept, or `InvalidRequest: v2 takes dids, not wantedDids.` for v1's names. Bluesky's answers these with an HTTP 400 before the socket opens.
 - A client sending anything ends the stream, as it does on Bluesky's.
@@ -295,7 +310,7 @@ terrarium accounts create bob --engine reference        # or createAccount({ nam
 
 Its native `better-sqlite3` has to be built at install: allow it in your package manager if it holds install scripts back (Yarn's `dependenciesMeta`, pnpm's `onlyBuiltDependencies`).
 
-The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its own port is on the sandbox's host, as each Cirrus account's is: this machine's loopback unless the sandbox is serving a LAN. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
+The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its own port is on the sandbox's host, as each Cirrus account's is: this machine's loopback unless the sandbox is serving a LAN. It's the next of the PDS ports (from `ports.pds`) when its first account is made, and kept after that. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
 
 Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
 
@@ -398,7 +413,7 @@ terrarium browser https://myapp.internal                  # Chrome, through the 
 
 A browser on the proxy trusts the certificates the proxy makes, so keep it out of your own accounts. On Windows, Edge signs a new profile in to the Microsoft account Windows is signed in with, by itself, and syncs your settings, startup pages and site permissions into it, unless it's started with `--disable-features=msImplicitSignin`. Chrome signs a profile in when someone signs in to a Google site in it. `terrarium browser` starts every browser with that switch and with `--disable-sync`, which keeps anything from syncing even if someone signs in, and anything else you start on the proxy needs both, including Edge under Playwright, which passes `--disable-sync` but not the other. Chromium keeps only the last `--disable-features` it's given, so one you pass to Playwright replaces Playwright's own list: pass that list with `msImplicitSignin` added. A profile an earlier `terrarium browser` made may be signed in already: delete it from `terrarium-browser` in your system's temporary directory.
 
-The app is reached at its own address with the path, query and headers it was asked for, fetch metadata included, so a browser's navigation back to an OAuth callback arrives as a navigation. `x-forwarded-host` and `x-forwarded-proto` say what it was addressed to, so an app that builds URLs from its configuration should be configured as `https://myapp.internal`. A WebSocket a browser on the proxy opens to it is carried through too, so a dev server's hot reloading works at `https://myapp.internal` as it does at its own address. An app at `localhost`, such as one using atproto OAuth's loopback client, is reached by the browser directly, as Chrome doesn't proxy loopback addresses.
+The app is reached at its own address with the path, query and headers it was asked for, fetch metadata included, so a browser's navigation back to an OAuth callback arrives as a navigation. Its `Host` is the one it was asked for, `myapp.internal`, as a reverse proxy sends it, since frameworks build a request's URL from it and check a form's or a sign-in's `Origin` against that: a Vite dev server refuses a host it doesn't know, so add it to `server.allowedHosts` (the [Vite plugin](#in-a-vite-dev-server)'s `app` does). `x-forwarded-host` says the same, and `x-forwarded-proto` that it was asked for over `https`, which a dev server serving plain HTTP doesn't know by itself: an app that builds URLs from its configuration should be configured as `https://myapp.internal`. A WebSocket a browser on the proxy opens to it is carried through too, so a dev server's hot reloading works at `https://myapp.internal` as it does at its own address. An app at `localhost`, such as one using atproto OAuth's loopback client, is reached by the browser directly, as Chrome doesn't proxy loopback addresses.
 
 ### Seeding
 
@@ -476,7 +491,7 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | Control API port                     | `port`            | `--port`            | `2580`                                                         |
 | PLC directory port                   | `ports.plc`       |                     | `2582`                                                         |
 | Jetstream port                       | `ports.jetstream` |                     | `2584`                                                         |
-| First PDS port                       | `ports.pds`       |                     | `2600`, then one more per account                              |
+| First PDS port                       | `ports.pds`       |                     | `2600`, then one more per Cirrus account and the reference PDS |
 | Proxy for browsers' port             | `ports.proxy`     |                     | Six above the control API's: `2586`                            |
 | Accounts, their records and lexicons | `accounts`        |                     | None                                                           |
 | Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
