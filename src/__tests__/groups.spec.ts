@@ -65,6 +65,12 @@ const PROXY_ADDRESS =
         .find(({ family, internal }) => family === "IPv4" && !internal)?.address
     : "127.0.0.1";
 
+/** A 1×1 PNG, as an app uploads a picture. */
+const PICTURE = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  "base64"
+);
+
 const json = async <T>(response: Response): Promise<T> => {
   if (!response.ok) {
     throw new Error(
@@ -201,6 +207,40 @@ describe.skipIf(COMMAND === undefined)(
             serviceEndpoint: "https://groups.terrarium.test"
           })
         );
+      });
+
+      // Indexers such as Contrail learn a handle from Slingshot, and list a group it doesn't know by its DID.
+      it("is known to Slingshot by its handle and its DID, with its host as its PDS", async () => {
+        const document = await json<{
+          verificationMethod: { id: string; publicKeyMultibase: string }[];
+        }>(
+          await terrarium.fetch(new Request(`${terrarium.plcUrl}/${club.did}`))
+        );
+        const expected = {
+          did: club.did,
+          handle: club.handle,
+          pds: "https://groups.terrarium.test",
+          signing_key: document.verificationMethod.find(({ id }) =>
+            id.endsWith("#atproto")
+          )?.publicKeyMultibase
+        };
+
+        const answers = await Promise.all(
+          [club.handle, club.did].map(async (identifier) => {
+            const answer = await terrarium.fetch(
+              new Request(
+                `https://slingshot.microcosm.blue/xrpc/com.bad-example.identity.resolveMiniDoc?identifier=${identifier}`
+              )
+            );
+
+            return { status: answer.status, said: await answer.json() };
+          })
+        );
+
+        expect(answers).toEqual([
+          { status: 200, said: expected },
+          { status: 200, said: expected }
+        ]);
       });
 
       // A project keeps every port it uses in a range of its own, clear of other work on the machine: the host's proxy took any free one, such as 64619.
@@ -554,8 +594,12 @@ describe.skipIf(COMMAND === undefined)(
           await terrarium?.dispose();
         });
 
-        /** `member` signs the app in as the club, in a browser of their own, and the app writes a post as the club with what it was given. */
-        const signInAndPost = async (member: Account): Promise<Response> => {
+        /** `member` signs an app (this suite's, unless another is given) in as the club, in a browser of their own: the app's session as the club. */
+        const signInAsClub = async (
+          member: Account,
+          app = APP,
+          appClient = client
+        ): Promise<Awaited<ReturnType<OAuthClient["restore"]>>> => {
           const context = await browser.newContext();
 
           try {
@@ -563,15 +607,23 @@ describe.skipIf(COMMAND === undefined)(
 
             const page = await context.newPage();
 
-            await page.goto(`https://${APP}/sign-in`);
+            await page.goto(`https://${app}/sign-in`);
             await signInAsGroup(page, member, club);
             await expect(page.locator("body").innerText()).resolves.toBe(
               `Signed in as ${club.did}`
             );
 
-            const session = await client.restore(club.did);
+            return await appClient.restore(club.did);
+          } finally {
+            await context.close();
+          }
+        };
 
-            return await session.handle("/xrpc/com.atproto.repo.createRecord", {
+        /** `member` signs the app in as the club, and the app writes a post as the club with what it was given. */
+        const signInAndPost = async (member: Account): Promise<Response> =>
+          (await signInAsClub(member)).handle(
+            "/xrpc/com.atproto.repo.createRecord",
+            {
               method: "POST",
               headers: { "content-type": "application/json" },
               body: JSON.stringify({
@@ -583,11 +635,8 @@ describe.skipIf(COMMAND === undefined)(
                   createdAt: new Date().toISOString()
                 }
               })
-            });
-          } finally {
-            await context.close();
-          }
-        };
+            }
+          );
 
         const granted = (): string[] => (tokens.scope ?? "").split(" ");
         const grantsPosts = (): boolean =>
@@ -637,6 +686,69 @@ describe.skipIf(COMMAND === undefined)(
             await context.close();
           }
         }, 60_000);
+
+        // Apps show a group's pictures, such as those on its events, from Bluesky's image CDN, as they do a person's: every one was broken.
+        it("shows a picture the app uploaded as the group at Bluesky's image CDN address, from its host", async () => {
+          const PICTURES = "pictures.example.internal";
+          // An app that uploads pictures too, which the host grants beside the posts bob's role lets it write.
+          const pictures = mountApp(
+            terrarium,
+            PICTURES,
+            `atproto include:${authPost.id} blob:image/*`,
+            () => club.handle
+          );
+          const session = await signInAsClub(bob, PICTURES, pictures);
+          const uploaded = await session.handle(
+            "/xrpc/com.atproto.repo.uploadBlob",
+            {
+              method: "POST",
+              headers: { "content-type": "image/png" },
+              body: PICTURE
+            }
+          );
+
+          expect({
+            status: uploaded.status,
+            said: await uploaded.clone().text()
+          }).toMatchObject({ status: 200 });
+
+          const { blob } = (await uploaded.json()) as {
+            blob: { ref: { $link: string } };
+          };
+          // Kept, as a PDS keeps a blob a record uses.
+          const posted = await session.handle(
+            "/xrpc/com.atproto.repo.createRecord",
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                repo: club.did,
+                collection: POST,
+                record: {
+                  $type: POST,
+                  text: "with a picture",
+                  image: blob,
+                  createdAt: new Date().toISOString()
+                }
+              })
+            }
+          );
+
+          expect({
+            status: posted.status,
+            said: await posted.text()
+          }).toMatchObject({ status: 200 });
+
+          const picture = await terrarium.fetch(
+            new Request(
+              `https://cdn.bsky.app/img/feed_fullsize/plain/${club.did}/${blob.ref.$link}@jpeg`
+            )
+          );
+
+          expect(picture.status).toBe(200);
+          expect(picture.headers.get("content-type")).toBe("image/png");
+          expect(Buffer.from(await picture.arrayBuffer())).toEqual(PICTURE);
+        }, 120_000);
 
         it("narrows what the app gets to the approving member's roles, and the host refuses what they don't hold", async () => {
           const written = await signInAndPost(carol);

@@ -1,5 +1,5 @@
 /**
- * Bluesky's image CDN, `cdn.bsky.app`, where apps show avatars, banners and pictures from: `/img/<preset>/plain/<did>/<cid>@<format>`, such as `/img/avatar/plain/did:plc:…/bafkrei…@jpeg`. Answered with the blob from the account's own PDS, as it was uploaded: not resized or converted, so a picture comes in the format it was uploaded in whatever the address asks for, which a browser shows all the same. Anything else, and any blob the sandbox doesn't have, is a 404.
+ * Bluesky's image CDN, `cdn.bsky.app`, where apps show avatars, banners and pictures from: `/img/<preset>/plain/<did>/<cid>@<format>`, such as `/img/avatar/plain/did:plc:…/bafkrei…@jpeg`. Answered with the blob from the account's own PDS (a group's host, for a group), as it was uploaded: not resized or converted, so a picture comes in the format it was uploaded in whatever the address asks for, which a browser shows all the same. Anything else, and any blob the sandbox doesn't have, is a 404.
  */
 
 const IMAGE =

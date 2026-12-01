@@ -676,22 +676,26 @@ export const createTerrarium = async ({
     }))
   );
 
-  const microcosm = slingshot(
-    () => stored,
-    async (request) => plc.fetch(request)
-  );
+  /** Every repo the sandbox has, its accounts' and its groups', with the PDS each one's DID document names. */
+  const repos = (): Array<{
+    did: string;
+    handle: string;
+    endpoint: string;
+  }> => [...stored, ...storedGroups.map(groupView)];
+
+  const microcosm = slingshot(repos, async (request) => plc.fetch(request));
 
   const images = cdn(async (did, cid) => {
-    const account = stored.find((candidate) => candidate.did === did);
-    const engine = account && engines.get(new URL(account.endpoint).host);
+    const repo = repos().find((candidate) => candidate.did === did);
+    const engine = repo && engines.get(new URL(repo.endpoint).host);
 
-    if (!account || !engine) {
+    if (!repo || !engine) {
       return undefined;
     }
 
     return engine.fetch(
       new Request(
-        `${account.endpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
+        `${repo.endpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
       )
     );
   });
