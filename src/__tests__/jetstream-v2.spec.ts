@@ -1,6 +1,8 @@
 import { setupServer } from "msw/node";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { intercept } from "../intercept";
+import { createJetstream } from "../jetstream";
+import { subscribeEvents } from "../jetstream-v2";
 import { handlers } from "../msw";
 import { startServer } from "../server";
 import {
@@ -228,6 +230,40 @@ describe("jetstream's v2 stream", () => {
     });
     expect(texts(events)).toEqual(["on the stream", "after the time"]);
     feed.socket.close();
+  });
+
+  // An indexer starting with a sandbox asks for what happened a little before now, which for a sandbox started moments ago is before it started. Told its cursor is outdated, Contrail gives up on the read, so every read in a new sandbox's first seconds failed.
+  it("doesn't say a time from shortly before it started is outdated, when it has dropped nothing", () => {
+    const jetstream = createJetstream();
+    const notices = (cursor: number): string[] => {
+      const sent: string[] = [];
+      const connection = subscribeEvents(
+        jetstream,
+        new URL(`${V2}?cursor=${String(cursor)}`),
+        {
+          send(frame) {
+            sent.push(frame);
+          },
+          close() {
+            // Not refused.
+          }
+        }
+      );
+
+      connection.close();
+
+      return sent.map(
+        (frame) =>
+          (JSON.parse(frame) as Frame & { payload: { name?: string } }).payload
+            .name ?? ""
+      );
+    };
+
+    expect(notices((Date.now() - 20_000) * 1000)).toEqual([]);
+    // From long before it started, it may have: a sandbox kept on disk had events in an earlier run, which a restarted Jetstream doesn't keep.
+    expect(notices((Date.now() - 3_600_000) * 1000)).toEqual([
+      "OutdatedCursor"
+    ]);
   });
 
   it("says first when a seq hasn't happened yet, then carries on live", async () => {

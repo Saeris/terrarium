@@ -229,7 +229,7 @@ The same events and query parameters as Bluesky's Jetstream (`wantedDids`, `want
 Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstream.subscribeEvents` on the same hosts:
 
 - Frames are the lexicon's `{ $type: "message", payload }`.
-- Every event carries a `seq` to resume from, inclusively. A `cursor` of 10¹⁵ or more is a time in microseconds instead, and one older than what's kept is clamped, with an `OutdatedCursor` notice first.
+- Every event carries a `seq` to resume from, inclusively. A `cursor` of 10¹⁵ or more is a time in microseconds instead, and one older than what's kept is clamped, with an `OutdatedCursor` notice first. A time up to a minute before the sandbox started gets no notice while nothing has been dropped, since a client starting with the sandbox often asks for what happened a little before now, and Bluesky's, which keeps far longer, would say nothing of it.
 - The filters are `kinds`, `dids` and `collections`, and `collections` narrows only commits.
 - What it refuses closes the socket at once, with code 1008 and the error as the reason: `CursorTooOld: …` for a seq older than what's kept, or `InvalidRequest: v2 takes dids, not wantedDids.` for v1's names. Bluesky's answers these with an HTTP 400 before the socket opens.
 - A client sending anything ends the stream, as it does on Bluesky's.

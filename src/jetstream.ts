@@ -75,7 +75,7 @@ export interface Jetstream {
     filter: Filter,
     listener: (event: JetstreamEvent, seq: number) => void
   ): () => void;
-  /** What it can replay: every event from seq `floor` up to `next` (the seq the next event gets), which is everything since `since` (unix microseconds). Before that, events were dropped, or happened before this Jetstream started. */
+  /** What it can replay: every event from seq `floor` up to `next` (the seq the next event gets), which is everything since `since` (unix microseconds). Before that, events were dropped, or happened before this Jetstream started: `since` is a minute before it started until it drops one, as a client starting with it may ask from a little before then. */
   readonly history: {
     readonly floor: number;
     readonly next: number;
@@ -97,6 +97,9 @@ export interface Jetstream {
 
 /** How many events to keep for replaying from a cursor. */
 const RETAIN = 10_000;
+
+/** How long before it started, in microseconds, a client can ask to replay from without being told it may have missed something. A client starting with a sandbox often asks for what happened a little before now, which is before a sandbox started moments ago; nothing can be missing then but the last events of a sandbox restarted within that minute. Bluesky's Jetstream keeps far more than a minute, so it never says so of a time that recent. */
+const STARTING = 60 * 1_000_000;
 
 /** Jetstream's query string, as a filter. */
 export const filterFrom = (url: URL): Filter => {
@@ -353,7 +356,7 @@ export const createJetstream = (): Jetstream => {
       return {
         floor: oldest?.seq ?? next,
         next,
-        since: dropped && oldest ? oldest.event.time_us : started
+        since: dropped && oldest ? oldest.event.time_us : started - STARTING
       };
     },
     seqAt(time) {
