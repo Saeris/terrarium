@@ -70,6 +70,17 @@ describe("cirrus inside Terrarium", () => {
       kemKey: await newKemKey()
     };
     pds = await start();
+
+    // The first request to reach the account wakes its Durable Object and opens its storage, which on a loaded machine can take seconds: part of starting the PDS, not of anything the tests check.
+    const warmed = await pds.fetch(
+      xrpc(`com.atproto.repo.describeRepo?repo=${account.did}`)
+    );
+
+    if (!warmed.ok) {
+      throw new Error(
+        `Cirrus answered ${String(warmed.status)} as it started.`
+      );
+    }
   }, 60_000);
 
   afterAll(async () => {
