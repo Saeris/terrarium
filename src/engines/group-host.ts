@@ -274,7 +274,9 @@ export const startGroupHost = async (
           PORT: String(webPort),
           HOST: "127.0.0.1",
           GROUP_HOST: `http://127.0.0.1:${String(hostPort)}`,
-          ORIGIN: `https://${GROUP_CONSOLE_HOST}`,
+          // Where it is, as each request Terrarium hands it says: its forms check that a post comes from there. SvelteKit's Node adapter 6 reads no ORIGIN at runtime, only these.
+          HOST_HEADER: "x-forwarded-host",
+          PROTOCOL_HEADER: "x-forwarded-proto",
           // As much as the host takes in one upload, past the Node adapter's 512K.
           BODY_SIZE_LIMIT: "64M"
         },

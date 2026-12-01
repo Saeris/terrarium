@@ -1,11 +1,23 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  CompositeDidDocumentResolver,
+  LocalActorResolver,
+  PlcDidDocumentResolver,
+  WellKnownHandleResolver
+} from "@atcute/identity-resolver";
+import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
+import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { serviceAuth } from "../groups";
+import { route, signIn, signInAsGroup } from "../playwright";
 import {
   createTerrarium,
   type Account,
+  type EngineName,
   type Group,
   type GroupHostConfig,
   type Terrarium
@@ -26,6 +38,10 @@ const parse = (name: string): readonly string[] | undefined => {
     : (JSON.parse(value) as string[]);
 };
 
+/** The reference PDS runs from the built package, as it would for anyone using Terrarium. */
+const REFERENCE_BUILT = existsSync(
+  fileURLToPath(new URL("../../dist/reference-child.mjs", import.meta.url))
+);
 const COMMAND = parse("TERRARIUM_GROUP_HOST");
 const CONSOLE = parse("TERRARIUM_GROUP_CONSOLE");
 
@@ -44,6 +60,76 @@ const json = async <T>(response: Response): Promise<T> => {
   }
 
   return (await response.json()) as T;
+};
+
+/** What an authorization server's token endpoint answered. */
+interface Tokens {
+  readonly sub?: string;
+  readonly member?: string;
+  readonly scope?: string;
+}
+
+/**
+ * An app's own OAuth client, as it would run on its server, put inside the sandbox at `host`: `/sign-in` sends the page to sign in as `identifier` (a person's handle, or a group's), `/callback` takes it back. `heard` is told what each token endpoint answered, which the client keeps to itself.
+ */
+const mountApp = (
+  terrarium: Terrarium,
+  host: string,
+  scope: string,
+  identifier: () => string,
+  heard: (tokens: Tokens) => void = () => undefined
+): OAuthClient => {
+  const sandboxFetch: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const response = await terrarium.fetch(request);
+
+    if (new URL(request.url).pathname === "/oauth/token" && response.ok) {
+      heard((await response.clone().json()) as Tokens);
+    }
+
+    return response;
+  };
+  const client = new OAuthClient({
+    metadata: {
+      client_id: `https://${host}/client-metadata.json`,
+      client_name: "Example",
+      redirect_uris: [`https://${host}/callback`],
+      scope
+    },
+    actorResolver: new LocalActorResolver({
+      handleResolver: new WellKnownHandleResolver({ fetch: sandboxFetch }),
+      didDocumentResolver: new CompositeDidDocumentResolver({
+        methods: { plc: new PlcDidDocumentResolver({ fetch: sandboxFetch }) }
+      })
+    }),
+    stores: { sessions: new MemoryStore(), states: new MemoryStore() },
+    fetch: sandboxFetch
+  });
+
+  terrarium.mount(host, async (request) => {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/client-metadata.json") {
+      return Response.json(client.metadata);
+    }
+
+    if (url.pathname === "/sign-in") {
+      const { url: authorize } = await client.authorize({
+        target: {
+          type: "account",
+          identifier: identifier() as `${string}.${string}`
+        }
+      });
+
+      return Response.redirect(authorize.href, 302);
+    }
+
+    const { session } = await client.callback(url.searchParams);
+
+    return new Response(`Signed in as ${session.did}`);
+  });
+
+  return client;
 };
 
 describe.skipIf(COMMAND === undefined)(
@@ -282,6 +368,245 @@ describe.skipIf(COMMAND === undefined)(
         expect(rolesOf(carol)).toEqual(["member"]);
       });
     });
+
+    describe.skipIf(CONSOLE === undefined)(
+      `an app signing in as a group${CONSOLE === undefined ? " (skipped: set TERRARIUM_GROUP_CONSOLE to the command that starts the host's console)" : ""}`,
+      () => {
+        const APP = "groupapp.example.internal";
+        const POST = "com.example.post";
+        /** The app's own permission set, published in the sandbox as it would be at example.com: the host reads it to know what it asks for. */
+        const authPost = {
+          lexicon: 1,
+          id: "com.example.authPost",
+          defs: {
+            main: {
+              type: "permission-set",
+              title: "Posts",
+              permissions: [
+                { type: "permission", resource: "repo", collection: [POST] }
+              ]
+            }
+          }
+        };
+        let terrarium: Terrarium;
+        let browser: Browser;
+        let bob: Account;
+        let carol: Account;
+        let club: Group;
+        let client: OAuthClient;
+        /** What the host's token endpoint answered, last. */
+        let tokens: Tokens = {};
+
+        beforeAll(async () => {
+          terrarium = await createTerrarium({ groupHost: groupHost(31_130) });
+          await terrarium.createAccount({ name: "alice" });
+          await terrarium.createAccount({
+            name: "lexicons",
+            handle: "lexicons.example.dev"
+          });
+          await terrarium.publishLexicons("lexicons", [authPost]);
+          bob = await terrarium.createAccount({ name: "bob" });
+          carol = await terrarium.createAccount({ name: "carol" });
+          club = await terrarium.createGroup({
+            name: "club",
+            founder: "alice",
+            roles: [
+              { id: "poster", permissions: [`repo:${POST}`], canAssign: [] }
+            ],
+            members: { bob: ["poster"], carol: [] }
+          });
+
+          client = mountApp(
+            terrarium,
+            APP,
+            `atproto include:${authPost.id}`,
+            () => club.handle,
+            (said) => {
+              tokens = said;
+            }
+          );
+          browser = await chromium.launch();
+        }, 180_000);
+
+        afterAll(async () => {
+          await browser?.close();
+          await terrarium?.dispose();
+        });
+
+        /** `member` signs the app in as the club, in a browser of their own, and the app writes a post as the club with what it was given. */
+        const signInAndPost = async (member: Account): Promise<Response> => {
+          const context = await browser.newContext();
+
+          try {
+            await route(context, terrarium);
+
+            const page = await context.newPage();
+
+            await page.goto(`https://${APP}/sign-in`);
+            await signInAsGroup(page, member, club);
+            await expect(page.locator("body").innerText()).resolves.toBe(
+              `Signed in as ${club.did}`
+            );
+
+            const session = await client.restore(club.did);
+
+            return await session.handle("/xrpc/com.atproto.repo.createRecord", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                repo: club.did,
+                collection: POST,
+                record: {
+                  $type: POST,
+                  text: `from ${member.handle}`,
+                  createdAt: new Date().toISOString()
+                }
+              })
+            });
+          } finally {
+            await context.close();
+          }
+        };
+
+        const granted = (): string[] => (tokens.scope ?? "").split(" ");
+        const grantsPosts = (): boolean =>
+          granted().some((scope) => scope.startsWith(`repo:${POST}`));
+
+        it("signs an app in as the group through its host and the member's own PDS, and the app writes as the group with what the member's role allows", async () => {
+          const written = await signInAndPost(bob);
+
+          // The session is the group's, approved by bob, whose name the host gives beside it.
+          expect(tokens).toMatchObject({ sub: club.did, member: bob.did });
+          // The app asked for its own permission set, published in the sandbox; bob's role holds what it names.
+          expect(grantsPosts()).toBe(true);
+          expect({
+            status: written.status,
+            said: await written.text()
+          }).toMatchObject({ status: 200 });
+        }, 120_000);
+
+        it("narrows what the app gets to the approving member's roles, and the host refuses what they don't hold", async () => {
+          const written = await signInAndPost(carol);
+
+          expect(tokens).toMatchObject({ sub: club.did, member: carol.did });
+          expect(grantsPosts()).toBe(false);
+          expect(written.status).toBeGreaterThanOrEqual(400);
+        }, 120_000);
+      }
+    );
+
+    describe.skipIf(!REFERENCE_BUILT)(
+      `members on either PDS${REFERENCE_BUILT ? "" : " (skipped: build Terrarium with `vp pack` for the reference PDS)"}`,
+      () => {
+        const APP = "joiner.example.internal";
+        let terrarium: Terrarium;
+        let browser: Browser;
+        let club: Group;
+        const members: Partial<Record<EngineName, Account>> = {};
+        const clients: Partial<Record<EngineName, OAuthClient>> = {};
+
+        beforeAll(async () => {
+          terrarium = await createTerrarium({ groupHost: groupHost(31_140) });
+          await terrarium.createAccount({ name: "alice" });
+          club = await terrarium.createGroup({
+            name: "club",
+            founder: "alice",
+            joinPolicy: "open"
+          });
+          members.cirrus = await terrarium.createAccount({ name: "erin" });
+          members.reference = await terrarium.createAccount({
+            name: "frank",
+            engine: "reference"
+          });
+
+          for (const engine of ["cirrus", "reference"] as const) {
+            clients[engine] = mountApp(
+              terrarium,
+              `${engine}.${APP}`,
+              // What a groups app asks of a person's own PDS: Atmosphere Groups' permission set, which the PDS looks up where atgrp.org publishes it.
+              "atproto include:org.atgrp.authParticipate",
+              () => members[engine]?.handle ?? ""
+            );
+          }
+
+          browser = await chromium.launch();
+        }, 240_000);
+
+        afterAll(async () => {
+          await browser?.close();
+          await terrarium?.dispose();
+        });
+
+        it.each(["cirrus", "reference"] as const)(
+          "takes the groups permission set on %s, asks to join through the member's PDS, and writes their confirmation into the group's members space",
+          async (engine) => {
+            const member = members[engine];
+            const client = clients[engine];
+
+            if (!member || !client) {
+              throw new Error(`No ${engine} member.`);
+            }
+
+            const context = await browser.newContext();
+
+            try {
+              await route(context, terrarium);
+
+              const page = await context.newPage();
+
+              await page.goto(`https://${engine}.${APP}/sign-in`);
+              await signIn(page, member);
+              await expect(page.locator("body").innerText()).resolves.toBe(
+                `Signed in as ${member.did}`
+              );
+            } finally {
+              await context.close();
+            }
+
+            const session = await client.restore(member.did);
+            // Proxied by the member's PDS to the host, with service auth it signs, as a groups app asks.
+            const joined = await session.handle("/xrpc/org.atgrp.requestJoin", {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "atproto-proxy": "did:web:groups.terrarium.test#atgrp"
+              },
+              body: JSON.stringify({ group: club.did })
+            });
+
+            expect({
+              status: joined.status,
+              said: await joined.text()
+            }).toMatchObject({ status: 200 });
+
+            // The member's side of the membership, in their own repo in a space whose authority is the host.
+            const confirmed = await session.handle(
+              "/xrpc/com.atproto.space.putRecord",
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  repo: member.did,
+                  space: `at:space/${club.did}/org.atgrp.members/self`,
+                  collection: "org.atgrp.confirmation",
+                  rkey: "self",
+                  record: {
+                    $type: "org.atgrp.confirmation",
+                    createdAt: new Date().toISOString()
+                  }
+                })
+              }
+            );
+
+            expect({
+              status: confirmed.status,
+              said: await confirmed.text()
+            }).toMatchObject({ status: 200 });
+          },
+          120_000
+        );
+      }
+    );
 
     describe("a sandbox started again from its directory", () => {
       let dir: string;
