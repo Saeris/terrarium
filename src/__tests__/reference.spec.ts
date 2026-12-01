@@ -210,6 +210,16 @@ describe("the reference PDS's own port", () => {
 
     expect(reached.filter((address) => address !== undefined)).toEqual([]);
   }, 60_000);
+
+  // Someone keeping the sandbox to ports they chose, for a firewall or to keep clear of other work on the machine, has to find every PDS there.
+  it("is among the PDS ports the sandbox was given, and a Cirrus account made after it takes the next", async () => {
+    const dave = await terrarium.createAccount({ name: "dave" });
+
+    expect([carol.local, dave.local]).toEqual([
+      "http://127.0.0.1:26400",
+      "http://127.0.0.1:26401"
+    ]);
+  }, 60_000);
 });
 
 // The reference PDS is a process of its own, which can stop while the sandbox runs: it crashes, something kills it, or a Ctrl+C reaches it as well as the program holding the sandbox. That program has to go on, to stop everything else in its own order or to keep using its Cirrus accounts, and be told what it's lost.
