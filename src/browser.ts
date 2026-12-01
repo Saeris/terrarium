@@ -89,12 +89,10 @@ const ANONYMOUS = [
   "--disable-sync"
 ] as const;
 
-export const openBrowser = async ({
-  control,
-  chrome,
-  profile,
-  page
-}: BrowserOptions): Promise<Launched> => {
+/** The sandbox's proxy for browsers, at the host its control API was reached by, and the hashes of the keys its certificates are made with. */
+export const proxyOf = async (
+  control: string
+): Promise<{ proxy: string; spki: string[] }> => {
   const response = await fetch(`${control}/proxy`).catch((error: unknown) => {
     throw new Error(
       `No sandbox at ${control} (${String(error)}). Start one with \`terrarium start\`, or pass --url.`,
@@ -109,8 +107,18 @@ export const openBrowser = async ({
   }
 
   const { port, spki } = v.parse(proxySchema, await response.json());
-  const { hostname } = new URL(control);
-  const proxy = `http://${hostname}:${String(port)}`;
+
+  return { proxy: `http://${new URL(control).hostname}:${String(port)}`, spki };
+};
+
+export const openBrowser = async ({
+  control,
+  chrome,
+  profile,
+  page
+}: BrowserOptions): Promise<Launched> => {
+  const { proxy, spki } = await proxyOf(control);
+  const { hostname, port } = new URL(proxy);
   const binary = chrome ?? candidates().find((path) => existsSync(path));
 
   if (binary === undefined) {
@@ -128,7 +136,7 @@ export const openBrowser = async ({
     join(
       tmpdir(),
       "terrarium-browser",
-      `${hostname}-${String(port)}`.replaceAll(/[^\w.-]/gu, "-")
+      `${hostname}-${port}`.replaceAll(/[^\w.-]/gu, "-")
     );
 
   await mkdir(directory, { recursive: true });

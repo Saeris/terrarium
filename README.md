@@ -87,6 +87,19 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
+`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `GET /accounts/:name` gives it.
+
+```ts
+import { chromium } from "playwright";
+import { launchOptions, signIn } from "@saeris/terrarium/playwright";
+
+const control = "http://127.0.0.1:2580";
+const browser = await chromium.launch(await launchOptions(control));
+const alice = await (await fetch(`${control}/accounts/alice`)).json();
+```
+
+Its pages reach the sandbox through the proxy as [`terrarium browser`](#on-a-lan)'s do, apps at `.internal` hosts included, with no TLS or DNS of their own to set up. For Edge, see what it needs [on a LAN](#on-a-lan).
+
 If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password` (or `Wrong identifier or password`, on the reference PDS), rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, the [Vite plugin](#in-a-vite-dev-server)'s `app` for a dev server, or `terrarium.mount` for one in the test's own process.
 
 ### In another Node process
