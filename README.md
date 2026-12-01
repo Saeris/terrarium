@@ -97,7 +97,7 @@ An app’s dev server, or any script, can use a running sandbox (`terrarium star
 TERRARIUM_URL=http://127.0.0.1:2580 node --import @saeris/terrarium/register server.js
 ```
 
-That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
+That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, whether it opens them with the global `WebSocket` or the `ws` package (as `@atproto/ws-client`, and so `@bsky/jetstream`, does in Node), and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
 
 Or let `terrarium run` do both, in one shell:
 

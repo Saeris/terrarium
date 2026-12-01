@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -31,6 +32,25 @@ socket.addEventListener("open", () => console.log(JSON.stringify({ listening: tr
 socket.addEventListener("message", (event) => {
   const message = JSON.parse(String(event.data));
   if (message.commit?.record?.text === "heard by the app") {
+    console.log(JSON.stringify({ heard: message.commit.record.text }));
+    process.exit(0);
+  }
+});
+`;
+
+/** An app following Jetstream with the `ws` package, whose path it's given, as `@atproto/ws-client` does in Node, and so Contrail and `@bsky/jetstream`. */
+const WS_APP = `
+import { createRequire } from "node:module";
+const WebSocket = createRequire(import.meta.url)(process.argv[3]);
+const socket = new WebSocket("wss://jetstream2.us-east.bsky.network/subscribe?wantedDids=" + process.argv[2]);
+socket.on("open", () => console.log(JSON.stringify({ listening: true })));
+socket.on("error", (error) => {
+  console.log(JSON.stringify({ error: error.message }));
+  process.exit(1);
+});
+socket.on("message", (data) => {
+  const message = JSON.parse(String(data));
+  if (message.commit?.record?.text === "heard through ws") {
     console.log(JSON.stringify({ heard: message.commit.record.text }));
     process.exit(0);
   }
@@ -175,6 +195,7 @@ describe("terrarium in another process", () => {
       }
     ]);
     await writeFile(join(dir, "app.mjs"), APP);
+    await writeFile(join(dir, "ws.mjs"), WS_APP);
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
     await writeFile(join(dir, "dns.mjs"), DNS);
     await writeFile(join(dir, "metadata.mjs"), METADATA);
@@ -222,6 +243,44 @@ describe("terrarium in another process", () => {
       { listening: true },
       { heard: "heard by the app" }
     ]);
+  }, 60_000);
+
+  // `ws` opens a socket with an HTTP upgrade request, which the interception could only answer as a request: Jetstream's address gave it a 502, so an indexer reading Jetstream through it never heard a thing.
+  it("carries a WebSocket the ws package opens to Jetstream", async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(REGISTER).href,
+        join(dir, "ws.mjs"),
+        alice.did,
+        createRequire(import.meta.url).resolve("ws")
+      ],
+      { env: { ...process.env, TERRARIUM_URL: server.url } }
+    );
+    const said: unknown[] = [];
+    let stderr = "";
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+
+    for await (const line of createInterface({ input: child.stdout })) {
+      const message = JSON.parse(line) as Record<string, unknown>;
+
+      said.push(message);
+
+      if (message["listening"] === true) {
+        await server.terrarium.seed("alice", [
+          { collection: NOTE, record: { text: "heard through ws" } }
+        ]);
+      }
+    }
+
+    expect({ said, stderr }).toEqual({
+      said: [{ listening: true }, { heard: "heard through ws" }],
+      stderr: ""
+    });
   }, 60_000);
 
   // An OAuth client in the dev server fails here first, as "Failed to resolve OAuth server metadata", and no account on the reference PDS can sign in.
