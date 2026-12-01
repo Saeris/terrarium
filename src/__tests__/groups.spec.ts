@@ -50,7 +50,7 @@ const CONSOLE = parse("TERRARIUM_GROUP_CONSOLE");
 /** Ports in WSL's range for the host, and in Terrarium's own for its console, which runs here. */
 const groupHost = (port: number): GroupHostConfig => ({
   command: COMMAND ?? [],
-  ...(CONSOLE && { console: CONSOLE, consolePort: port - 31_100 + 27_600 }),
+  ...(CONSOLE && { console: CONSOLE, consolePort: port - 31_100 + 25_000 }),
   port
 });
 
@@ -615,8 +615,8 @@ describe.skipIf(COMMAND === undefined)(
 
       beforeAll(async () => {
         server = await startServer({
-          port: 27_500,
-          ports: { plc: 27_502, jetstream: 27_504, pds: 27_520, proxy: 27_506 },
+          port: 25_080,
+          ports: { plc: 25_082, jetstream: 25_084, pds: 25_090, proxy: 25_086 },
           groupHost: groupHost(31_150)
         });
       }, 180_000);

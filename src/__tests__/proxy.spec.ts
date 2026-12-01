@@ -126,3 +126,65 @@ describe("closing the proxy for browsers", () => {
     }
   });
 });
+
+describe("a proxy for a server that must stay in the sandbox", () => {
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium();
+  });
+
+  afterAll(async () => {
+    await terrarium.dispose();
+  });
+
+  // The group host's proxy: everything it asks is the sandbox's, or nowhere, so a group host built for the sandbox can't reach the real network through it.
+  it("refuses, rather than tunnels, a server's connection to anywhere the sandbox doesn't own, and still answers what it does own", async () => {
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 26_702,
+      upgrade: () => undefined,
+      unowned: "refuse"
+    });
+    let reached = false;
+    const outside = await elsewhere(() => {
+      reached = true;
+    });
+    const { hostname, port } = new URL(proxy.url);
+    const refused = connect({ host: hostname, port: Number(port) });
+    const answer = await new Promise<string>((resolve) => {
+      refused.on("error", () => undefined);
+      refused.write(
+        `CONNECT ${outside.target} HTTP/1.1\r\nHost: ${outside.target}\r\n\r\n`
+      );
+      refused.once("data", (data: Buffer) => {
+        resolve(data.toString("utf8"));
+      });
+    });
+    const owned = tlsConnect({
+      socket: await tunnel(proxy, "plc.directory:443"),
+      servername: "plc.directory",
+      ca: proxy.ca
+    });
+
+    owned.on("error", () => undefined);
+    owned.write("GET /_health HTTP/1.1\r\nHost: plc.directory\r\n\r\n");
+
+    try {
+      expect(answer).toMatch(/^HTTP\/1\.1 502/u);
+      expect(reached).toBe(false);
+      await expect(
+        new Promise<string>((resolve) => {
+          owned.once("data", (data: Buffer) => {
+            resolve(data.toString("utf8"));
+          });
+        })
+      ).resolves.toMatch(/^HTTP\/1\.1 200/u);
+    } finally {
+      refused.destroy();
+      owned.destroy();
+      outside.server.close();
+      await proxy.close();
+    }
+  });
+});
