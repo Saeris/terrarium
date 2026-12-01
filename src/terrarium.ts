@@ -27,9 +27,11 @@ import {
   JETSTREAM_URL,
   lexiconAuthority,
   PDS_DOMAIN,
-  PLC_HOST
+  PLC_HOST,
+  SLINGSHOT_HOSTS
 } from "./hosts";
 import { appview, type Profile } from "./appview";
+import { slingshot } from "./slingshot";
 import {
   accept,
   createJetstream,
@@ -510,6 +512,7 @@ export const createTerrarium = async ({
       url.hostname === PLC_HOST ||
       isJetstream(url) ||
       APPVIEW_HOSTS.has(url.hostname) ||
+      SLINGSHOT_HOSTS.has(url.hostname) ||
       isSandboxHost(url.hostname) ||
       (doh !== undefined && byHandle(doh) !== undefined) ||
       (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
@@ -549,6 +552,11 @@ export const createTerrarium = async ({
     }))
   );
 
+  const microcosm = slingshot(
+    () => stored,
+    async (request) => plc.fetch(request)
+  );
+
   const route = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -565,6 +573,10 @@ export const createTerrarium = async ({
 
     if (APPVIEW_HOSTS.has(url.hostname)) {
       return bluesky(request);
+    }
+
+    if (SLINGSHOT_HOSTS.has(url.hostname)) {
+      return microcosm(request);
     }
 
     const engine = engines.get(url.host);

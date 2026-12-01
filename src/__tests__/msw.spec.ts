@@ -48,6 +48,12 @@ const messages = (
   };
 };
 
+/** What Slingshot says of an account, as Contrail asks it. */
+const miniDoc = async (identifier: string): Promise<Response> =>
+  fetch(
+    `https://slingshot.microcosm.blue/xrpc/com.bad-example.identity.resolveMiniDoc?identifier=${identifier}`
+  );
+
 describe("terrarium behind Mock Service Worker", () => {
   let terrarium: Terrarium;
   let alice: Account;
@@ -198,6 +204,28 @@ describe("terrarium behind Mock Service Worker", () => {
     expect(found.actors).toEqual([
       { did: alice.did, handle: "alice.test", displayName: "Alice Liddell" }
     ]);
+  });
+
+  // Indexers such as Contrail learn an account's handle from Slingshot, and show the account by its DID without one.
+  it("tells an indexer an account's handle, PDS and key at Slingshot's address, by DID or by handle", async () => {
+    const document = await new CompositeDidDocumentResolver({
+      methods: { plc: new PlcDidDocumentResolver() }
+    }).resolve(alice.did as `did:plc:${string}`);
+    const expected = {
+      did: alice.did,
+      handle: "alice.test",
+      pds: "https://alice.terrarium.test",
+      signing_key: document.verificationMethod?.find(({ id }) =>
+        id.endsWith("#atproto")
+      )?.publicKeyMultibase
+    };
+
+    await expect((await miniDoc(alice.did)).json()).resolves.toEqual(expected);
+    await expect((await miniDoc("alice.test")).json()).resolves.toEqual(
+      expected
+    );
+    // Nobody the sandbox has, as Slingshot answers a handle that doesn't resolve.
+    expect((await miniDoc("nobody.test")).status).toBe(400);
   });
 
   // A test file may make a sandbox per suite, each with its own handlers. Each call used to link every Jetstream address afresh, and each link leaves a listener on a channel Mock Service Worker shares across the process, so Node warned of a leak that wasn't the app's.

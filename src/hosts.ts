@@ -32,6 +32,11 @@ export const APPVIEW_HOSTS: ReadonlySet<string> = new Set([
   "api.bsky.app"
 ]);
 
+/** Slingshot, microcosm's identity and record cache, where indexers such as Contrail learn handles. */
+export const SLINGSHOT_HOSTS: ReadonlySet<string> = new Set([
+  "slingshot.microcosm.blue"
+]);
+
 /** The domain under `prefix` that a DNS-over-HTTPS TXT query asks about, if that's what it is. */
 const dohTxt = (url: URL, prefix: string): string | undefined => {
   if (
@@ -122,6 +127,7 @@ export const isSandboxAddress = (url: URL): boolean => {
     url.hostname === PLC_HOST ||
     JETSTREAM_HOSTS.has(url.hostname) ||
     APPVIEW_HOSTS.has(url.hostname) ||
+    SLINGSHOT_HOSTS.has(url.hostname) ||
     isSandboxHost(url.hostname) ||
     (name !== undefined && isSandboxHost(name))
   );
