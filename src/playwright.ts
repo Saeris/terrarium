@@ -327,6 +327,9 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
     const authorize = page.getByRole("button", { name: "Authorize" });
     const alert = page.getByRole("alert");
 
+    // Its page is drawn by its script into #root after the load event, its form or its refusal alike: until then it says nothing, and an empty page is no refusal. A browser slow to draw, as under a full test suite's load, is still drawing here.
+    await page.locator("#root:empty").waitFor({ state: "detached" });
+
     if ((await password.or(authorize).count()) === 0) {
       throw await refusedTheAuthorization();
     }
