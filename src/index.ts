@@ -30,7 +30,17 @@ export {
   type Terrarium,
   type TerrariumOptions
 } from "./terrarium";
-export type { GroupRole, JoinPolicy } from "./groups";
+export type { GroupHostWorker } from "./engines/group-host-worker";
+export {
+  membersSpace,
+  serviceAuth,
+  writeAsGroup,
+  type GroupHostClient,
+  type GroupRole,
+  type JoinPolicy,
+  type Person,
+  type SpaceWrite
+} from "./groups";
 export {
   createJetstream,
   filterFrom,

@@ -316,7 +316,7 @@ Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a
 
 ### Atmosphere Groups
 
-A sandbox can have a group host, for [Atmosphere Groups](https://tangled.org/atmospheregroups.org/spec) (`org.atgrp`, in beta): a group is an account of its own on a group host, which is its PDS, the authority for its spaces, and its OAuth server, where a member signs an app in as the group with what their roles allow. Terrarium runs Bluesky's reference host, [`bluesky-social/group-host`](https://github.com/bluesky-social/group-host) 0.8.0, at `https://groups.terrarium.test` (its DID is `did:web:groups.terrarium.test`), its groups' handles are under `.groups.test` (`club.groups.test`), and its console, where a member approves an app, is at `https://groups.internal`. A deployed host's proxy sends every path but the host's own (`/xrpc/`, `/oauth/`, `/.well-known/` and `/img/`) to the console at the host's address, so apps link to console pages there, such as `/new` to make a group and `/g/<handle>` to run one: the sandbox sends those to the same page at `https://groups.internal`, since the console signs people in as an OAuth client, which it can't be at a `.test` name.
+A sandbox can have a group host, for [Atmosphere Groups](https://tangled.org/atmospheregroups.org/spec) (`org.atgrp`, in beta): a group is an account of its own on a group host, which is its PDS, the authority for its spaces, and its OAuth server, where a member signs an app in as the group with what their roles allow. Terrarium runs Bluesky's reference host, [`bluesky-social/group-host`](https://github.com/bluesky-social/group-host) 0.8.0, or [one that's a Worker](#a-group-host-thats-a-worker), at `https://groups.terrarium.test` (its DID is `did:web:groups.terrarium.test`), its groups' handles are under `.groups.test` (`club.groups.test`), and its console, where a member approves an app, is at `https://groups.internal`. A deployed host's proxy sends every path but the host's own (`/xrpc/`, `/oauth/`, `/.well-known/` and `/img/`) to the console at the host's address, so apps link to console pages there, such as `/new` to make a group and `/g/<handle>` to run one: the sandbox sends those to the same page at `https://groups.internal`, since the console signs people in as an OAuth client, which it can't be at a `.test` name.
 
 The host is a Rust server, so it isn't in the package: you build it, with two small changes so its requests reach the sandbox, and Terrarium does the rest. In a checkout of the host at 0.8.0, on Linux, macOS or WSL, with Rust from `rustup`, run the script in Terrarium's repository at [`engines/group-host`](./engines/group-host):
 
@@ -392,6 +392,27 @@ The app gets what it asked for as far as the member's roles allow, and the host 
 | Windows, natively   | Not tried: the host isn't built for it                                                                                                                                                                                                                   |
 
 Set `TERRARIUM_GROUP_HOST_LOG=info` (or another level, as `RUST_LOG` takes it) to see the host's logs. A process in WSL outlives the `wsl.exe` that started it, so `terrarium-group-host` stops the host when Terrarium closes its input: start the host through it.
+
+#### A group host that's a Worker
+
+A group host written for Cloudflare Workers runs under Miniflare instead, on the real `workerd`, as each Cirrus account does. Give Terrarium its bundle, as `wrangler deploy --dry-run --outdir <dir>` builds it, and the bindings its `wrangler.jsonc` declares, in place of a command:
+
+```ts
+const terrarium = await createTerrarium({
+  groupHost: {
+    worker: {
+      script: "../my-group-host/dist/index.js", // the bundle's entry module
+      compatibilityDate: "2026-09-01",
+      durableObjects: { GROUP: "GroupDO", HOST: "HostDO" }, // each binding, and the class the bundle exports for it
+      r2Buckets: ["BLOBS"],
+      secrets: ["PLC_ROTATION_KEY", "SIGNING_KEY"]
+    },
+    console: ["node", "C:/src/group-host/web/build"] // the reference's, as for a command
+  }
+});
+```
+
+Its variables are the settings a command is given, by the reference host's names: `PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `HANDLE_RESOLVERS`, `CONSOLE_URL`, `RATE_LIMITS`, `GROUP_FOUNDERS`, `PDS_CRAWLERS` and `ACTOR_SEARCH`. Each name in `secrets` is bound to a secp256k1 private key as 64 hex digits, made the first time the sandbox starts it and kept in the state directory's `groups` folder (`secrets.json`), beside its Durable Objects, each SQLite-backed, and its R2 buckets: so its groups and its own identity survive a restart. Without a state directory they're in memory. Everything it asks of anyone goes to the sandbox through Miniflare's outbound service, and anything the sandbox doesn't own is refused. It answers at `https://groups.terrarium.test` and at every group's handle under `.groups.test`, with nothing to set up for each, and on this machine at `127.0.0.1` (on `port`, or a free one), where its console reaches it.
 
 ### On a LAN
 
@@ -499,7 +520,7 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
 | Groups, their roles and members      | `groups`          |                     | None                                                           |
 
-The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out.
+The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out.
 
 Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 
@@ -509,7 +530,8 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 - **Searching for people in the group host's console**: it reads handles from the PLC directory's `/export`, which Terrarium's hasn't got, so typing a handle there suggests nobody.
-- **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost` from the Vite config alone.
+- **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone.
+- **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets, and variables of its own: it's given Durable Objects, R2 buckets, secrets and the reference host's settings.
 
 ## 🤝 Contributing
 
