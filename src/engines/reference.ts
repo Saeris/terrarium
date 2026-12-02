@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -168,6 +169,17 @@ const readySchema = v.object({ ready: v.literal(true) });
 /** How much of the reference PDS's own logging to show, for finding out why it refused something: `TERRARIUM_REFERENCE_LOG=info`, for one. */
 const LOG_LEVEL = process.env["TERRARIUM_REFERENCE_LOG"];
 
+/** Whether Mock Service Worker, an optional peer, is installed where Terrarium is: the interception the PDS's process is preloaded with is built on it. */
+const hasMsw = (): boolean => {
+  try {
+    createRequire(import.meta.url).resolve("msw/package.json");
+
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const startReference = async ({
   secrets,
   host,
@@ -175,6 +187,12 @@ export const startReference = async ({
   control,
   dir
 }: ReferenceOptions): Promise<ReferenceEngine> => {
+  if (!hasMsw()) {
+    throw new Error(
+      "The reference PDS needs msw installed beside @atproto/pds: its process is preloaded with @saeris/terrarium/register, which intercepts its requests with it. Add msw (^3.0.0)."
+    );
+  }
+
   const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-reference-")));
   /** Where this process reaches it: on every address, the loopback is one. */
   const at = { host: host === "0.0.0.0" ? "127.0.0.1" : host, port };

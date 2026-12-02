@@ -304,9 +304,11 @@ Or with the [Vite plugin](#in-a-vite-dev-server), as an account's `lexicons`: `a
 An account can be on the reference PDS instead, `@atproto/pds`, the code bsky.social runs: for an app that must behave exactly as it would there, and for testing spaces between two implementations. It's an optional peer dependency, at the same spaces alpha as Cirrus's:
 
 ```bash
-vp add -D @atproto/pds@0.0.0-spaces-alpha-20261124235736
+vp add -D @atproto/pds@0.0.0-spaces-alpha-20261124235736 msw
 terrarium accounts create bob --engine reference        # or createAccount({ name: "bob", engine: "reference" })
 ```
+
+It needs `msw` too, another optional peer: its process is preloaded with `@saeris/terrarium/register`, which intercepts its requests with Mock Service Worker.
 
 Its native `better-sqlite3` has to be built at install: allow it in your package manager if it holds install scripts back (Yarn's `dependenciesMeta`, pnpm's `onlyBuiltDependencies`).
 
