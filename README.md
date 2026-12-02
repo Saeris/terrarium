@@ -75,7 +75,7 @@ await route(context, terrarium); // a BrowserContext or a Page
 await page.goto("https://your.app/");
 ```
 
-Every request a page makes to Terrarium's addresses is answered by the sandbox, including top-level navigations, so an OAuth redirect lands on the account's PDS sign-in page, on either engine. Jetstream is answered over WebSocket. No TLS or DNS is involved: Playwright hands the request over before it reaches the network.
+Every request a page makes to Terrarium's addresses is answered by the sandbox, including top-level navigations, so an OAuth redirect lands on the account's PDS sign-in page, on either engine. Jetstream is answered over WebSocket. No TLS or DNS is involved: Playwright hands the request over before it reaches the network. `page.request` and `context.request` aren't a page's requests: Playwright sends them from its own process, where no route reaches, so they go to the network. Use `terrarium.fetch` for a request of the test's own.
 
 Chromium adds a request's fetch metadata (`Sec-Fetch-Site`, `-Mode` and `-Dest`) only once the request is on the network, so `route` adds what the browser would have said, which the reference PDS's sign-in page refuses a request without. Playwright doesn't say which mode a page's `fetch` asked for, so one to the page's own origin is said to be `same-origin`, as the reference PDS's page asks for its own.
 
