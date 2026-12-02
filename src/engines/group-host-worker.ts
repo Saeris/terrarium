@@ -1,0 +1,169 @@
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import {
+  convertV4MiniflareOptions,
+  Miniflare,
+  type WebSocket as WorkerWebSocket
+} from "miniflare";
+import * as v from "valibot";
+import type { WebSocket } from "ws";
+import { responseFromWorker, toWorker } from "../bridge";
+import { newKey } from "../keys";
+import { outbound } from "../miniflare";
+import type { Terrarium } from "../terrarium";
+
+/**
+ * A group host that is a Cloudflare Worker, run under Miniflare on the real `workerd`, as each Cirrus account is: from its built bundle and the bindings it declares, with its Durable Objects (SQLite-backed) and R2 buckets kept in the sandbox's state directory, secrets Terrarium makes for it once and keeps beside them, and the sandbox as its whole network.
+ */
+
+/** A Worker group host, as its bundle and bindings describe it: what `wrangler.jsonc` says of it, for a bundle already built. */
+export interface GroupHostWorker {
+  /** The bundle's entry module, as `wrangler deploy --dry-run --outdir <dir>` writes it: `<dir>/index.js`. Modules it imports are found beside it. */
+  readonly script: string;
+  /** Its `compatibility_date`. */
+  readonly compatibilityDate: string;
+  /** Its `compatibility_flags`, such as `nodejs_compat`. */
+  readonly compatibilityFlags?: readonly string[] | undefined;
+  /** Its Durable Objects: each binding's name, and the class the bundle exports for it, as `{ GROUP: "GroupDO" }`. Each is SQLite-backed. */
+  readonly durableObjects?: Readonly<Record<string, string>> | undefined;
+  /** Its R2 buckets, by their bindings' names. */
+  readonly r2Buckets?: readonly string[] | undefined;
+  /** The names of the secrets it's given, each a secp256k1 private key as 64 hex digits (32 random bytes, so good for any key a host signs or MACs with): made when the sandbox first starts it, and kept with the sandbox's state, so a restart keeps the host's identity. */
+  readonly secrets?: readonly string[] | undefined;
+}
+
+export interface WorkerHostOptions {
+  readonly worker: GroupHostWorker;
+  /** Its variables. */
+  readonly vars: Readonly<Record<string, string>>;
+  /** The port it answers on at `127.0.0.1`, where its console reaches it. A free one when left out. */
+  readonly port?: number | undefined;
+  /** Where its storage and secrets are kept. In memory, and new each start, when left out. */
+  readonly dir?: string | undefined;
+}
+
+/** The host as the sandbox runs it. */
+export interface StartedHost {
+  /** Where it answers on this machine, for its console. */
+  readonly origin: string;
+  fetch(request: Request): Promise<Response>;
+  upgrade(url: string): Promise<WebSocket | WorkerWebSocket>;
+  dispose(): Promise<void>;
+}
+
+const secretsSchema = v.record(v.string(), v.string());
+
+/** The secrets `names`, from `file` if it has them, made and written there if not. */
+const secretsFor = async (
+  names: readonly string[],
+  file: string | undefined
+): Promise<Record<string, string>> => {
+  const kept =
+    file !== undefined && existsSync(file)
+      ? v.parse(secretsSchema, JSON.parse(await readFile(file, "utf8")))
+      : {};
+  const missing = names.filter((name) => kept[name] === undefined);
+
+  for (const name of missing) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- a few keys, once.
+    kept[name] = await newKey();
+  }
+
+  if (file !== undefined && missing.length > 0) {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(kept, null, 2));
+  }
+
+  return Object.fromEntries(names.map((name) => [name, kept[name] ?? ""]));
+};
+
+export const startWorkerHost = async (
+  terrarium: Terrarium,
+  {
+    worker: {
+      script,
+      compatibilityDate,
+      compatibilityFlags = [],
+      durableObjects = {},
+      r2Buckets = [],
+      secrets = []
+    },
+    vars,
+    port,
+    dir
+  }: WorkerHostOptions
+): Promise<StartedHost> => {
+  const entry = resolve(script);
+
+  if (!existsSync(entry)) {
+    throw new Error(
+      `The group host's Worker isn't built: ${entry} is missing. Build it (\`wrangler deploy --dry-run --outdir <dir>\`) and name its entry module.`
+    );
+  }
+
+  // Written in Miniflare 4's shape, which Miniflare 5 still converts, as Cirrus's are.
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      scriptPath: entry,
+      // Module names are relative to this: left to the working directory, a bundle outside it gets a `../` name that workerd refuses.
+      modulesRoot: dirname(entry),
+      compatibilityDate,
+      compatibilityFlags: [...compatibilityFlags],
+      durableObjects: Object.fromEntries(
+        Object.entries(durableObjects).map(([binding, className]) => [
+          binding,
+          { className, useSQLite: true }
+        ])
+      ),
+      r2Buckets: [...r2Buckets],
+      bindings: {
+        ...vars,
+        ...(await secretsFor(
+          secrets,
+          dir === undefined ? undefined : join(dir, "secrets.json")
+        ))
+      },
+      ...(dir !== undefined && { resourcePersistencePath: dir }),
+      host: "127.0.0.1",
+      ...(port !== undefined && { port }),
+      // Everything it asks of anyone, from the sandbox, and nothing from anywhere else.
+      outboundService: outbound(terrarium, { unowned: "refuse" })
+    })
+  );
+
+  try {
+    const { origin } = await miniflare.ready;
+
+    return {
+      origin,
+      async fetch(request) {
+        return responseFromWorker(
+          await miniflare.dispatchFetch(await toWorker(request))
+        );
+      },
+      async upgrade(url) {
+        const response = await miniflare.dispatchFetch(url, {
+          headers: { upgrade: "websocket" }
+        });
+
+        if (!response.webSocket) {
+          throw new Error(
+            `${url} answered ${String(response.status)}, not a WebSocket.`
+          );
+        }
+
+        response.webSocket.accept();
+
+        return response.webSocket;
+      },
+      async dispose() {
+        await miniflare.dispose();
+      }
+    };
+  } catch (error) {
+    await miniflare.dispose();
+    throw error;
+  }
+};

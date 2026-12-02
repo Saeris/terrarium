@@ -18,6 +18,7 @@ import {
   startGroupHost,
   type GroupHostEngine
 } from "./engines/group-host";
+import type { GroupHostWorker } from "./engines/group-host-worker";
 import {
   admit as admitToGroup,
   confirm,
@@ -241,23 +242,36 @@ export interface TerrariumOptions {
   readonly groupHost?: GroupHostConfig | undefined;
 }
 
-/**
- * How to start the sandbox's group host. Bluesky's reference host (`bluesky-social/group-host`) is a Rust server Terrarium can't ship, so the command is yours, built as the README says; Terrarium gives it its configuration, a proxy into the sandbox, and a place in it at `https://groups.terrarium.test`.
- */
-export interface GroupHostConfig {
-  /** Which group host: `"reference"`, Bluesky's, is the only one so far. */
-  readonly engine?: "reference" | undefined;
-  /** The command that starts it, and its arguments, such as `["wsl", "-e", "/home/me/group-host/target/release/terrarium-group-host"]`. */
-  readonly command: readonly string[];
+/** What every group host takes: its console, and the ports it and its console answer on. */
+interface GroupHostBase {
   /** The command that starts its console (`["node", "<group-host>/web/build"]`), where a member approves an app's sign-in as a group, at `https://groups.internal`. Without it, apps can't sign in as a group. */
   readonly console?: readonly string[] | undefined;
-  /** The port the host listens on. A free one when left out. */
+  /** The port the host listens on, at `127.0.0.1`. A free one when left out. */
   readonly port?: number | undefined;
   /** The port its console listens on. A free one when left out. */
   readonly consolePort?: number | undefined;
-  /** The port of the proxy that hands the host's requests to the sandbox, on this machine (on the WSL network's address when the host runs in WSL). A free one when left out. */
-  readonly proxyPort?: number | undefined;
 }
+
+/**
+ * How to start the sandbox's group host, at `https://groups.terrarium.test`: a command, or a Worker. Terrarium gives it its configuration, named as Bluesky's reference host names it, a way into the sandbox and nowhere else, and its groups' handles under `groups.test`.
+ *
+ * A command, such as the reference host (`bluesky-social/group-host`), a Rust server Terrarium can't ship, so it's yours, built as the README says, and sends its requests through a proxy Terrarium starts. A Worker is its bundle and bindings, run under Miniflare as each Cirrus account is.
+ */
+export type GroupHostConfig =
+  | (GroupHostBase & {
+      /** Which group host: `"reference"`, Bluesky's. */
+      readonly engine?: "reference" | undefined;
+      /** The command that starts it, and its arguments, such as `["wsl", "-e", "/home/me/group-host/target/release/terrarium-group-host"]`. */
+      readonly command: readonly string[];
+      readonly worker?: undefined;
+      /** The port of the proxy that hands the host's requests to the sandbox, on this machine (on the WSL network's address when the host runs in WSL). A free one when left out. */
+      readonly proxyPort?: number | undefined;
+    })
+  | (GroupHostBase & {
+      /** The host as a Worker: its built bundle and the bindings it needs. */
+      readonly worker: GroupHostWorker;
+      readonly command?: undefined;
+    });
 
 export interface NewGroup {
   /** Short name for the group: `club` makes `club.groups.test`. Lowercase letters, digits and dashes. */
@@ -1018,7 +1032,7 @@ export const createTerrarium = async ({
   const needGroupHost = (): void => {
     if (!groupEngine) {
       throw new Error(
-        "This sandbox has no group host: start it with `groupHost: { command }`."
+        "This sandbox has no group host: start it with `groupHost: { command }` or `groupHost: { worker }`."
       );
     }
   };
@@ -1027,11 +1041,7 @@ export const createTerrarium = async ({
   const startGroups = async (config: GroupHostConfig): Promise<void> => {
     // oxlint-disable-next-line eslint/no-use-before-define -- the group host's proxy answers from the sandbox, which starts it only once it exists.
     const started = await startGroupHost(terrarium, {
-      command: config.command,
-      console: config.console,
-      port: config.port,
-      consolePort: config.consolePort,
-      proxyPort: config.proxyPort,
+      ...config,
       dir: dir === undefined ? undefined : resolve(dir, "groups")
     });
     const engine: Engine = {

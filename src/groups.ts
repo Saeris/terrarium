@@ -35,6 +35,7 @@ export interface GroupRole {
 /** How someone gets in: `open` lets anyone in who asks, `approval` has them wait for a member who may admit them, and `invite` takes only those invited. */
 export type JoinPolicy = "open" | "approval" | "invite";
 
+/** A group host, as the calls below reach it: for the sandbox's own, `{ fetch: terrarium.fetch, host: "https://groups.terrarium.test", did: "did:web:groups.terrarium.test" }`, or a host of your own wherever you mounted it. */
 export interface GroupHostClient {
   /** Any request to the sandbox. */
   readonly fetch: (request: Request) => Promise<Response>;
@@ -158,7 +159,7 @@ const prover = (
 };
 
 /** A write as the group in one of its spaces, as `com.atproto.space.applyWrites` takes it. */
-interface SpaceWrite {
+export interface SpaceWrite {
   readonly action: "create" | "update" | "delete";
   readonly collection: string;
   readonly rkey: string;
@@ -166,9 +167,13 @@ interface SpaceWrite {
 }
 
 /**
- * Write in `space` as the group, as `person` may: a group token from the host's `getGroupAuth`, bound to a DPoP key of its own, as the host's own console writes. The token's scope is what `person`'s roles let them write there, and the host checks each write against those roles again.
+ * Write in `space` as the group, as `person` may: a group token from the host's `getGroupAuth`, bound to a DPoP key of its own, as the host's own console writes. The token's scope is what `person`'s roles let them write there, and the host checks each write against those roles again. Throws with the host's answer when it refuses.
+ *
+ *     await writeAsGroup(client, alice, club.did, membersSpace(club.did), [
+ *       { action: "delete", collection: "org.atgrp.membership", rkey: bob.did }
+ *     ]);
  */
-const writeAsGroup = async (
+export const writeAsGroup = async (
   client: GroupHostClient,
   person: Person,
   group: string,
