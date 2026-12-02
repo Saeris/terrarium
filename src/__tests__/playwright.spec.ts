@@ -25,6 +25,30 @@ const REFERENCE_BUILT = existsSync(
   fileURLToPath(new URL("../../dist/reference-child.mjs", import.meta.url))
 );
 
+/** A context whose sign-in page draws itself late, as a browser does under a full test suite's load: React schedules its first render through a MessageChannel, and each of its messages waits 300ms here. */
+const drawingLate = async (
+  browser: Browser,
+  terrarium: Terrarium
+): Promise<BrowserContext> => {
+  const late = await browser.newContext();
+
+  await route(late, terrarium);
+  await late.addInitScript({
+    content: `if (location.pathname === "/oauth/authorize") {
+      const Real = MessageChannel;
+      window.MessageChannel = class {
+        constructor() {
+          const real = new Real();
+          this.port1 = real.port1;
+          this.port2 = { postMessage: (message) => { setTimeout(() => { real.port2.postMessage(message); }, 300); } };
+        }
+      };
+    }`
+  });
+
+  return late;
+};
+
 describe("terrarium inside a Playwright browser", () => {
   let terrarium: Terrarium;
   let alice: Account;
@@ -607,6 +631,46 @@ describe("terrarium inside a Playwright browser", () => {
           "bob.reference.test's PDS refused the sign-in: Wrong identifier or password"
         );
         await fresh.close();
+      }, 60_000);
+
+      // Its page has neither its form nor its refusal at its load event: it draws them afterwards, and a test on a busy machine reached it before it had.
+      it("waits for its page to draw itself before reading it", async () => {
+        const late = await drawingLate(browser, terrarium);
+
+        try {
+          const page = await late.newPage();
+
+          await page.goto(`${referenceApp}/sign-in`);
+          await signIn(page, bob);
+
+          await expect(page.locator("body").innerText()).resolves.toBe(
+            `Signed in as ${bob.did}`
+          );
+        } finally {
+          await late.close();
+        }
+      }, 60_000);
+
+      // A request it won't take is drawn as a page with no form, and is said to be refused with what that page says, not waited out.
+      it("says what it said when it refused the authorization itself, once it has drawn the refusal", async () => {
+        const late = await drawingLate(browser, terrarium);
+
+        try {
+          const page = await late.newPage();
+
+          await page.goto(
+            `${bob.endpoint}/oauth/authorize?${new URLSearchParams({
+              client_id: `${referenceApp}/client-metadata.json`,
+              request_uri: "urn:ietf:params:oauth:request_uri:req-none"
+            }).toString()}`
+          );
+
+          await expect(signIn(page, bob)).rejects.toThrow(
+            /^bob\.reference\.test's PDS refused the authorization: \S/u
+          );
+        } finally {
+          await late.close();
+        }
       }, 60_000);
     });
   });
