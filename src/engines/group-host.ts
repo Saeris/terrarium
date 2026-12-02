@@ -383,8 +383,7 @@ export const startGroupHost = async (
       runtimes.push(origin);
     }
   } catch (error) {
-    await web?.stop();
-    await host.dispose();
+    await Promise.all([web?.stop(), host.dispose()]);
     throw error;
   }
 
@@ -408,8 +407,8 @@ export const startGroupHost = async (
     },
     upgrade: async (url) => host.upgrade(url),
     async dispose() {
-      await web?.stop();
-      await host.dispose();
+      // Together: the console waits out its five seconds before a signal, and the host shouldn't wait behind it.
+      await Promise.all([web?.stop(), host.dispose()]);
     }
   };
 };
