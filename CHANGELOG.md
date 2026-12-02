@@ -11,6 +11,13 @@
 
 
 
+
+## 0.8.1
+<sub>2026-12-02</sub>
+
+- [#28](https://github.com/Saeris/terrarium/pull/28)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  `signIn`, and `signInAsGroup` through it, wait for the reference PDS's sign-in page to draw itself before reading it. That page has no form at its load event and draws one afterwards, so a browser slow to draw, as under a full test suite's load, was reported as having "refused the authorization". A real refusal is still reported as soon as the page shows it, and no timeout changed.
+
 ## 0.8.0
 <sub>2026-12-02</sub>
 
