@@ -20,6 +20,8 @@ import { WebSocket, WebSocketServer } from "ws";
 import { chromeFlags } from "../browser";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
+import { sandboxPorts, type SandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * A hackathon on a LAN: one machine runs the sandbox, and everyone else develops against it from their own laptops. Their browsers reach PDS sign-in pages through the sandbox's proxy, trusting only the authority Terrarium made; their apps' dev servers reach the sandbox by its LAN address; and their apps, running on their own laptops, are put inside the sandbox so every PDS can reach them, as OAuth sign-ins, managing apps and syncers need.
@@ -116,7 +118,10 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
   let server: Server;
   let alice: Account;
   let bob: Account;
+  let ports: SandboxPorts["ports"];
   let control: string;
+  /** The browsers' proxy, at the sandbox's LAN address. */
+  let proxy: string;
   /** A team's app, running on "their laptop": here, a port on this machine. */
   let app: HttpServer;
   let appUrl: string;
@@ -168,14 +173,13 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     }
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-lan-"));
+    const chosen = await sandboxPorts();
+
+    ({ ports } = chosen);
     // Every address this machine has, as a sandbox for a room full of laptops would.
-    server = await startServer({
-      dir,
-      host: "0.0.0.0",
-      port: 24_580,
-      ports: { plc: 24_582, jetstream: 24_584, pds: 24_600, proxy: 24_586 }
-    });
-    control = `http://${lanAddress ?? ""}:24580`;
+    server = await startServer({ dir, host: "0.0.0.0", ...chosen });
+    control = `http://${lanAddress ?? ""}:${String(chosen.port)}`;
+    proxy = `http://${lanAddress ?? ""}:${String(ports.proxy)}`;
     alice = await server.terrarium.createAccount({ name: "alice" });
     bob = await server.terrarium.createAccount({
       name: "bob",
@@ -203,10 +207,9 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     });
     await server.close();
     await rm(dir, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("lets a browser reach an account's PDS through its proxy, trusting only the authority it made", async () => {
-    const proxy = `http://${lanAddress ?? ""}:24586`;
     const described = await viaProxy(
       proxy,
       server.proxy.ca,
@@ -231,7 +234,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
   // Every browser accepts compression. The reference PDS's sign-in page, shown as the bytes it was compressed to, is no sign-in page.
   it("shows a browser what the reference PDS answers, though the browser accepts compression", async () => {
     const metadata = await viaProxy(
-      `http://${lanAddress ?? ""}:24586`,
+      proxy,
       server.proxy.ca,
       `${bob.endpoint}/.well-known/oauth-authorization-server`,
       { "accept-encoding": "gzip, deflate, br, zstd" }
@@ -242,8 +245,6 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
   });
 
   it("is trusted by a Chrome started as `terrarium browser` starts it, with nothing installed", async () => {
-    const proxy = `http://${lanAddress ?? ""}:24586`;
-
     await expect(
       visit(chromeFlags(proxy, server.proxy.spki))
     ).resolves.toMatchObject({ did: expect.stringMatching(/^did:/u) });
@@ -259,7 +260,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
       spki: string[];
     };
 
-    expect(answer.port).toBe(24_586);
+    expect(answer.port).toBe(ports.proxy);
     expect(answer.spki).toHaveLength(2);
   });
 
@@ -274,10 +275,12 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     };
 
     expect(health.local).toEqual({
-      plc: `http://${lanAddress ?? ""}:24582`,
-      jetstream: `ws://${lanAddress ?? ""}:24584/subscribe`
+      plc: `http://${lanAddress ?? ""}:${String(ports.plc)}`,
+      jetstream: `ws://${lanAddress ?? ""}:${String(ports.jetstream)}/subscribe`
     });
-    expect(account.local).toBe(`http://${lanAddress ?? ""}:24600`);
+    expect(account.local).toBe(
+      `http://${lanAddress ?? ""}:${String(ports.pds)}`
+    );
 
     // And her PDS answers there, as `curl` from that laptop would find it.
     const described = await fetch(
@@ -308,10 +311,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
         resolve(typeof address === "object" && address ? address.port : 0);
       });
     });
-    const socket = await tunnel(
-      `http://${lanAddress ?? ""}:24586`,
-      `127.0.0.1:${String(port)}`
-    );
+    const socket = await tunnel(proxy, `127.0.0.1:${String(port)}`);
     const echoed = await new Promise<string>((resolve) => {
       socket.once("data", (data: Buffer) => resolve(data.toString("utf8")));
       socket.write("not TLS at all");
@@ -323,10 +323,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
   });
 
   it("carries Jetstream to a browser at Bluesky's own address", async () => {
-    const socket = await tunnel(
-      `http://${lanAddress ?? ""}:24586`,
-      `${JETSTREAM}:443`
-    );
+    const socket = await tunnel(proxy, `${JETSTREAM}:443`);
     const heard = new Promise<string>((resolve, reject) => {
       const subscriber = new WebSocket(
         `wss://${JETSTREAM}/subscribe?wantedDids=${alice.did}`,
@@ -370,7 +367,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     );
     // As a browser on the proxy follows a redirect back to the app.
     const fromBrowser = await viaProxy(
-      `http://${lanAddress ?? ""}:24586`,
+      proxy,
       server.proxy.ca,
       "https://team.internal/callback?code=abc"
     );
@@ -409,10 +406,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
 
     await server.apps.add({ host: "hmr.internal", url: await listen(hmr) });
 
-    const socket = await tunnel(
-      `http://${lanAddress ?? ""}:24586`,
-      "hmr.internal:443"
-    );
+    const socket = await tunnel(proxy, "hmr.internal:443");
     const echoed = await new Promise<string>((resolve, reject) => {
       const client = new WebSocket("wss://hmr.internal/hmr?token=abc", {
         createConnection: () =>

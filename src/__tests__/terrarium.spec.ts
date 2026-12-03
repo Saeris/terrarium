@@ -5,6 +5,7 @@ import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { kemKeyFrom } from "../keys";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * What an agent or a test needs from the sandbox: make an account when it wants one, fill it with records, and find it all again after a restart. Each account has to be a real identity, resolvable the way any client resolves one, or tests against it prove nothing about the network.
@@ -61,12 +62,12 @@ describe("the sandbox", () => {
     dir = await mkdtemp(join(tmpdir(), "terrarium-"));
     terrarium = await createTerrarium({ dir });
     alice = await terrarium.createAccount({ name: "alice" });
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await terrarium.dispose();
     await rm(dir, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("makes an account that resolves like any other: its did:plc names its handle and its own PDS", async () => {
     const document = await (

@@ -22,6 +22,8 @@ import {
   type EngineName,
   type Terrarium
 } from "../terrarium";
+import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * A space type is declared in a lexicon its domain publishes, and a PDS looks the declaration up when an app asks for that type: for the title its consent screen shows, and for the collections it grants a scope that names none. The reference PDS won't grant a scope naming a type at all without it. So an app built on spaces can only ask for its real scopes in the sandbox if the sandbox publishes its lexicons as the network does: a `_lexicon` TXT record naming a DID, and the lexicon in that DID's repo.
@@ -111,7 +113,7 @@ describe("lexicons published in the sandbox", () => {
   afterAll(async () => {
     await browser.close();
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("publishes a lexicon typed by a library's interface, with no cast", async () => {
     const hall: LibraryLexicon = {
@@ -248,10 +250,7 @@ describe("publishing lexicons from the command line", () => {
     }
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-lexicons-"));
-    server = await startServer({
-      port: 26_500,
-      ports: { plc: 26_510, jetstream: 26_520, pds: 26_600 }
-    });
+    server = await startServer(await sandboxPorts());
     await server.terrarium.createAccount({ name: "rooms" });
     await mkdir(join(dir, "dev", "terrarium", "test"), { recursive: true });
     await writeFile(
@@ -260,42 +259,47 @@ describe("publishing lexicons from the command line", () => {
     );
     // Not a lexicon, and not read as one.
     await writeFile(join(dir, "README.md"), "# Lexicons");
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await server.close();
     await rm(dir, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
-  it("publishes every lexicon in a directory, through the control API", async () => {
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      CLI,
-      "lexicons",
-      "rooms",
-      dir,
-      "--url",
-      server.url
-    ]);
-    const rooms = server.terrarium.account("rooms");
+  it(
+    "publishes every lexicon in a directory, through the control API",
+    async () => {
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        CLI,
+        "lexicons",
+        "rooms",
+        dir,
+        "--url",
+        server.url
+      ]);
+      const rooms = server.terrarium.account("rooms");
 
-    expect(JSON.parse(stdout)).toEqual([
-      {
-        uri: `at://${rooms?.did ?? ""}/com.atproto.lexicon.schema/${ROOM}`,
-        cid: expect.any(String)
-      }
-    ]);
-    await expect(
-      (
-        await server.terrarium.fetch(
-          new Request(
-            "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT"
+      expect(JSON.parse(stdout)).toEqual([
+        {
+          uri: `at://${rooms?.did ?? ""}/com.atproto.lexicon.schema/${ROOM}`,
+          cid: expect.any(String)
+        }
+      ]);
+      await expect(
+        (
+          await server.terrarium.fetch(
+            new Request(
+              "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT"
+            )
           )
-        )
-      ).json()
-    ).resolves.toMatchObject({
-      Answer: [{ data: `"did=${rooms?.did ?? ""}"` }]
-    });
-  });
+        ).json()
+      ).resolves.toMatchObject({
+        Answer: [{ data: `"did=${rooms?.did ?? ""}"` }]
+      });
+      // It runs the CLI, a process of its own: up to six seconds to start with two suites running, past a test's default five.
+    },
+    PROCESS_HOOK_MS
+  );
 
   it("refuses what isn't a lexicon, saying why", async () => {
     const refused = await fetch(`${server.url}/accounts/rooms/lexicons`, {

@@ -684,6 +684,8 @@ vp test              # run Vitest
 yarn bumpy add       # create a bump file for your PR
 ```
 
+The tests take their ports and directories from the machine as they run, so the suite can run more than once at a time on one machine: from two worktrees, two coding agents on different branches, or beside a watcher. A test that needs ports gets them from `freePorts` or `sandboxPorts` in `src/__tests__/ports.ts`, never by number.
+
 ## 📣 Acknowledgements
 
 - [Cirrus](https://github.com/ascorbic/cirrus) by Matt Kane, the PDS every account runs on.

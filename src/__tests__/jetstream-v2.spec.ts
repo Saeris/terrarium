@@ -14,6 +14,8 @@ import {
   type SocketLike,
   type Terrarium
 } from "../terrarium";
+import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Bluesky's Jetstream has a second stream, `network.bsky.jetstream.subscribeEvents`, which `@bsky/jetstream` reads. An app moving to it has to find the sandbox speaking it as Bluesky's does: the lexicon's frames, a `seq` to resume from inclusively, its filters, and its refusals, which are what tell a client its cursor is too old or its query is v1's. Every way into the sandbox has to carry it, as each carries `/subscribe`.
@@ -96,12 +98,12 @@ const settle = async (): Promise<void> =>
     setTimeout(resolve, 300);
   });
 
-/** The names of the notices a client asking from `cursor` is sent first. */
+/** The names of the notices a client asking from `cursor` is sent first. It asks for an account with no events, since the notice doesn't depend on which: otherwise every event since the cursor, all 10,000 of a full history, is replayed into frames only to be thrown away. */
 const notices = (jetstream: Jetstream, cursor: number): string[] => {
   const sent: string[] = [];
   const connection = subscribeEvents(
     jetstream,
-    new URL(`${V2}?cursor=${String(cursor)}`),
+    new URL(`${V2}?cursor=${String(cursor)}&dids=did:plc:nobody`),
     {
       send(frame) {
         sent.push(frame);
@@ -166,11 +168,11 @@ describe("jetstream's v2 stream", () => {
     terrarium = await createTerrarium();
     alice = await terrarium.createAccount({ name: "alice" });
     bob = await terrarium.createAccount({ name: "bob" });
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("frames each event as the lexicon says, with the seq a client resumes from, and nothing of v1's shape", async () => {
     const feed = await subscribe(`dids=${alice.did}`);
@@ -299,6 +301,7 @@ describe("jetstream's v2 stream", () => {
   });
 
   // A Jetstream started again from its file, after keeping more than it keeps, has dropped what came before its oldest event. A client asking from a moment before that has missed something, however recently the sandbox started, and has to be told so to catch up some other way.
+  // Writing, reading and trimming 10,001 events is real work on this thread, so the limit is its own: 0.1–0.5 s measured with two suites at once, but past Vitest's five seconds once with the machine busier still. Twenty seconds is four times that.
   it("says a time from shortly before its oldest event is outdated, once it has dropped some before a restart", async () => {
     const dir = await mkdtemp(join(tmpdir(), "terrarium-jetstream-trimmed-"));
 
@@ -334,7 +337,7 @@ describe("jetstream's v2 stream", () => {
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 5 });
     }
-  });
+  }, 20_000);
 
   it("says first when a seq hasn't happened yet, then carries on live", async () => {
     const feed = await subscribe(`dids=${alice.did}&cursor=${String(1e14)}`);
@@ -459,10 +462,7 @@ describe("jetstream's v2 stream", () => {
   });
 
   it("is at Bluesky's address for a process pointed at a running sandbox, refusals and all", async () => {
-    const server = await startServer({
-      port: 27_700,
-      ports: { plc: 27_710, jetstream: 27_720, pds: 27_800 }
-    });
+    const server = await startServer(await sandboxPorts());
     const interception = await intercept({
       control: server.url,
       unowned: "network"

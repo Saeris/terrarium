@@ -2,6 +2,7 @@ import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { mount, outbound } from "../miniflare";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Apps on Cloudflare Workers make their requests from `workerd`, out of reach of anything that patches Node's `fetch`. With `outbound` as its network, a Worker resolves identities and reads PDSes at their real addresses and gets the sandbox, exactly as code under Mock Service Worker does. Mounted, the same Worker is reachable from inside the sandbox, which is what an OAuth sign-in needs: the PDS fetches the app's client metadata and the browser comes back to its callback.
@@ -106,12 +107,12 @@ describe("terrarium as a Worker's network", () => {
       })
     );
     await app.ready;
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await app.dispose();
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("resolves and reads from inside workerd, at the addresses the network uses", async () => {
     const response = await app.dispatchFetch(

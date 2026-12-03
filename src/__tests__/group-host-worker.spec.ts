@@ -24,6 +24,7 @@ import {
   type GroupHostConfig,
   type Terrarium
 } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * A group host that's a Worker, as Terrarium runs one: from its bundle and bindings, under Miniflare. A Worker standing in for a real host (`fixtures/group-host`) says what it was given, so what Terrarium promises any Worker host is held here, where CI runs, and not only where a real one is built (`groups.spec.ts`, with `TERRARIUM_GROUP_WORKER`).
@@ -62,7 +63,7 @@ describe("a group host that's a Worker", () => {
   afterAll(async () => {
     await terrarium?.dispose();
     await rm(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
+  }, PROCESS_HOOK_MS);
 
   // A host learns where it is, and where its groups' handles and its console are, from the reference host's settings: a Worker has no other way to.
   it("is given the reference host's settings, and its secrets as private keys", async () => {
@@ -138,7 +139,7 @@ describe("a group host that's a Worker, given variables of its own", () => {
 
   afterAll(async () => {
     await terrarium?.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("has them, over the sandbox's choices for it", async () => {
     terrarium = await createTerrarium({
@@ -204,7 +205,7 @@ describe("admitting someone on a group host", () => {
 
   afterAll(async () => {
     await terrarium?.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it.each([
     { refusing: "as Bluesky's reference host does", host: "reference" },
@@ -273,7 +274,7 @@ describe("several group hosts in one sandbox", () => {
   afterAll(async () => {
     await terrarium?.dispose();
     await rm(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("tells each host its own address, handle domain and console, by its name", async () => {
     const told = await Promise.all(
@@ -681,7 +682,7 @@ describe("a group moving between two hosts", () => {
 
   afterAll(async () => {
     await terrarium?.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("carries the group's events from the host its DID document names, and never the old host's after the move", async () => {
     // Made on its first host.

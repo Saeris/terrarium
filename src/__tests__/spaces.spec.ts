@@ -18,6 +18,7 @@ import {
   type EngineName,
   type Terrarium
 } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Atmosphere spaces are why people reach for a sandbox now: permissioned data that no relay carries, between a space's host, its members' PDSes and the apps that sync it. Terrarium's accounts have to host spaces as a real PDS does, so an app built against the sandbox works against the network. Cirrus's own black-box conformance suite is the judge, run against an account's PDS at its real address, with every party the protocol calls back (syncers, managing apps, foreign identities) living inside the sandbox as an app would.
@@ -148,7 +149,7 @@ describe.each<EngineName>(["cirrus", "reference"])(
 
     afterAll(async () => {
       await terrarium.dispose();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("passes every check the spaces beta asks of a PDS, but where the implementation itself differs", () => {
       const failed = report.results.filter(

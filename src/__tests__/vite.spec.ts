@@ -7,6 +7,8 @@ import { loadConfig, provision, type TerrariumConfig } from "../config";
 import { isRunning, startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
 import { terrarium } from "../vite";
+import { freePorts, sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * The Vite plugin is where an app says what sandbox it needs. `vite dev` must bring it up with the accounts and records named, reachable from the dev server's own process at the network's addresses, as the app's server code will look for them. The records are written every time, so the config stays what's there. A restart (an edited config) must not take the sandbox down under the new server, a sandbox someone else started must outlive the dev server, and Vitest's own server is left alone, since tests make their own sandboxes. The CLI reads the same options from the config file.
@@ -69,14 +71,16 @@ describe("the Vite plugin", () => {
   });
 
   describe("in vite dev", () => {
-    const url = "http://127.0.0.1:27000";
+    let url: string;
     let server: ViteDevServer;
 
     beforeAll(async () => {
+      const ports = await sandboxPorts();
+
+      url = `http://127.0.0.1:${String(ports.port)}`;
       server = await develop(root, {
         dir: "state",
-        port: 27_000,
-        ports: { plc: 27_010, jetstream: 27_020, pds: 27_100 },
+        ...ports,
         accounts: {
           venue: {
             handle: "venue.example.com",
@@ -99,11 +103,11 @@ describe("the Vite plugin", () => {
           }
         }
       });
-    }, 60_000);
+    }, PROCESS_HOOK_MS);
 
     afterAll(async () => {
       await server.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("brings the sandbox up with the config's accounts and records, at the addresses the dev server's code looks them up by", async () => {
       const venue = await accountAt(url, "venue");
@@ -162,21 +166,23 @@ describe("the Vite plugin", () => {
 
   describe("with a sandbox already running", () => {
     let running: Server;
+    /** The running sandbox's control API's port. */
+    let port: number;
 
     beforeAll(async () => {
-      running = await startServer({
-        port: 27_200,
-        ports: { plc: 27_210, jetstream: 27_220, pds: 27_300 }
-      });
-    }, 60_000);
+      const ports = await sandboxPorts();
+
+      ({ port } = ports);
+      running = await startServer(ports);
+    }, PROCESS_HOOK_MS);
 
     afterAll(async () => {
       await running.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("gives it the config's accounts, and leaves it running for whatever else uses it", async () => {
       const server = await develop(root, {
-        port: 27_200,
+        port,
         accounts: { alice: {} }
       });
 
@@ -193,16 +199,20 @@ describe("the Vite plugin", () => {
         "<!doctype html><title>Inside the sandbox</title>"
       );
 
+      const devPort = await freePorts();
       const server = await develop(
         root,
-        { port: 27_200, app: "web.internal" },
-        { host: "127.0.0.1", port: 27_250, strictPort: true }
+        { port, app: "web.internal" },
+        { host: "127.0.0.1", port: devPort, strictPort: true }
       );
 
       await server.listen();
       await vi.waitFor(() => {
         expect(running.apps.list()).toEqual([
-          { host: "web.internal", url: "http://127.0.0.1:27250" }
+          {
+            host: "web.internal",
+            url: `http://127.0.0.1:${String(devPort)}`
+          }
         ]);
       });
 
@@ -221,7 +231,7 @@ describe("the Vite plugin", () => {
 
     it("says so when a dev server in middleware mode, which has no address of its own, is asked to go inside it", async () => {
       await expect(
-        develop(root, { port: 27_200, app: "web.internal" })
+        develop(root, { port, app: "web.internal" })
       ).rejects.toThrow(
         /in middleware mode, where it has no address of its own/u
       );
@@ -229,21 +239,19 @@ describe("the Vite plugin", () => {
   });
 
   it("leaves Vitest's own server alone", async () => {
+    const ports = await sandboxPorts();
     const server = await createServer({
       configFile: false,
       root,
       logLevel: "silent",
       server: { middlewareMode: true },
-      plugins: [
-        terrarium({
-          port: 27_400,
-          ports: { plc: 27_410, jetstream: 27_420, pds: 27_450 }
-        })
-      ]
+      plugins: [terrarium(ports)]
     });
 
     try {
-      await expect(isRunning("http://127.0.0.1:27400")).resolves.toBe(false);
+      await expect(
+        isRunning(`http://127.0.0.1:${String(ports.port)}`)
+      ).resolves.toBe(false);
     } finally {
       await server.close();
     }
@@ -254,17 +262,14 @@ describe("the config's accounts", () => {
   let server: Server;
 
   beforeAll(async () => {
-    server = await startServer({
-      port: 27_500,
-      ports: { plc: 27_510, jetstream: 27_520, pds: 27_600 }
-    });
+    server = await startServer(await sandboxPorts());
     // Made here, not by the tests' first `provision`: starting her PDS can take seconds on a loaded machine, and isn't what they check.
     await server.terrarium.createAccount({ name: "alice" });
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await server.close();
-  });
+  }, PROCESS_HOOK_MS);
 
   const notes = async (): Promise<string[]> => {
     const alice = server.terrarium.account("alice");

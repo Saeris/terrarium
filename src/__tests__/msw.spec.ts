@@ -9,6 +9,7 @@ import { setupServer } from "msw/node";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { handlers } from "../msw";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Terrarium is meant to be invisible to the code under test, as Mock Service Worker is: an app keeps resolving DIDs at `plc.directory`, reading the PDS its DID document names, signing in with a password, and following Bluesky's Jetstream, and every one of those requests is answered by the sandbox. Nothing here is configured to point at Terrarium: the resolvers are atcute's defaults, and the rest is plain `fetch` and `WebSocket`.
@@ -82,12 +83,12 @@ describe("terrarium behind Mock Service Worker", () => {
       )
     );
     server.listen({ onUnhandledFrame: "error" });
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     server.close();
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("resolves an account's DID at plc.directory, as any resolver does", async () => {
     const document = await new CompositeDidDocumentResolver({

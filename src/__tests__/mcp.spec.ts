@@ -8,6 +8,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
+import { freePorts, sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * `terrarium mcp` is how a coding agent finds out why something failed in the sandbox, and drives it, without writing code or reading logs. What matters is what a model sees: tools it can tell apart and allow by their annotations, answers short enough to read whole, a refusal findable from a summary and explained by one event in full, a plain way forward when no sandbox is running, and never a secret, since tool output lands in transcripts. So every test here talks to the built CLI over stdio, as an agent's client launches it, against a real sandbox.
@@ -99,21 +101,17 @@ describe("terrarium mcp", () => {
     }
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-mcp-"));
-    server = await startServer({
-      dir,
-      port: 28_000,
-      ports: { plc: 28_010, jetstream: 28_020, pds: 28_100 }
-    });
+    server = await startServer({ dir, ...(await sandboxPorts()) });
     await server.terrarium.createAccount({ name: "alice" });
     bob = await server.terrarium.createAccount({ name: "bob" });
     client = await connect(server.url);
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await client?.close();
     await server?.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
+  }, PROCESS_HOOK_MS);
 
   // A client allows read-only tools without asking, so exactly the tools that change nothing may say so, and the one that can replace records must say it's destructive.
   it("lists its tools, reads first, each described and annotated for what it does", async () => {
@@ -326,16 +324,18 @@ describe("terrarium mcp", () => {
 });
 
 describe("terrarium mcp without a sandbox", () => {
-  const nowhere = "http://127.0.0.1:28999";
+  /** A port nothing listens on. */
+  let nowhere: string;
   let client: Client;
 
   beforeAll(async () => {
+    nowhere = `http://127.0.0.1:${String(await freePorts())}`;
     client = await connect(nowhere);
-  });
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await client?.close();
-  });
+  }, PROCESS_HOOK_MS);
 
   // Every tool, not just status: an agent may call any of them first.
   it("says plainly from every tool that no sandbox is running, and how to start one", async () => {

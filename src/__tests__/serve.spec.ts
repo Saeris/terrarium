@@ -1,6 +1,7 @@
 import { connect, type Socket } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { serve, type Listening } from "../serve";
+import { freePorts } from "./ports";
 
 /**
  * The reference PDS, and any process `@saeris/terrarium/register` points at the sandbox, sends each request for the sandbox to its control API, over a connection it keeps open between requests. If the sandbox closes that connection while a request is already waiting in it, which it does when its process is busy just as the connection's idle time runs out, the request is lost: the operating system answers a socket closed with unread data by resetting the connection, and the PDS reports `UpstreamFailure` (`ECONNRESET`) for whatever it was doing, such as creating an account. On a loaded machine that happened in 2 of 5 runs of a suite creating accounts on the reference PDS.
@@ -36,11 +37,13 @@ const answer = async (socket: Socket): Promise<string> =>
 
 describe("a connection the sandbox has answered on", () => {
   let sandbox: Listening;
+  let port: number;
 
   beforeAll(async () => {
+    port = await freePorts();
     sandbox = await serve(async () => new Response("answered"), {
       host: "127.0.0.1",
-      port: 25_700
+      port
     });
   });
 
@@ -49,7 +52,7 @@ describe("a connection the sandbox has answered on", () => {
   });
 
   it("still answers a request sent on it while the sandbox was busy past Node's keep-alive timeout", async () => {
-    const socket = connect(25_700, "127.0.0.1");
+    const socket = connect(port, "127.0.0.1");
 
     try {
       socket.write("GET /health HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");

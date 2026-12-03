@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { run } from "../run";
 import { startServer, type Server } from "../server";
+import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * `terrarium run` is how an app's dev server or test runner gets the sandbox without a second shell: the command is told where the sandbox is and preloaded to reach it at the network's own addresses. A sandbox started for the command must not outlive it, and one already running must not be taken down by it.
@@ -65,15 +67,15 @@ describe("terrarium run", () => {
 
   it("starts a sandbox for the command, which reaches it unmodified, then stops it and exits as the command did", async () => {
     const out = join(dir, "started.json");
-    const url = "http://127.0.0.1:25900";
+    const ports = await sandboxPorts();
+    const url = `http://127.0.0.1:${String(ports.port)}`;
 
     const code = await run({
       command: `node "${app}" "${out}" - 3`,
       url,
       register: REGISTER,
       dir: join(dir, "state"),
-      port: 25_900,
-      ports: { plc: 25_920, jetstream: 25_940, pds: 26_100 }
+      ...ports
     });
     const found = JSON.parse(await readFile(out, "utf8")) as Found;
 
@@ -91,19 +93,16 @@ describe("terrarium run", () => {
     let server: Server;
 
     beforeAll(async () => {
-      server = await startServer({
-        port: 25_950,
-        ports: { plc: 25_960, jetstream: 25_970, pds: 26_200 }
-      });
+      server = await startServer(await sandboxPorts());
       await server.terrarium.createAccount({ name: "alice" });
       await server.terrarium.seed("alice", [
         { collection: NOTE, record: { text: "already here" } }
       ]);
-    }, 60_000);
+    }, PROCESS_HOOK_MS);
 
     afterAll(async () => {
       await server.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("uses it, and leaves it running for whatever else uses it", async () => {
       const out = join(dir, "running.json");
