@@ -607,7 +607,27 @@ export const createTerrarium = async ({
   let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
-  const jetstream = createJetstream(dir && join(dir, "jetstream.jsonl"), note);
+  /** Where a DID's document says it is now, as the sandbox's directory holds it: its PDS's host and its handle. Nothing for a DID that isn't a `did:plc`, which only its own host can say. */
+  const identityOf = (
+    did: string
+  ): { host?: string; handle?: string } | undefined => {
+    if (!did.startsWith("did:plc:")) {
+      return undefined;
+    }
+
+    const { pds, handle } = plc.current(did) ?? {};
+
+    return {
+      ...(pds !== undefined &&
+        URL.canParse(pds) && { host: new URL(pds).host }),
+      ...(handle !== undefined && { handle })
+    };
+  };
+  const jetstream = createJetstream(
+    dir && join(dir, "jetstream.jsonl"),
+    note,
+    identityOf
+  );
   const local = listen
     ? {
         plc: `http://${host}:${String(ports.plc)}`,
@@ -642,7 +662,11 @@ export const createTerrarium = async ({
     socket.addEventListener("message", ({ data }) => {
       // An ArrayBuffer from workerd, a Buffer from `ws`.
       if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
-        jetstream.ingest(new Uint8Array(data), engine.component);
+        jetstream.ingest(
+          new Uint8Array(data),
+          engine.component,
+          new URL(endpoint).host
+        );
       }
     });
     socket.addEventListener("close", () => {

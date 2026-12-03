@@ -115,8 +115,10 @@ export interface FirehoseData {
   readonly ops?: readonly string[];
   /** How many more it had. */
   readonly more?: number;
-  /** What Jetstream did with it: passed it on to its subscribers, held it back while paused, ignored it for an ignored DID, or skipped a frame it doesn't carry. */
-  readonly jetstream: "delivered" | "held" | "ignored" | "skipped";
+  /** What Jetstream did with it: passed it on to its subscribers, held it back while paused, ignored it for an ignored DID, rejected it for coming from a host that doesn't speak for the account, as a relay would, or skipped a frame it doesn't carry. */
+  readonly jetstream: "delivered" | "held" | "ignored" | "rejected" | "skipped";
+  /** Why it was rejected, or why an `#identity` was carried without its handle. */
+  readonly reason?: string;
 }
 
 export interface JetstreamData {
@@ -1027,7 +1029,7 @@ const summaryOf = (event: TerrariumEvent): string => {
       ].join(" ");
     }
     case "firehose": {
-      const { type, seq, did, ops, more, jetstream } = event.data;
+      const { type, seq, did, ops, more, jetstream, reason } = event.data;
 
       return [
         type,
@@ -1035,7 +1037,8 @@ const summaryOf = (event: TerrariumEvent): string => {
         ...(did === undefined ? [] : [did]),
         ...(ops ?? []),
         ...(more === undefined ? [] : [`+${String(more)} more`]),
-        jetstream
+        jetstream,
+        ...(reason === undefined ? [] : [`(${reason})`])
       ].join(" ");
     }
     case "jetstream": {

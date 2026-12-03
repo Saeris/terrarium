@@ -2,8 +2,18 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as CBOR from "@atcute/cbor";
+import * as CID from "@atcute/cid";
+import {
+  deriveDidFromGenesisOp,
+  signOperation,
+  type Operation,
+  type UnsignedOperation
+} from "@atcute/did-plc";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { admit, requestJoin, type GroupHostClient } from "../groups";
+import type { JetstreamEvent } from "../jetstream";
+import { keyFrom, newKey } from "../keys";
 import {
   createTerrarium,
   type Account,
@@ -373,5 +383,179 @@ describe("several group hosts in one sandbox", () => {
     await expect(
       ask(terrarium, "https://guilds.terrarium.test/xrpc/count")
     ).resolves.toBe("1");
+  }, 120_000);
+});
+
+/**
+ * A group moved from one host to another by the standard migration flow: the host it joins makes it, deactivated, a PLC operation names that host as its PDS and the handle there, then the new host activates it and the old host deactivates it. Each host's firehose says so, in an order no one controls. A relay takes an account's events only from the host its DID document names, so a reader of Jetstream hears the new host's word last, as on the network; taking every host's, it would hear the old host switch the group off after the move. The group's DID and its operations are the test's, signed with its own rotation key; the two hosts stand in for real ones (`fixtures/group-host`, with its `Firehose`).
+ */
+describe("a group moving between two hosts", () => {
+  const hosting = {
+    ...worker,
+    durableObjects: { COUNT: "Count", FIREHOSE: "Firehose" }
+  };
+  let terrarium: Terrarium;
+  let rotationKey: string;
+  let genesis: Operation;
+  let did: string;
+  /** What Jetstream carried about the group, in order. */
+  const carried: JetstreamEvent[] = [];
+  let waiting: { count: number; resolve: () => void } | undefined;
+
+  /** Once Jetstream has carried `count` of the group's events. */
+  const carriedUntil = async (count: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (carried.length >= count) {
+        resolve();
+      } else {
+        waiting = { count, resolve };
+      }
+    });
+
+  let seq = 0;
+
+  /** Have a host send a frame on its firehose, as it would: `#identity` with a handle, or `#account`. */
+  const emit = async (
+    host: string,
+    type: "#identity" | "#account",
+    body: Readonly<Record<string, unknown>>
+  ): Promise<void> => {
+    seq += 1;
+
+    const frame = new Uint8Array([
+      ...CBOR.encode({ op: 1, t: type }),
+      ...CBOR.encode({ did, seq, time: new Date().toISOString(), ...body })
+    ]);
+    const sent = await terrarium.fetch(
+      new Request(`https://${host}.terrarium.test/xrpc/emit`, {
+        method: "POST",
+        body: frame
+      })
+    );
+
+    await expect(sent.text()).resolves.toBe("1");
+  };
+
+  /** Submit an operation for the group's DID to the sandbox's directory, signed with its rotation key. */
+  const operate = async (
+    handle: string,
+    host: string,
+    prev: string | null
+  ): Promise<Operation> => {
+    const unsigned: UnsignedOperation = {
+      type: "plc_operation",
+      prev,
+      alsoKnownAs: [`at://${handle}`],
+      rotationKeys: [await (await keyFrom(rotationKey)).exportPublicKey("did")],
+      verificationMethods: {
+        atproto: await (await keyFrom(rotationKey)).exportPublicKey("did")
+      },
+      services: {
+        atproto_pds: {
+          type: "AtprotoPersonalDataServer",
+          endpoint: `https://${host}.terrarium.test`
+        }
+      }
+    };
+    const op = await signOperation(unsigned, await keyFrom(rotationKey));
+
+    did ||= await deriveDidFromGenesisOp(op);
+
+    const accepted = await terrarium.fetch(
+      new Request(`https://plc.directory/${did}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(op)
+      })
+    );
+
+    expect(accepted.status).toBe(200);
+
+    return op;
+  };
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium({
+      groupHost: [{ worker: hosting }, { name: "guilds", worker: hosting }]
+    });
+    rotationKey = await newKey();
+    did = "";
+    genesis = await operate("club.groups.test", "groups", null);
+    terrarium.jetstream.subscribe(
+      { wantedDids: [did], wantedCollections: [] },
+      (event) => {
+        carried.push(event);
+
+        if (waiting && carried.length >= waiting.count) {
+          waiting.resolve();
+        }
+      }
+    );
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  });
+
+  it("carries the group's events from the host its DID document names, and never the old host's after the move", async () => {
+    // Made on its first host.
+    await emit("groups", "#account", { active: true });
+    await carriedUntil(1);
+
+    // The host it moves to makes it, deactivated, before the directory names that host.
+    await emit("guilds", "#account", { active: false, status: "deactivated" });
+    await emit("guilds", "#identity", { handle: "club.guilds.test" });
+    await carriedUntil(2);
+
+    await operate(
+      "club.guilds.test",
+      "guilds",
+      CID.toString(await CID.create(CID.CODEC_DCBOR, CBOR.encode(genesis)))
+    );
+
+    // The new host activates it, then the old host deactivates it.
+    await emit("guilds", "#identity", { handle: "club.guilds.test" });
+    await emit("guilds", "#account", { active: true });
+    await carriedUntil(4);
+    await emit("groups", "#account", { active: false, status: "deactivated" });
+    await emit("groups", "#identity", { handle: "club.groups.test" });
+    await carriedUntil(5);
+
+    expect(
+      carried.map((event) =>
+        event.kind === "account"
+          ? { account: event.account.active }
+          : event.kind === "identity"
+            ? { identity: event.identity.handle ?? null }
+            : event.kind
+      )
+    ).toEqual([
+      { account: true },
+      // Any host's `#identity` is passed on, as a relay passes it on, but a handle only from the host that speaks for the group.
+      { identity: null },
+      { identity: "club.guilds.test" },
+      { account: true },
+      { identity: null }
+    ]);
+
+    // Why the two `#account` events weren't carried is in the event log.
+    const rejected = (
+      await terrarium.events.list({ kinds: ["firehose"], limit: 10_000 })
+    ).flatMap((event) =>
+      event.kind === "firehose" && event.data.jetstream === "rejected"
+        ? [{ from: event.from, reason: event.data.reason }]
+        : []
+    );
+
+    expect(rejected).toEqual([
+      {
+        from: "host:guilds",
+        reason: `${did}'s DID document names groups.terrarium.test, not guilds.terrarium.test`
+      },
+      {
+        from: "host:groups",
+        reason: `${did}'s DID document names guilds.terrarium.test, not groups.terrarium.test`
+      }
+    ]);
   }, 120_000);
 });

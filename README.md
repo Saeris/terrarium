@@ -255,6 +255,8 @@ Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstrea
 
 Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes`, and `#sync` events.
 
+There's no relay between the hosts and Jetstream, but Jetstream takes an account's events only from the host that speaks for it, as Bluesky's relay does: the host its DID document names as its PDS. So when an account or group moves to another host, its events come from the new host once the directory names it, and the old host's, such as its deactivating the account it no longer holds, are rejected. Any host's `#identity` is carried, with its handle only from that host. The [event log](#the-event-log) says why a frame was rejected.
+
 It can also misbehave on purpose, as a real relay does, so you can test what your app does about it:
 
 ```bash

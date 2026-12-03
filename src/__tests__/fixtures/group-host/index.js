@@ -1,5 +1,5 @@
 /* oxlint-disable eslint/no-undef, import/no-default-export, import/no-anonymous-default-export -- a Worker's globals (fetch, URL, Response, WebSocketPair), which this linter's environment doesn't declare, and its handler, which is its module's default export */
-// A Worker that stands where a group host would and says what it was given: the address it was asked at, its settings, variables and secret, a count its Durable Object keeps, a DID document from its PLC directory, and what the network answered it. And as much of a host's joining and admitting as `admit` needs, for groups it makes up from their DIDs.
+// A Worker that stands where a group host would and says what it was given: the address it was asked at, its settings, variables and secret, a count its Durable Object keeps, a DID document from its PLC directory, and what the network answered it. And as much of a host's joining and admitting as `admit` needs, for groups it makes up from their DIDs. Given the `Firehose` Durable Object, the frames a test has it send on its firehose, as a group moving between hosts would have it send them.
 
 /** Each group's members' roles and its waiting requests, by `<group> <member>`. */
 const memberships = new Map();
@@ -45,6 +45,31 @@ const writeMembership = (group, { $type, rkey, value }) => {
   return undefined;
 };
 
+/** Its firehose, given this Durable Object: every socket open on it, sent whatever frame a test asks it to send, as the host would send it. */
+export class Firehose {
+  sockets = new Set();
+
+  async fetch(request) {
+    if (request.headers.get("upgrade") === "websocket") {
+      const { 0: client, 1: server } = new WebSocketPair();
+
+      server.accept();
+      this.sockets.add(server);
+      server.addEventListener("close", () => this.sockets.delete(server));
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    const frame = await request.arrayBuffer();
+
+    for (const socket of this.sockets) {
+      socket.send(frame);
+    }
+
+    return new Response(String(this.sockets.size));
+  }
+}
+
 export class Count {
   constructor(ctx) {
     this.ctx = ctx;
@@ -65,7 +90,16 @@ export default {
     // Each of its paths under `/xrpc/` too, which are the host's own even where the sandbox sends the rest at its address to a console.
     const path = url.pathname.replace(/^\/xrpc(?=\/)/u, "");
 
-    // Its firehose, which the sandbox follows: open, and quiet.
+    const firehose = env.FIREHOSE?.get(env.FIREHOSE.idFromName("one"));
+
+    // Its firehose, which the sandbox follows, and a frame a test has it send there. Open and quiet without the Durable Object.
+    if (
+      firehose &&
+      (request.headers.get("upgrade") === "websocket" || path === "/emit")
+    ) {
+      return firehose.fetch(request);
+    }
+
     if (request.headers.get("upgrade") === "websocket") {
       const { 0: client, 1: server } = new WebSocketPair();
 
