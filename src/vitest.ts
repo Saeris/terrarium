@@ -142,6 +142,11 @@ const evidenceIn = async (
     summary.first === undefined
       ? "The sandbox saw nothing during this test."
       : `During this test the sandbox saw ${String(summary.events)} event${summary.events === 1 ? "" : "s"} (#${String(summary.first)}–#${String(summary.last ?? summary.first)}: ${kinds}), ${String(summary.failed)} failed, ${String(stderr.length)} on stderr${shown.length > 0 ? ":" : "."}`,
+    ...(summary.dropped === undefined
+      ? []
+      : [
+          `The log no longer has this test's first ${String(summary.dropped)} events: it keeps the last 10,000.`
+        ]),
     ...shown.map(
       ({ event, times }) =>
         `${formatEvent(event)}${times > 1 ? ` (×${String(times)})` : ""}`

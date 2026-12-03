@@ -155,7 +155,7 @@ describe("a failing Vitest test's evidence", () => {
       ).toBe("passed");
       // Its refusal is in no one's evidence: it happened before any failing test began.
       expect(run.printed).not.toContain(PASSES);
-      expect(run.evidence.size).toBe(4);
+      expect(run.evidence.size).toBe(5);
     });
 
     // A test that times out on a request the sandbox never answered has no failure in the log to show: what's still in flight is the evidence.
@@ -182,6 +182,18 @@ describe("a failing Vitest test's evidence", () => {
       expect(evidence).toContain("stderr: the line that matters");
       expect(evidence).toContain("stderr: } (×3)");
       expect(evidence).toContain("…and 2 more.");
+    });
+
+    // A long run makes more events than the log keeps: evidence that has lost its start must say so, not pass what's left off as all of it.
+    it("says when the log no longer has the start of the test", () => {
+      const evidence =
+        run.evidence.get(
+          "the fixture in this process fails after more events than the log keeps"
+        ) ?? "";
+
+      expect(evidence).toMatch(
+        /^The log no longer has this test's first \d+ events: it keeps the last 10,000\.$/mu
+      );
     });
 
     it("says when another test ran at the same time, rather than passing its events off as the failing test's", () => {

@@ -8,6 +8,7 @@ import { Request as WorkerRequest } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { control } from "../control";
 import {
+  createEventLog,
   formatEvent,
   formatSummary,
   workerdLogs,
@@ -564,6 +565,33 @@ describe("the event log of a sandbox started again from its directory", () => {
     } finally {
       await again.dispose();
     }
+  });
+});
+
+// A long run makes more events than the log keeps, and a test's mark can fall out of it. A reader asking since that mark must hear that what it asked for is gone, rather than take what's left for all of it, or be told the mark never was.
+describe("an event log that has dropped what a mark pointed at", () => {
+  it("says the events since the mark are no longer kept", async () => {
+    const log = createEventLog();
+    const mark = log.mark("long ago");
+
+    for (let at = 0; at < 11_000; at++) {
+      log.record({
+        kind: "output",
+        from: "pds:alice",
+        data: { stream: "stdout", line: "busy" }
+      });
+    }
+
+    const summary = await log.summary({ since: mark.seq });
+
+    expect(summary.events).toBe(10_000);
+    expect(summary.dropped).toBe(1000);
+    expect(formatSummary(summary)).toContain(
+      "dropped: the 1000 events before #1002 are no longer kept: the log keeps the last 10,000"
+    );
+    await expect(log.list({ since: "long ago" })).rejects.toThrow(
+      "There's no mark called long ago in the log, which keeps the last 10,000 events (from #1002 now): it may have been dropped."
+    );
   });
 });
 

@@ -86,7 +86,7 @@ describe("the fixture", () => {
     });
   });
 
-  // The rest need this process's sandbox, to make it stall or print.
+  // The rest need this process's sandbox, to make it stall, print, or fill its log.
   describe.skipIf(control !== undefined)("in this process", () => {
     it("fails while a request is still unanswered", async () => {
       // A service that never answers, as a page waits on until its test times out.
@@ -106,6 +106,18 @@ describe("the fixture", () => {
       nonce();
 
       expect("signed in").toBe("signed out");
+    });
+
+    it("fails after more events than the log keeps", () => {
+      for (let at = 0; at < 11_000; at++) {
+        terrarium?.events.record({
+          kind: "output",
+          from: "pds:alice",
+          data: { stream: "stdout", line: "busy" }
+        });
+      }
+
+      expect("kept").toBe("dropped");
     });
   });
 });

@@ -226,6 +226,8 @@ export interface EventSummary {
   /** The first and last `seq` it covers, when there are any. */
   readonly first?: number;
   readonly last?: number;
+  /** How many events after `since` the log no longer keeps: it keeps the last 10,000. */
+  readonly dropped?: number;
   readonly events: number;
   readonly kinds: Readonly<Partial<Record<EventKind, number>>>;
   readonly requests: {
@@ -460,9 +462,14 @@ export const createEventLog = (file?: string): EventLog => {
     const found = events.findLast(
       (event) => event.kind === "mark" && event.data.label === bound
     );
+    const first = events[0]?.seq ?? 1;
 
     if (!found) {
-      throw new Error(`There's no mark called ${bound}.`);
+      throw new Error(
+        first > 1
+          ? `There's no mark called ${bound} in the log, which keeps the last 10,000 events (from #${String(first)} now): it may have been dropped.`
+          : `There's no mark called ${bound}.`
+      );
     }
 
     return found.seq;
@@ -594,6 +601,10 @@ export const createEventLog = (file?: string): EventLog => {
       const kinds: Partial<Record<EventKind, number>> = {};
       const requests = { total: 0, failed: 0, network: 0, refused: 0 };
       const failures = covered.filter((event) => event.failed === true);
+      const dropped =
+        query.since === undefined
+          ? 0
+          : (events[0]?.seq ?? 0) - seqOf(query.since) - 1;
       const stuck = inFlight().filter(
         ({ time }) => Date.now() - time > IN_FLIGHT_MS
       );
@@ -614,6 +625,7 @@ export const createEventLog = (file?: string): EventLog => {
           first: covered[0]?.seq ?? 0,
           last: covered.at(-1)?.seq ?? 0
         }),
+        ...(dropped > 0 && { dropped }),
         events: covered.length,
         kinds,
         requests,
@@ -1229,6 +1241,11 @@ export const formatSummary = (summary: EventSummary): string =>
         )
           .map(([kind, count]) => `${String(count)} ${kind}`)
           .join(", ")})`,
+    ...(summary.dropped === undefined
+      ? []
+      : [
+          `dropped: the ${String(summary.dropped)} events before #${String(summary.first)} are no longer kept: the log keeps the last 10,000`
+        ]),
     `requests: ${String(summary.requests.total)}, ${String(summary.requests.failed)} failed, ${String(summary.requests.network)} to the network, ${String(summary.requests.refused)} refused`,
     ...(summary.marks.length > 0
       ? [
