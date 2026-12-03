@@ -1,6 +1,9 @@
-import { connect, createServer, type Server, type Socket } from "node:net";
+import { spawn } from "node:child_process";
+import { connect, createServer, Socket, type Server } from "node:net";
+import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { connect as tlsConnect } from "node:tls";
+import { connect as tlsConnect, TLSSocket } from "node:tls";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startProxy, type Proxy } from "../proxy";
 import { createTerrarium, type Terrarium } from "../terrarium";
@@ -248,6 +251,101 @@ describe("a proxy for a server that must stay in the sandbox", () => {
       await expect(second).resolves.toBe("HTTP/1.1 200 OK");
     } finally {
       owned.destroy();
+      await proxy.close();
+    }
+  }, 15_000);
+});
+
+describe("a browser's connection the proxy decrypts", () => {
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium();
+  });
+
+  afterAll(async () => {
+    await terrarium.dispose();
+  });
+
+  // Seen as an app's pages stopping partway through loading, every request after a point never reaching the app, in a sandbox inside a Vite dev server: the app's `fetch` goes through Mock Service Worker there, which makes up a TLS session for each connection it answers, and `fetch` offers that session back on its next connection to the same host. OpenSSL can't read it, and leaves its errors on this thread for the next connection that reads to take as its own: often a browser's. A connection that hears of a TLS error has to end, so the browser sends its request again on another, as it does when a connection it reused closes; left open, it answered once more and then never again, and the page waited on it until the test timed out.
+  it("ends a connection whose TLS fails, rather than leaving the browser waiting on it for an answer", async ({
+    skip
+  }) => {
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 0,
+      upgrade: () => undefined
+    });
+    const browser = spawn(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("./fixtures/browser/connection.js", import.meta.url)
+        ),
+        proxy.url,
+        proxy.ca
+      ],
+      { stdio: ["pipe", "pipe", "inherit"] }
+    );
+    const said: string[] = [];
+    let heard = 0;
+
+    createInterface({ input: browser.stdout }).on("line", (line) => {
+      said.push(line);
+    });
+
+    /** What the browser says next, or `silent` when it's said nothing for two seconds. */
+    const next = async (): Promise<string> => {
+      for (let waited = 0; waited < 2000; waited += 20) {
+        const line = said[heard];
+
+        if (line !== undefined) {
+          heard += 1;
+
+          return line;
+        }
+
+        // oxlint-disable-next-line eslint/no-await-in-loop -- waiting for the browser to say something.
+        await sleep(20);
+      }
+
+      return "silent";
+    };
+    const ask = async (): Promise<string> => {
+      browser.stdin.write("\n");
+
+      return next();
+    };
+
+    try {
+      await expect(next()).resolves.toBe("ready");
+      await expect(ask()).resolves.toBe("answered");
+
+      // An error left on this thread's OpenSSL, as Mock Service Worker's made-up session leaves one.
+      new TLSSocket(new Socket(), {
+        session: Buffer.from("mocked session")
+      }).destroy();
+
+      const outcomes: string[] = [];
+
+      for (
+        let request = 0;
+        request < 3 && !outcomes.includes("closed");
+        request++
+      ) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another on one connection, as a browser sends them.
+        outcomes.push(await ask());
+      }
+
+      // Answered, or closed so the browser knows to ask again: never left open and silent.
+      expect(outcomes).not.toContain("silent");
+      // The error is made by a leak of Node's, which not every Node has: 24.23 on Linux and 26.13 on Windows leave it for the connection to take, 26.14 on Linux leaves nothing. Where nothing reached the connection the proxy had nothing to end, and this says so rather than passing for having shown it.
+      skip(
+        !outcomes.includes("closed"),
+        "this Node left no OpenSSL error behind for the connection to take"
+      );
+    } finally {
+      browser.kill();
       await proxy.close();
     }
   }, 15_000);
