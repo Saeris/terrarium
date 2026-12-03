@@ -556,6 +556,28 @@ describe("terrarium inside a Playwright browser", () => {
       });
     });
 
+    // A forum or group app asks for every space of its type she's in, whoever owns it (`authority=*`). Since the spaces beta, Cirrus's consent page won't grant that until she ticks that she understands, so a sign-in that only clicked Allow would stall there: signIn approves what the app asks, as it did before.
+    it("ticks what the PDS makes her acknowledge before it grants every space of a type she's in", async () => {
+      oauthApp(
+        "forum.example.internal",
+        `atproto space:${ROOM}?authority=*&collection=${NOTE}`,
+        () => alice
+      );
+
+      const page = await context.newPage();
+
+      await page.goto("https://forum.example.internal/sign-in");
+      // The page asks, or this test proves nothing about it.
+      await page
+        .getByRole("checkbox", { name: /^I understand/u })
+        .waitFor({ timeout: 10_000 });
+      await signIn(page, alice);
+
+      await expect(page.locator("body").innerText()).resolves.toBe(
+        `Signed in as ${alice.did}`
+      );
+    }, 60_000);
+
     it("says why the PDS refused, rather than waiting on a page that never moves", async () => {
       const page = await context.newPage();
 
@@ -658,6 +680,24 @@ describe("terrarium inside a Playwright browser", () => {
         );
 
         expect(created.status).toBe(200);
+      }, 60_000);
+
+      // Since the spaces beta, its consent page won't grant every space of every type he's in (`space:*?authority=*`) until he ticks that he understands: signIn approves what the app asks, as it did before.
+      it("ticks what it makes him acknowledge before it grants every space he's in", async () => {
+        oauthApp(
+          "everything.example.internal",
+          "atproto space:*?authority=*",
+          () => bob
+        );
+
+        const page = await context.newPage();
+
+        await page.goto("https://everything.example.internal/sign-in");
+        await signIn(page, bob);
+
+        await expect(page.locator("body").innerText()).resolves.toBe(
+          `Signed in as ${bob.did}`
+        );
       }, 60_000);
 
       it("says why it refused", async () => {

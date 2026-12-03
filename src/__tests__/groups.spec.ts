@@ -532,9 +532,10 @@ for (const host of KINDS) {
             ],
             members: { bob: ["captain"], carol: [] }
           });
+          // Read as the founder: a host may show a member who hasn't confirmed their side only to whoever manages memberships, as Atmosphere Groups has a confirmation gate who appears in the roster.
           const listed = await asPerson<{
             members: { actor: { did: string }; roles: { role: string }[] }[];
-          }>(bob, "org.atgrp.internal.listMembers", { group: crew.did });
+          }>(alice, "org.atgrp.internal.listMembers", { group: crew.did });
           const rolesOf = (account: Account): string[] | undefined =>
             listed.members
               .find(({ actor }) => actor.did === account.did)
@@ -560,9 +561,10 @@ for (const host of KINDS) {
             ],
             members: { bob: ["poster"] }
           });
+          // Read as the founder, for the same reason as above.
           const listed = await asPerson<{
             members: { actor: { did: string }; roles: { role: string }[] }[];
-          }>(bob, "org.atgrp.internal.listMembers", { group: band.did });
+          }>(alice, "org.atgrp.internal.listMembers", { group: band.did });
 
           expect(
             listed.members

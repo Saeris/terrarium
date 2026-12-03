@@ -13,6 +13,7 @@ import { startCirrus } from "./engines/cirrus";
 import {
   createEventLog,
   observe,
+  openLogs,
   reporter,
   workerdLogs,
   type EventLog,
@@ -71,7 +72,7 @@ import {
 } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
-import { createPlc } from "./plc";
+import { createPlc, type PlcIdentity } from "./plc";
 import { serve, type Listening } from "./serve";
 
 /**
@@ -164,10 +165,11 @@ const referenceSchema = v.object({
 /** The state file's version: identities made by an earlier one name other addresses, so they're started afresh rather than migrated. */
 const VERSION = 2;
 
-/** A group, as the sandbox remembers it: the host keeps everything else, in its own data under the state directory. */
+/** A group, as the sandbox remembers it: the name a test gave it and who founded it. Where it is and its handle are its DID document's to say, as a move changes them; the host keeps everything else, in its own data under the state directory. */
 const storedGroupSchema = v.object({
   name: nameSchema,
   did: v.string(),
+  /** The handle it was made with. */
   handle: v.string(),
   /** The account that started it. */
   founder: v.string(),
@@ -544,17 +546,21 @@ const referenceEngine = async (
   };
 };
 
-const groupView = ({
+/** A group as callers see it: where it is and what it's called as its DID document says now (`named`), which a move changes; the handle and host it was made with only when the document doesn't say. */
+const groupView = (
+  {
+    name,
+    did,
+    handle,
+    founder,
+    host = DEFAULT_GROUP_HOST
+  }: v.InferOutput<typeof storedGroupSchema>,
+  named: PlcIdentity | undefined
+): Group => ({
   name,
   did,
-  handle,
-  founder,
-  host = DEFAULT_GROUP_HOST
-}: v.InferOutput<typeof storedGroupSchema>): Group => ({
-  name,
-  did,
-  handle,
-  endpoint: `https://${groupHostNames(host).host}`,
+  handle: named?.handle ?? handle,
+  endpoint: named?.pds ?? `https://${groupHostNames(host).host}`,
   founder
 });
 
@@ -607,7 +613,27 @@ export const createTerrarium = async ({
   let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
-  const jetstream = createJetstream(dir && join(dir, "jetstream.jsonl"), note);
+  /** Where a DID's document says it is now, as the sandbox's directory holds it: its PDS's host and its handle. Nothing for a DID that isn't a `did:plc`, which only its own host can say. */
+  const identityOf = (
+    did: string
+  ): { host?: string; handle?: string } | undefined => {
+    if (!did.startsWith("did:plc:")) {
+      return undefined;
+    }
+
+    const { pds, handle } = plc.current(did) ?? {};
+
+    return {
+      ...(pds !== undefined &&
+        URL.canParse(pds) && { host: new URL(pds).host }),
+      ...(handle !== undefined && { handle })
+    };
+  };
+  const jetstream = createJetstream(
+    dir && join(dir, "jetstream.jsonl"),
+    note,
+    identityOf
+  );
   const local = listen
     ? {
         plc: `http://${host}:${String(ports.plc)}`,
@@ -642,7 +668,11 @@ export const createTerrarium = async ({
     socket.addEventListener("message", ({ data }) => {
       // An ArrayBuffer from workerd, a Buffer from `ws`.
       if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
-        jetstream.ingest(new Uint8Array(data), engine.component);
+        jetstream.ingest(
+          new Uint8Array(data),
+          engine.component,
+          new URL(endpoint).host
+        );
       }
     });
     socket.addEventListener("close", () => {
@@ -684,12 +714,33 @@ export const createTerrarium = async ({
   const byHandle = (handle: string): StoredAccount | undefined =>
     stored.find((account) => account.handle === handle.toLowerCase());
 
-  /** The DID a handle names, an account's or a group's. */
-  const didOfHandle = (handle: string): string | undefined =>
-    (
-      byHandle(handle) ??
-      storedGroups.find((group) => group.handle === handle.toLowerCase())
-    )?.did;
+  /** A group as callers see it, as its DID document says now. */
+  const groupOf = (group: v.InferOutput<typeof storedGroupSchema>): Group =>
+    groupView(group, plc.current(group.did));
+
+  /** The group host whose handle domain a name is under, which vouches for the handles there, as it answers their `/.well-known/atproto-did`. */
+  const handleHostOf = (name: string): GroupHostRunning | undefined =>
+    [...groupHosts.values()].find(({ names }) =>
+      name.toLowerCase().endsWith(`.${names.handleDomain}`)
+    );
+
+  /**
+   * The DID a handle names: an account's, or whatever the group host whose domain it's under says, as it answers the handle's `/.well-known/atproto-did`. A group's handle is its host's to vouch for, whether the group was made through `createGroup` or on the host directly, and whether the DID it names still names it back is the DID document's to say, as on the network: a group that moved to another host has the new host's handle in its document, and the old one no longer verifies.
+   */
+  const didOfHandle = async (handle: string): Promise<string | undefined> => {
+    const account = byHandle(handle);
+
+    if (account) {
+      return account.did;
+    }
+
+    const answer = await handleHostOf(handle)?.engine.fetch(
+      new Request(`https://${handle}/.well-known/atproto-did`)
+    );
+    const did = answer?.ok ? (await answer.text()).trim() : "";
+
+    return did.startsWith("did:") ? did : undefined;
+  };
 
   const isJetstream = (url: URL): boolean =>
     JETSTREAM_HOSTS.has(url.hostname) ||
@@ -711,7 +762,8 @@ export const createTerrarium = async ({
       SLINGSHOT_HOSTS.has(url.hostname) ||
       url.hostname === CDN_HOST ||
       isSandboxHost(url.hostname) ||
-      (doh !== undefined && didOfHandle(doh) !== undefined) ||
+      (doh !== undefined &&
+        (byHandle(doh) !== undefined || handleHostOf(doh) !== undefined)) ||
       (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
       // An account at a real domain owns that domain's handle lookup, and only that.
       (isWellKnownDid(url) && byHandle(url.hostname) !== undefined)
@@ -749,26 +801,23 @@ export const createTerrarium = async ({
     }))
   );
 
-  /** Every repo the sandbox has, its accounts' and its groups', with the PDS each one's DID document names. */
-  const repos = (): Array<{
-    did: string;
-    handle: string;
-    endpoint: string;
-  }> => [...stored, ...storedGroups.map(groupView)];
+  const microcosm = slingshot(
+    () => [...stored, ...storedGroups.map(groupOf)],
+    async (request) => plc.fetch(request)
+  );
 
-  const microcosm = slingshot(repos, async (request) => plc.fetch(request));
-
+  // From the PDS the DID document names, as the real CDN finds it: wherever the account or group is now, and whoever made it.
   const images = cdn(async (did, cid) => {
-    const repo = repos().find((candidate) => candidate.did === did);
-    const engine = repo && engines.get(new URL(repo.endpoint).host);
+    const pds = identityOf(did)?.host;
+    const engine = pds === undefined ? undefined : engines.get(pds);
 
-    if (!repo || !engine) {
+    if (pds === undefined || !engine) {
       return undefined;
     }
 
     return engine.fetch(
       new Request(
-        `${repo.endpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
+        `https://${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`
       )
     );
   });
@@ -822,9 +871,7 @@ export const createTerrarium = async ({
     }
 
     // A group's handle, whose /.well-known/atproto-did its host answers by the name it was asked at.
-    const handledBy = [...groupHosts.values()].find(({ names }) =>
-      url.hostname.endsWith(`.${names.handleDomain}`)
-    );
+    const handledBy = handleHostOf(url.hostname);
 
     if (handledBy) {
       trace.to = `host:${handledBy.name}`;
@@ -858,7 +905,7 @@ export const createTerrarium = async ({
     const doh = dohHandle(url);
 
     if (doh !== undefined) {
-      const did = didOfHandle(doh);
+      const did = await didOfHandle(doh);
 
       trace.to = "identity";
       trace.lookup = { name: `_atproto.${doh}`, did: did ?? null };
@@ -1182,6 +1229,25 @@ export const createTerrarium = async ({
     if (!found) {
       throw new Error(
         `This sandbox has no group host called ${String(name)}: it has ${[...groupHosts.keys()].join(", ")}.`
+      );
+    }
+
+    return found;
+  };
+
+  /** The group host a group's DID document names as its PDS: where it is now, wherever it was made. */
+  const hostOfGroup = (
+    group: v.InferOutput<typeof storedGroupSchema>
+  ): GroupHostRunning => {
+    const { endpoint } = groupOf(group);
+    const found = [...groupHosts.values()].find(
+      ({ names }) =>
+        URL.canParse(endpoint) && new URL(endpoint).host === names.host
+    );
+
+    if (!found) {
+      throw new Error(
+        `${group.name}'s DID document names ${endpoint} as its PDS, which isn't one of this sandbox's group hosts.`
       );
     }
 
@@ -1552,11 +1618,11 @@ export const createTerrarium = async ({
     get groupHost() {
       return [...groupHosts.values()][0]?.client.host;
     },
-    groups: () => storedGroups.map(groupView),
+    groups: () => storedGroups.map(groupOf),
     group(name) {
       const found = storedGroups.find((group) => group.name === name);
 
-      return found && groupView(found);
+      return found && groupOf(found);
     },
     async createGroup({
       name,
@@ -1607,13 +1673,13 @@ export const createTerrarium = async ({
         );
       }
 
-      return groupView(group);
+      return groupOf(group);
     },
     async joinGroup(name, account) {
       needGroupHost();
 
       const group = storedGroup(name);
-      const { client } = groupHostOf(group.host ?? DEFAULT_GROUP_HOST);
+      const { client } = hostOfGroup(group);
       const member = person(account);
       const status = await requestJoin(client, member, group.did);
 
@@ -1627,7 +1693,7 @@ export const createTerrarium = async ({
       needGroupHost();
 
       const group = storedGroup(name);
-      const { client } = groupHostOf(group.host ?? DEFAULT_GROUP_HOST);
+      const { client } = hostOfGroup(group);
       const member = person(account);
 
       await admitToGroup(
@@ -1642,12 +1708,13 @@ export const createTerrarium = async ({
       needGroupHost();
 
       const group = storedGroup(name);
-      const { client } = groupHostOf(group.host ?? DEFAULT_GROUP_HOST);
+      const { client } = hostOfGroup(group);
 
       await confirm(client, person(account), group.did);
     },
     async dispose() {
       disposed = true;
+      openLogs.delete(events);
       note({
         kind: "lifecycle",
         from: "terrarium",
@@ -1692,6 +1759,7 @@ export const createTerrarium = async ({
   }
 
   note({ kind: "lifecycle", from: "terrarium", data: { state: "ready" } });
+  openLogs.add(events);
 
   return terrarium;
 };

@@ -1,12 +1,26 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as CBOR from "@atcute/cbor";
+import * as CID from "@atcute/cid";
+import {
+  deriveDidFromGenesisOp,
+  signOperation,
+  type Operation,
+  type UnsignedOperation
+} from "@atcute/did-plc";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { admit, requestJoin, type GroupHostClient } from "../groups";
+import type { TerrariumEvent } from "../events";
+import type { JetstreamEvent } from "../jetstream";
+import { keyFrom, newKey } from "../keys";
 import {
   createTerrarium,
   type Account,
+  type Group,
   type GroupHostConfig,
   type Terrarium
 } from "../terrarium";
@@ -373,5 +387,433 @@ describe("several group hosts in one sandbox", () => {
     await expect(
       ask(terrarium, "https://guilds.terrarium.test/xrpc/count")
     ).resolves.toBe("1");
+  }, 120_000);
+});
+
+const isRunning = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Whether anything takes a connection on `port` at `127.0.0.1`. */
+const answers = async (port: number): Promise<boolean> =>
+  new Promise((resolve) => {
+    const socket = connect({ host: "127.0.0.1", port });
+
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      resolve(false);
+    });
+  });
+
+/**
+ * A sandbox stops in a test's `afterAll`, which Vitest gives ten seconds. A process is asked to stop by closing its input, which the reference host, through `terrarium-group-host`, stops on; the reference console, SvelteKit's Node server, never reads its input, and waiting five seconds for it to hear its input close put every sandbox with a console half way to that limit, and past it on a busy machine. Three hosts in one sandbox, each a process standing in for one kind: one that stops when its input closes, with a console that doesn't; one that doesn't; and one that ignores a signal too, where a signal can be ignored.
+ */
+describe("stopping a sandbox's processes", () => {
+  const groupHost: GroupHostConfig[] = [
+    { command: PROCESS, console: [...PROCESS, "--ignore-input"] },
+    { name: "guilds", command: [...PROCESS, "--ignore-input"] },
+    {
+      name: "clubs",
+      command: [...PROCESS, "--ignore-input", "--ignore-signals"]
+    }
+  ];
+  let dir: string;
+  /** Each process's id and the port it answered on, by its component. */
+  const running = new Map<string, { pid: number; port: number }>();
+  let events: TerrariumEvent[];
+
+  /** When `from` was last `state`, in the sandbox's clock. */
+  const when = (from: string, state: string): number => {
+    const found = events.findLast(
+      (event) =>
+        event.kind === "lifecycle" &&
+        event.from === from &&
+        event.data.state === state
+    );
+
+    if (!found) {
+      throw new Error(`${from} was never ${state}.`);
+    }
+
+    return found.time;
+  };
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-stopping-"));
+
+    const terrarium = await createTerrarium({ dir, groupHost });
+    const ready = await terrarium.events.list({
+      kinds: ["lifecycle"],
+      limit: 1000
+    });
+
+    for (const [component, url] of [
+      ["host:groups", "https://groups.terrarium.test/xrpc/given"],
+      ["console:groups", "https://groups.internal/"],
+      ["host:guilds", "https://guilds.terrarium.test/xrpc/given"],
+      ["host:clubs", "https://clubs.terrarium.test/xrpc/given"]
+    ] as const) {
+      const at = ready.find(
+        (event) =>
+          event.kind === "lifecycle" &&
+          event.from === component &&
+          event.data.state === "ready"
+      );
+      // oxlint-disable-next-line eslint/no-await-in-loop -- four processes, asked one after another.
+      const { pid } = JSON.parse(await ask(terrarium, url)) as { pid: number };
+
+      running.set(component, {
+        pid,
+        port: Number(
+          new URL(at?.kind === "lifecycle" ? (at.data.url ?? "") : "").port
+        )
+      });
+    }
+
+    await terrarium.dispose();
+    events = await terrarium.events.list({ kinds: ["lifecycle"], limit: 1000 });
+  }, 120_000);
+
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  // Signalled as its input closes, it's gone in tens of milliseconds, a few hundred on a busy machine: a second is well clear of that, and well short of the five seconds it was given to hear its input close.
+  it("signals a console as it's stopped, since it never reads its input", () => {
+    expect(
+      when("console:groups", "stopped") - when("console:groups", "stopping")
+    ).toBeLessThan(1000);
+  });
+
+  // The reference host writes its database and blobs as it stops: signalled first, it might not have.
+  it("lets a host that stops when its input closes stop on its own", () => {
+    expect(existsSync(join(dir, "groups", "stopped"))).toBe(true);
+  });
+
+  // One that doesn't hear its input close is signalled after a second's grace, which the reference host's 0.1 to 0.3 seconds through WSL is well inside: half a second more covers its proxy closing and its data going on a busy machine, and fails at the five seconds it once waited.
+  it("signals a host that doesn't stop when its input closes, after a second", () => {
+    expect(
+      when("host:guilds", "stopped") - when("terrarium", "stopping")
+    ).toBeLessThan(2500);
+  });
+
+  // A process left running holds its port and its data directory, and a sandbox started again from the state directory finds them taken.
+  it("leaves nothing running, and every port free, even of a process that ignores a signal", async () => {
+    const left = await Promise.all(
+      [...running].map(async ([component, { pid, port }]) => ({
+        component,
+        running: isRunning(pid),
+        answering: await answers(port)
+      }))
+    );
+
+    expect(left).toEqual(
+      [...running.keys()].map((component) => ({
+        component,
+        running: false,
+        answering: false
+      }))
+    );
+  });
+});
+
+/**
+ * A group moved from one host to another by the standard migration flow: the host it joins makes it, deactivated, a PLC operation names that host as its PDS and the handle there, then the new host activates it and the old host deactivates it. Each host's firehose says so, in an order no one controls. A relay takes an account's events only from the host its DID document names, so a reader of Jetstream hears the new host's word last, as on the network; taking every host's, it would hear the old host switch the group off after the move. And everything else that finds the group finds it by its DID document, so it follows the move. The group's DID and its operations are the test's, signed with its own rotation key; the two hosts stand in for real ones (`fixtures/group-host`, with its `Firehose`).
+ */
+describe("a group moving between two hosts", () => {
+  const hosting = {
+    ...worker,
+    durableObjects: { COUNT: "Count", FIREHOSE: "Firehose" }
+  };
+  let terrarium: Terrarium;
+  let rotationKey: string;
+  let genesis: Identity;
+  let did: string;
+  let made: Group;
+  /** What Jetstream carried about the group, in order. */
+  const carried: JetstreamEvent[] = [];
+  let waiting: { count: number; resolve: () => void } | undefined;
+
+  /** Once Jetstream has carried `count` of the group's events. */
+  const carriedUntil = async (count: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (carried.length >= count) {
+        resolve();
+      } else {
+        waiting = { count, resolve };
+      }
+    });
+
+  let seq = 0;
+
+  /** Have a host send a frame on its firehose, as it would: `#identity` with a handle, or `#account`. */
+  const emit = async (
+    host: string,
+    type: "#identity" | "#account",
+    body: Readonly<Record<string, unknown>>
+  ): Promise<void> => {
+    seq += 1;
+
+    const frame = new Uint8Array([
+      ...CBOR.encode({ op: 1, t: type }),
+      ...CBOR.encode({ did, seq, time: new Date().toISOString(), ...body })
+    ]);
+    const sent = await terrarium.fetch(
+      new Request(`https://${host}.terrarium.test/xrpc/emit`, {
+        method: "POST",
+        body: frame
+      })
+    );
+
+    await expect(sent.text()).resolves.toBe("1");
+  };
+
+  interface Identity {
+    readonly did: string;
+    readonly op: Operation;
+  }
+
+  /** Submit an operation to the sandbox's directory, signed with `key`, naming `handle` and `host`: a new DID's first, or one following `prev`. */
+  const operate = async (
+    key: string,
+    handle: string,
+    host: string,
+    prev?: Identity
+  ): Promise<Identity> => {
+    const unsigned: UnsignedOperation = {
+      type: "plc_operation",
+      prev: prev
+        ? CID.toString(await CID.create(CID.CODEC_DCBOR, CBOR.encode(prev.op)))
+        : null,
+      alsoKnownAs: [`at://${handle}`],
+      rotationKeys: [await (await keyFrom(key)).exportPublicKey("did")],
+      verificationMethods: {
+        atproto: await (await keyFrom(key)).exportPublicKey("did")
+      },
+      services: {
+        atproto_pds: {
+          type: "AtprotoPersonalDataServer",
+          endpoint: `https://${host}.terrarium.test`
+        }
+      }
+    };
+    const op = await signOperation(unsigned, await keyFrom(key));
+    const of = prev?.did ?? (await deriveDidFromGenesisOp(op));
+    const accepted = await terrarium.fetch(
+      new Request(`https://plc.directory/${of}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(op)
+      })
+    );
+
+    expect(accepted.status).toBe(200);
+
+    return { did: of, op };
+  };
+
+  /** Have a host hold a group at a handle, as it does once it has made it, or let go of the handle (no DID). */
+  const hold = async (
+    host: string,
+    handle: string,
+    held?: string
+  ): Promise<void> => {
+    await terrarium.fetch(
+      new Request(`https://${host}.terrarium.test/xrpc/hold`, {
+        method: "POST",
+        body: JSON.stringify({ handle, did: held })
+      })
+    );
+  };
+
+  /** A handle's `_atproto` TXT record over DNS-over-HTTPS, as a resolver asks for it: the DID it names, if any. */
+  const txt = async (handle: string): Promise<string | null> => {
+    const answer = (await (
+      await terrarium.fetch(
+        new Request(
+          `https://cloudflare-dns.com/dns-query?name=_atproto.${handle}&type=TXT`,
+          { headers: { accept: "application/dns-json" } }
+        )
+      )
+    ).json()) as { Answer?: { data: string }[] };
+
+    return answer.Answer?.[0]?.data.replaceAll(/^"did=|"$/gu, "") ?? null;
+  };
+
+  /** A blob through the image CDN, which the fixture answers with the host it came from. */
+  const picture = async (of: string): Promise<string> =>
+    ask(
+      terrarium,
+      `https://cdn.bsky.app/img/avatar/plain/${of}/bafkreiblob@jpeg`
+    );
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium({
+      groupHost: [{ worker: hosting }, { name: "guilds", worker: hosting }]
+    });
+    await terrarium.createAccount({ name: "alice" });
+    await terrarium.createAccount({ name: "bob" });
+    rotationKey = await newKey();
+    genesis = await operate(rotationKey, "club.groups.test", "groups");
+    ({ did } = genesis);
+    await hold("groups", "club.groups.test", did);
+    made = await terrarium.createGroup({ name: "club", founder: "alice" });
+    terrarium.jetstream.subscribe(
+      { wantedDids: [did], wantedCollections: [] },
+      (event) => {
+        carried.push(event);
+
+        if (waiting && carried.length >= waiting.count) {
+          waiting.resolve();
+        }
+      }
+    );
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  });
+
+  it("carries the group's events from the host its DID document names, and never the old host's after the move", async () => {
+    // Made on its first host.
+    await emit("groups", "#account", { active: true });
+    await carriedUntil(1);
+
+    // The host it moves to makes it, deactivated, before the directory names that host.
+    await hold("guilds", "club.guilds.test", did);
+    await emit("guilds", "#account", { active: false, status: "deactivated" });
+    await emit("guilds", "#identity", { handle: "club.guilds.test" });
+    await carriedUntil(2);
+
+    await operate(rotationKey, "club.guilds.test", "guilds", genesis);
+
+    // The new host activates it, then the old host deactivates it and lets its handle go.
+    await emit("guilds", "#identity", { handle: "club.guilds.test" });
+    await emit("guilds", "#account", { active: true });
+    await carriedUntil(4);
+    await emit("groups", "#account", { active: false, status: "deactivated" });
+    await emit("groups", "#identity", { handle: "club.groups.test" });
+    await carriedUntil(5);
+    await hold("groups", "club.groups.test");
+
+    expect(
+      carried.map((event) =>
+        event.kind === "account"
+          ? { account: event.account.active }
+          : event.kind === "identity"
+            ? { identity: event.identity.handle ?? null }
+            : event.kind
+      )
+    ).toEqual([
+      { account: true },
+      // Any host's `#identity` is passed on, as a relay passes it on, but a handle only from the host that speaks for the group.
+      { identity: null },
+      { identity: "club.guilds.test" },
+      { account: true },
+      { identity: null }
+    ]);
+
+    // Why the two `#account` events weren't carried is in the event log.
+    const rejected = (
+      await terrarium.events.list({ kinds: ["firehose"], limit: 10_000 })
+    ).flatMap((event) =>
+      event.kind === "firehose" && event.data.jetstream === "rejected"
+        ? [{ from: event.from, reason: event.data.reason }]
+        : []
+    );
+
+    expect(rejected).toEqual([
+      {
+        from: "host:guilds",
+        reason: `${did}'s DID document names groups.terrarium.test, not guilds.terrarium.test`
+      },
+      {
+        from: "host:groups",
+        reason: `${did}'s DID document names guilds.terrarium.test, not groups.terrarium.test`
+      }
+    ]);
+  }, 120_000);
+
+  // After the move above. Terrarium made the group on its first host, but where it is now and what it's called are its DID document's to say: going by where it was made, a member would ask to join at a host that no longer holds it.
+  it("finds the group where its DID document says it is: its endpoint and handle, joining and admitting, its pictures and its handle", async () => {
+    const bob = terrarium.account("bob");
+    /** Bob's roles in the group on a host, as that host holds them. */
+    const rolesOn = async (host: string): Promise<unknown> =>
+      JSON.parse(
+        await ask(
+          terrarium,
+          `https://${host}.terrarium.test/roles?${new URLSearchParams({ group: did, member: bob?.did ?? "" }).toString()}`
+        )
+      );
+    const moved = {
+      name: "club",
+      did,
+      handle: "club.guilds.test",
+      endpoint: "https://guilds.terrarium.test",
+      founder: "alice"
+    };
+
+    expect(made).toEqual({
+      ...moved,
+      handle: "club.groups.test",
+      endpoint: "https://groups.terrarium.test"
+    });
+    expect(terrarium.group("club")).toEqual(moved);
+    expect(terrarium.groups()).toEqual([moved]);
+
+    await expect(terrarium.joinGroup("club", "bob")).resolves.toBe("pending");
+    await terrarium.admit("club", "bob", ["poster"]);
+    await expect(rolesOn("guilds")).resolves.toEqual(["member", "poster"]);
+    await expect(rolesOn("groups")).resolves.toBeNull();
+
+    await expect(picture(did)).resolves.toBe(
+      "https://guilds.terrarium.test bafkreiblob"
+    );
+
+    // A group's handle is its host's to vouch for: the new host's for the new handle, and the old one's no longer, as it let go of it.
+    await expect(txt("club.guilds.test")).resolves.toBe(did);
+    await expect(txt("club.groups.test")).resolves.toBeNull();
+    await expect(
+      ask(
+        terrarium,
+        "https://slingshot.microcosm.blue/xrpc/com.bad-example.identity.resolveMiniDoc?identifier=club.guilds.test"
+      ).then((text) => JSON.parse(text) as unknown)
+    ).resolves.toMatchObject({
+      did,
+      handle: "club.guilds.test",
+      pds: "https://guilds.terrarium.test"
+    });
+  }, 120_000);
+
+  // An app can make a group by calling a host itself, as a member's app does: Terrarium never hears of it, but its handle and pictures are found as any other group's are, from its host and its DID document.
+  it("finds a group made on a host directly, which Terrarium never recorded", async () => {
+    const direct = await operate(
+      await newKey(),
+      "direct.guilds.test",
+      "guilds"
+    );
+
+    await hold("guilds", "direct.guilds.test", direct.did);
+
+    expect(
+      terrarium.owns(
+        "https://cloudflare-dns.com/dns-query?name=_atproto.direct.guilds.test&type=TXT"
+      )
+    ).toBe(true);
+    await expect(txt("direct.guilds.test")).resolves.toBe(direct.did);
+    await expect(picture(direct.did)).resolves.toBe(
+      "https://guilds.terrarium.test bafkreiblob"
+    );
+    // Its name, founder and membership helpers are Terrarium's own record, which only `createGroup` writes.
+    expect(terrarium.groups().map(({ did: each }) => each)).toEqual([did]);
   }, 120_000);
 });

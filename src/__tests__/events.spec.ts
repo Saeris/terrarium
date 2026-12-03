@@ -4,9 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Request as WorkerRequest } from "miniflare";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { control } from "../control";
-import { formatEvent, formatSummary, type TerrariumEvent } from "../events";
+import {
+  formatEvent,
+  formatSummary,
+  workerdLogs,
+  type TerrariumEvent
+} from "../events";
 import { outbound } from "../miniflare";
 import { createTerrarium, type Terrarium } from "../terrarium";
 
@@ -67,7 +72,8 @@ describe("the event log", () => {
 
   // The bug this log was made for: a group host's client assertion refused one time in sixty because a Worker's clock ran ahead of Node's. The host swallowed the refusal, so the log has to hold it, and the assertion's `iat` beside the sandbox's clock is what names the cause.
   it("finds a refusal between two services with one query, its reason and the assertion's iat beside the sandbox's clock", async () => {
-    const iat = Math.floor(Date.now() / 1000) + 1;
+    // A minute ahead, so it is still ahead when the request arrives however long that takes: a second ahead was behind again whenever the clock ticked over first, and the endpoint then took it.
+    const iat = Math.floor(Date.now() / 1000) + 60;
     const response = await terrarium.fetch(
       new Request(
         "https://pds.example.test/oauth/token",
@@ -125,7 +131,7 @@ describe("the event log", () => {
     expect(iat * 1000).toBeGreaterThan(refusal?.time ?? Infinity);
     expect(refusals.map(formatEvent)).toEqual([
       expect.stringMatching(
-        /! request host:groups→app:pds\.example\.test POST pds\.example\.test\/oauth\/token 400 .*invalid_client: "iat" claim timestamp check failed.*assertion iss=https:\/\/groups\.terrarium\.test aud=https:\/\/pds\.example\.test iat=now\+\d\.\d{3}s/u
+        /! request host:groups→app:pds\.example\.test POST pds\.example\.test\/oauth\/token 400 .*invalid_client: "iat" claim timestamp check failed.*assertion iss=https:\/\/groups\.terrarium\.test aud=https:\/\/pds\.example\.test iat=now\+\d+\.\d{3}s/u
       )
     ]);
   });
@@ -620,5 +626,41 @@ describe("the event log of a sandbox with hosts", () => {
         })
       ])
     );
+  });
+});
+
+// A Worker's output is recorded, and still printed, but through this process's `console`, as Miniflare prints it. Written straight to the process's streams it went round the test runner, and a passing suite printed every Worker's warnings: a consumer's passing run went from 9 lines to 173.
+describe("a Worker's output, passed on", () => {
+  it("is printed through console, which a test runner manages, and never straight to the process's streams", () => {
+    const reported: unknown[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const stderr = vi.spyOn(process.stderr, "write");
+    const stdout = vi.spyOn(process.stdout, "write");
+
+    try {
+      const logs = workerdLogs((event) => {
+        reported.push(event);
+      });
+
+      logs({ level: "warn", message: "an RPC stub was not disposed" });
+      logs({ level: "info", message: "listening" });
+
+      expect(reported).toEqual([
+        {
+          kind: "output",
+          data: { stream: "stderr", line: "an RPC stub was not disposed" }
+        },
+        { kind: "output", data: { stream: "stdout", line: "listening" } }
+      ]);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("an RPC stub was not disposed")
+      );
+      expect(log).toHaveBeenCalledExactlyOnceWith("listening");
+      expect(stderr).not.toHaveBeenCalled();
+      expect(stdout).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

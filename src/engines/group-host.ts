@@ -102,14 +102,20 @@ const wslAddress = (): string => {
   return found.address;
 };
 
-/** A process Terrarium starts and stops. It's asked to stop by closing its input, which a wrapper in WSL can hear where a signal to `wsl.exe` never reaches the Linux process, then by a signal. */
+/** A process Terrarium starts and stops. It's asked to stop by closing its input, which a wrapper in WSL can hear where a signal to `wsl.exe` never reaches the Linux process, then by a signal once `grace` milliseconds have passed, then killed. */
 interface Started {
   readonly child: ChildProcess;
   /** Every line it has printed on stderr, for saying why it stopped. */
   readonly stderr: string[];
   readonly exited: Promise<number | null>;
-  stop(): Promise<void>;
+  stop(grace: number): Promise<void>;
 }
+
+/** How long a host that's a command has to stop on its own once its input closes, before it's signalled: the reference host, through `terrarium-group-host` in WSL, takes 0.1 to 0.3 seconds. Past it, the wrapper has heard its input close all the same, and stops the host itself; only waiting for it is given up. */
+const HOST_GRACE = 1000;
+
+/** How long a process has, once signalled, before it's killed: a signal can be caught and ignored, except on Windows, where it's the kill. A second is plenty for a server that answers one by closing its connections, as SvelteKit's Node server does. */
+const KILL_AFTER = 1000;
 
 /** How much of the group host's own logging to show: `TERRARIUM_GROUP_HOST_LOG=info`, as `RUST_LOG` takes it. */
 const LOG_LEVEL = process.env["TERRARIUM_GROUP_HOST_LOG"];
@@ -169,7 +175,7 @@ const start = (
     child,
     stderr,
     exited,
-    async stop() {
+    async stop(grace) {
       stopping = true;
 
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -180,10 +186,10 @@ const start = (
 
       const signal = setTimeout(() => {
         child.kill();
-      }, 5000);
+      }, grace);
       const kill = setTimeout(() => {
         child.kill("SIGKILL");
-      }, 10_000);
+      }, grace + KILL_AFTER);
 
       await exited;
       clearTimeout(signal);
@@ -279,7 +285,7 @@ const startCommandHost = async (
   const ca = join(data, "terrarium-ca.pem");
   let host: Started | undefined;
   const cleanUp = async (): Promise<void> => {
-    await host?.stop();
+    await host?.stop(HOST_GRACE);
     await proxy.close();
 
     if (dir === undefined) {
@@ -427,6 +433,19 @@ export const startGroupHost = async (
   const consoleReport = reporter(terrarium.events, `console:${name}`);
   let web: Started | undefined;
   let console: ((request: Request) => Promise<Response>) | undefined;
+  /** The console, signalled as its input closes: the reference's is SvelteKit's Node server, which stops on a signal and never reads its input, so waiting for it to hear its input close only ever delayed the signal. Not an engine of the sandbox's, so it says when it stops itself. */
+  const stopConsole = async (): Promise<void> => {
+    if (web === undefined) {
+      return;
+    }
+
+    consoleReport({ kind: "lifecycle", data: { state: "stopping" } });
+    await web.stop(0);
+    consoleReport({
+      kind: "lifecycle",
+      data: { state: "stopped", code: web.child.exitCode }
+    });
+  };
 
   try {
     if (consoleCommand !== undefined) {
@@ -461,7 +480,7 @@ export const startGroupHost = async (
       runtimes.push(origin);
     }
   } catch (error) {
-    await Promise.all([web?.stop(), host.dispose()]);
+    await Promise.all([stopConsole(), host.dispose()]);
     throw error;
   }
 
@@ -485,8 +504,8 @@ export const startGroupHost = async (
     },
     upgrade: async (url) => host.upgrade(url),
     async dispose() {
-      // Together: the console waits out its five seconds before a signal, and the host shouldn't wait behind it.
-      await Promise.all([web?.stop(), host.dispose()]);
+      // Together: a host given time to stop on its own shouldn't hold up the console, nor the console the host.
+      await Promise.all([stopConsole(), host.dispose()]);
     }
   };
 };

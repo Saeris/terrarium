@@ -115,8 +115,10 @@ export interface FirehoseData {
   readonly ops?: readonly string[];
   /** How many more it had. */
   readonly more?: number;
-  /** What Jetstream did with it: passed it on to its subscribers, held it back while paused, ignored it for an ignored DID, or skipped a frame it doesn't carry. */
-  readonly jetstream: "delivered" | "held" | "ignored" | "skipped";
+  /** What Jetstream did with it: passed it on to its subscribers, held it back while paused, ignored it for an ignored DID, rejected it for coming from a host that doesn't speak for the account, as a relay would, or skipped a frame it doesn't carry. */
+  readonly jetstream: "delivered" | "held" | "ignored" | "rejected" | "skipped";
+  /** Why it was rejected, or why an `#identity` was carried without its handle. */
+  readonly reason?: string;
 }
 
 export interface JetstreamData {
@@ -254,7 +256,7 @@ const SETTLE_MS = 100;
 
 const DEFAULT_LIMIT = 50;
 
-const isEvent = (value: unknown): value is TerrariumEvent =>
+export const isEvent = (value: unknown): value is TerrariumEvent =>
   typeof value === "object" &&
   value !== null &&
   typeof Reflect.get(value, "seq") === "number" &&
@@ -526,6 +528,9 @@ export const createEventLog = (file?: string): EventLog => {
   };
 };
 
+/** The event logs of the sandboxes open in this process, for `@saeris/terrarium/vitest` to mark and read without being handed a sandbox. */
+export const openLogs = new Set<EventLog>();
+
 /** A reporter for one component: what it reports is recorded as from it. */
 export const reporter =
   (log: Pick<EventLog, "record">, from: string): Reporter =>
@@ -552,7 +557,7 @@ export const outputLines = (
   };
 };
 
-/** What Miniflare hands a Worker's `console` output and `workerd`'s own messages to: each one reported, and still printed as Miniflare prints them. */
+/** What Miniflare hands a Worker's `console` output and `workerd`'s own messages to: each one reported, and still printed as Miniflare prints them, through `console`, so whatever manages this process's console (a test runner, which keeps a passing run quiet) still does. Written straight to the process's streams they went round it, and every Worker's warnings landed in every test run's output. */
 export const workerdLogs =
   (report: Reporter) =>
   ({ level, message }: { level: string; message: string }): void => {
@@ -566,11 +571,11 @@ export const workerdLogs =
 
     // As Miniflare prints them when no one else takes them: errors and warnings in red.
     if (level === "error" || level === "warn") {
-      process.stderr.write(
-        `${styleText("red", message, { stream: process.stderr })}\n`
-      );
+      // oxlint-disable-next-line eslint/no-console -- the Worker's own console, passed on to this process's as Miniflare passes it.
+      console.error(styleText("red", message, { stream: process.stderr }));
     } else {
-      process.stdout.write(`${message}\n`);
+      // oxlint-disable-next-line eslint/no-console -- likewise.
+      console.log(message);
     }
   };
 
@@ -1027,7 +1032,7 @@ const summaryOf = (event: TerrariumEvent): string => {
       ].join(" ");
     }
     case "firehose": {
-      const { type, seq, did, ops, more, jetstream } = event.data;
+      const { type, seq, did, ops, more, jetstream, reason } = event.data;
 
       return [
         type,
@@ -1035,7 +1040,8 @@ const summaryOf = (event: TerrariumEvent): string => {
         ...(did === undefined ? [] : [did]),
         ...(ops ?? []),
         ...(more === undefined ? [] : [`+${String(more)} more`]),
-        jetstream
+        jetstream,
+        ...(reason === undefined ? [] : [`(${reason})`])
       ].join(" ");
     }
     case "jetstream": {

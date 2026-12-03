@@ -66,6 +66,24 @@ server.events.on("request:start", ({ request }) => {
 });
 ```
 
+A sandbox takes seconds to start, so give the hook that starts it a timeout of its own. Measured on a 16-thread Windows machine: each Cirrus account takes about a second to start (two on a machine whose CPU is saturated); a [group host that's a Worker](#a-group-host-thats-a-worker) adds one to three seconds, since the sandbox also starts the PDS that publishes Atmosphere Groups' lexicons; and the [reference PDS](#the-reference-pds) takes four seconds or more for its first account, nearly all of it Node loading `@atproto/pds`'s 3,800 modules, which took from 12 to 80 seconds on a saturated machine. `dispose()` takes a few tenths of a second, up to two seconds on a saturated machine, well inside Vitest's ten for a hook.
+
+### In CI
+
+Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck.
+
+- **Linux**: a current image, such as `ubuntu-latest` (24.04). Cirrus's `workerd` needs glibc 2.27 or newer. The reference PDS's `better-sqlite3` loads a prebuilt binary that needs 2.29 at 12.x, the version `@atproto/pds` asks for, and 2.34 at 13.x, so Ubuntu 20.04 (2.31) can't run 13.x.
+- **A browser**, for Playwright: `playwright-core` brings none, so install the Chromium it drives with its system libraries, as Terrarium's own CI does: `yarn playwright-core install --with-deps --only-shell chromium`.
+- **A group host built from source**, such as the reference host and its console: build it outside the checkout, so the project's test globs and linter don't pick up its files, and cache the build by the host's tag.
+
+When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password:
+
+```yaml
+- uses: actions/upload-artifact@v7
+  if: failure()
+  with: { name: terrarium-events, path: .terrarium/events.jsonl }
+```
+
 ### In a browser, with Playwright
 
 ```ts
@@ -79,7 +97,7 @@ Every request a page makes to Terrarium's addresses is answered by the sandbox, 
 
 Chromium adds a request's fetch metadata (`Sec-Fetch-Site`, `-Mode` and `-Dest`) only once the request is on the network, so `route` adds what the browser would have said, which the reference PDS's sign-in page refuses a request without. Playwright doesn't say which mode a page's `fetch` asked for, so one to the page's own origin is said to be `same-origin`, as the reference PDS's page asks for its own.
 
-Once the app has sent the page to that sign-in page, `signIn` does what a person would there: types the account's password and presses Allow on Cirrus, or Sign in and then Authorize on the reference PDS, and waits for the PDS to send the page back to the app.
+Once the app has sent the page to that sign-in page, `signIn` does what a person would there: types the account's password and presses Allow on Cirrus, or Sign in and then Authorize on the reference PDS, and waits for the PDS to send the page back to the app. Where the page makes the person tick "I understand" before a broad grant (every space they're in, `authority=*`, or `identity:*`), it ticks that too, since it approves whatever the app asks: to check that warning, read the page before calling `signIn`.
 
 ```ts
 import { route, signIn } from "@saeris/terrarium/playwright";
@@ -210,7 +228,7 @@ Start a sandbox, and leave it running:
 terrarium start                       # keeps its state in ./.terrarium
 ```
 
-At a terminal it prints a summary. Run from a script or by an agent, it prints one line of JSON once it's ready, with the control API's, the PLC directory's and Jetstream's URLs and every account.
+At a terminal it prints a summary. Run from a script or by an agent, it prints one line of JSON once it's ready, with the control API's, the PLC directory's and Jetstream's URLs and every account. A coding agent can also use the running sandbox through [MCP tools](#for-coding-agents-over-mcp).
 
 Then, from another shell, make accounts as you need them and fill them with records. Every command prints JSON, and `terrarium --help` (or `--help` after any command) says what it takes.
 
@@ -255,6 +273,8 @@ Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstrea
 
 Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes`, and `#sync` events.
 
+There's no relay between the hosts and Jetstream, but Jetstream takes an account's events only from the host that speaks for it, as Bluesky's relay does: the host its DID document names as its PDS. So when an account or group moves to another host, its events come from the new host once the directory names it, and the old host's, such as its deactivating the account it no longer holds, are rejected. Any host's `#identity` is carried, with its handle only from that host. The [event log](#the-event-log) says why a frame was rejected.
+
 It can also misbehave on purpose, as a real relay does, so you can test what your app does about it:
 
 ```bash
@@ -267,7 +287,7 @@ terrarium jetstream                   # what's switched on
 
 ### Atproto spaces
 
-Every account's PDS hosts [spaces](https://atproto.com), the alpha of permissioned data: Cirrus 0.20.1, carrying the 2026-11-24 alpha, and [the reference PDS](#the-reference-pds) at the same alpha. Each account's DID document names its `#atproto_kem` key, which syncers verify its spaces' data against. Cirrus's own conformance suite, [`@getcirrus/space-conformance`](https://www.npmjs.com/package/@getcirrus/space-conformance), passes against an account on either, every check but one that waits out a real registration's lifetime, and one where the reference PDS's alpha answers differently. And the two work together: a member on one writes to a space hosted on the other, the host learns of it, and an app syncing the space reads the write from the member's PDS with the host's credential.
+Every account's PDS hosts [spaces](https://atproto.com), permissioned data, at the public beta the network runs since 2026-12-01: Cirrus 0.20.2 and [the reference PDS](#the-reference-pds) 0.6, both on `@atproto/space` 0.1.0. Each account's DID document names its `#atproto_kem` key, which syncers verify its spaces' data against. Cirrus's own conformance suite, [`@getcirrus/space-conformance`](https://www.npmjs.com/package/@getcirrus/space-conformance), passes against an account on either, every check but one that waits out a real registration's lifetime, and one where the reference PDS answers differently. And the two work together: a member on one writes to a space hosted on the other, the host learns of it, and an app syncing the space reads the write from the member's PDS with the host's credential.
 
 What the protocol calls back has to be reachable from the space's host: a syncer's webhook (`authorizeSpaceSync`), a managed space's managing app (`checkAccess`, named as `did:web:<host>#<service>`), an OAuth client's metadata. Put the app inside the sandbox at a `.internal` host, with `terrarium.mount` in the same process, the [Miniflare](#on-cloudflare-workers-with-miniflare) adapters for a Worker, or [`terrarium apps add`](#on-a-lan) for a dev server anywhere on the network, and serve its did:web document there.
 
@@ -301,10 +321,10 @@ Or with the [Vite plugin](#in-a-vite-dev-server), as an account's `lexicons`: `a
 
 ### The reference PDS
 
-An account can be on the reference PDS instead, `@atproto/pds`, the code bsky.social runs: for an app that must behave exactly as it would there, and for testing spaces between two implementations. It's an optional peer dependency, at the same spaces alpha as Cirrus's:
+An account can be on the reference PDS instead, `@atproto/pds`, the code bsky.social runs: for an app that must behave exactly as it would there, and for testing spaces between two implementations. It's an optional peer dependency, `^0.6.1`, at the same spaces beta as Cirrus's, and needs Node `^24.11.1` or `>=25.1.0`:
 
 ```bash
-vp add -D @atproto/pds@0.0.0-spaces-alpha-20261124235736 msw
+vp add -D @atproto/pds@^0.6.1 msw
 terrarium accounts create bob --engine reference        # or createAccount({ name: "bob", engine: "reference" })
 ```
 
@@ -314,7 +334,7 @@ Its native `better-sqlite3` has to be built at install: allow it in your package
 
 The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its own port is on the sandbox's host, as each Cirrus account's is: this machine's loopback unless the sandbox is serving a LAN. It's the next of the PDS ports (from `ports.pds`) when its first account is made, and kept after that. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
 
-Run as it is, it differs from Cirrus where its alpha does: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
+Run as it is, it differs from Cirrus where it does on the network: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
 
 ### Atmosphere Groups
 
@@ -437,7 +457,7 @@ const crew = await terrarium.createGroup({
 });
 ```
 
-`createGroup` makes a group on the host its `host` names, the first when left out, and the group's `endpoint` is that host's URL. `joinGroup`, `admit` and `confirmMembership` go to the host a group was made on, and `signInAsGroup` approves on the console of the host its `endpoint` names. `serviceAuth` and `writeAsGroup` call whichever host they're given: `{ fetch: terrarium.fetch, host: crew.endpoint, did: "did:web:guilds.terrarium.test" }`. `terrarium.groupHost` is the first host's URL. A group that moves is the hosts' business: Terrarium still lists it on the host it was made on, so reach the host it moved to through `serviceAuth` and `writeAsGroup`.
+`createGroup` makes a group on the host its `host` names, the first when left out. Where a group is after that is its DID document's to say, as on the network: its `endpoint` and `handle` are the PDS and handle the document names now, so a group moved to another host by the standard migration flow is listed there, under its new handle, by `group` and `groups`. `joinGroup`, `admit` and `confirmMembership` go to the host its `endpoint` names, and `signInAsGroup` approves on that host's console. `serviceAuth` and `writeAsGroup` call whichever host they're given: `{ fetch: terrarium.fetch, host: crew.endpoint, did: "did:web:guilds.terrarium.test" }`. `terrarium.groupHost` is the first host's URL. A group's handle resolves as its host answers for it, at the handle's `/.well-known/atproto-did` and in its `_atproto` lookups alike, including a group an app made on a host directly; Terrarium's own list (`groups()`, and the helpers that take a group's name) has only the groups `createGroup` made.
 
 ### On a LAN
 
@@ -543,6 +563,56 @@ const full = await terrarium.events.get(failures[0].seq);
 No token, password, cookie, DPoP proof or client assertion is ever kept: an event says one was sent, and a JWT's `iss`, `sub`, `aud`, `lxm`, `iat` and `exp`, never the JWT. Secret-looking headers and query parameters are kept as `[redacted]`. Bodies aren't read, but for a refusal's first 4 KB and a form body's `client_assertion`, each from a copy, so the real reader gets its body as it comes.
 
 The last 10,000 events are kept, and with a state directory they're in `events.jsonl` too, so a sandbox started again goes on from where it stopped. What the log can't see, such as one Durable Object calling another inside a host, is in [the architecture document](./docs/architecture.md#what-the-event-log-sees). `terrarium.fetch(request, { from })` and `outbound(terrarium, { from })` name who a request came from, for code that hands the sandbox requests itself.
+
+### For coding agents, over MCP
+
+`terrarium mcp` serves a running sandbox to a coding agent as [MCP](https://modelcontextprotocol.io) tools over stdio, so it can find out why something failed, and drive the sandbox, without shelling out or reading logs. Like the CLI, it's a thin client of the control API at `--url` (or `TERRARIUM_URL`): it starts nothing, and when no sandbox is running every tool says so and how to start one. It needs the MCP SDK beside Terrarium:
+
+```bash
+npm install --save-dev @modelcontextprotocol/server
+claude mcp add --scope project terrarium -- npx terrarium mcp   # Claude Code; on Windows: -- cmd /c npx terrarium mcp
+```
+
+Or, for any MCP client, in its config (Claude Code's is `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "terrarium": { "command": "npx", "args": ["terrarium", "mcp"] }
+  }
+}
+```
+
+| Tool                                                                     | Does                                                                                        |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `events_summary`, `events`, `event`                                      | The event log: a summary (start here, since a mark), a filtered list, one event in full     |
+| `status`, `accounts`, `groups`                                           | What's running: URLs and ports, accounts, groups                                            |
+| `mark`, `create_account`, `seed_records`, `create_group`, `group_member` | Drop a mark; make accounts and fill them; start groups, and join, admit and confirm members |
+| `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                |
+
+The first six only read, and say so in their annotations, so a client can allow them without asking. Answers are the event log's lines, not JSON dumps, and a list says when there's more and how to ask for it, so a diagnosis (a summary since a mark, then one failure in full) is a couple of thousand characters. Nothing secret is shown beyond what the event log keeps: `accounts` leaves passwords out unless asked for them with `passwords: true`, and an account made through `create_account` comes back without one.
+
+### A failing test's evidence
+
+Under Vitest, a failing test can bring what went wrong in the sandbox while it ran, so whoever reads the failure needn't know the log is there. In a [setup file](https://vitest.dev/config/setupfiles):
+
+```ts
+import { evidence } from "@saeris/terrarium/vitest";
+
+evidence(process.env.TERRARIUM_URL); // the sandboxes open in this process, and the one at this URL if it's set
+```
+
+Each test then drops a mark labelled with its full name as it starts, and a test that fails gets one more error, printed beside its own by the default reporter (in a CI log too) and kept in the JSON and JUnit reports. Here an assertion failed because signing in hadn't worked:
+
+```text
+ FAIL  src/profile.spec.ts > a profile > shows the display name after saving it
+TerrariumEvents: During this test the sandbox saw 2 events (#9–#10: 2 request), 2 failed, 0 on stderr:
+#9 08:43:50.586 ! request msw→pds:alice POST alice.terrarium.test/xrpc/com.atproto.server.createSession 401 46.2ms AuthenticationRequired: Invalid identifier or password
+#10 08:43:50.643 ! request msw→pds:alice POST alice.terrarium.test/xrpc/com.atproto.repo.putRecord 401 12.7ms AuthenticationRequired: Invalid authentication token [Bearer]
+More: terrarium.events.list({ since: "a profile > shows the display name after saving it" })
+```
+
+It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A passing test adds nothing. Tests that run at the same time against one sandbox can't have their events told apart, so a test that ran alongside others in its process names them, and a sandbox at a URL is said to hold other processes' events too, such as other test files'. A sandbox a test opens itself isn't read. It needs Vitest 5. Playwright Test isn't covered: a Playwright test can drop a mark and read the log itself, as above.
 
 ### Without an interceptor
 

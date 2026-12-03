@@ -30,14 +30,14 @@ const hostFor = (role: string): string =>
   `${role.toLowerCase().replaceAll(/[^a-z0-9-]/gu, "-")}.identities.internal`;
 
 /**
- * Where an implementation answers otherwise than the suite says it must, in the alpha Terrarium runs: Terrarium runs each as it is, so an app sees what it would see on the network. Each is a fact about the implementation, not the sandbox, and a fix upstream fails the test until it's taken off the list.
+ * Where an implementation answers otherwise than the suite says it must, in the beta Terrarium runs: Terrarium runs each as it is, so an app sees what it would see on the network. Each is a fact about the implementation, not the sandbox, and a fix upstream fails the test until it's taken off the list.
  */
 const DIFFERS: Record<EngineName, readonly { id: string; why: string }[]> = {
   cirrus: [],
   reference: [
     {
       id: "writes.delete-in-missing-space",
-      why: "deleteRecord in a space that doesn't exist, or was deleted, answers 200, where its lexicon declares SpaceNotFound (0.0.0-spaces-alpha-20261124235736)"
+      why: "deleteRecord in a space that doesn't exist, or was deleted, answers 200, where its lexicon declares SpaceNotFound (0.0.0-spaces-alpha-20261124235736, and unchanged in the beta, 0.6.1)"
     }
   ]
 };
@@ -141,7 +141,7 @@ describe.each<EngineName>(["cirrus", "reference"])(
           identities,
           syncerInbox: inbox.inbox
         },
-        suiteVersion: "0.1.0",
+        suiteVersion: "0.2.0",
         alphaBuild: ALPHA_BUILD
       });
     }, 600_000);
@@ -150,7 +150,7 @@ describe.each<EngineName>(["cirrus", "reference"])(
       await terrarium.dispose();
     });
 
-    it("passes every check the spaces alpha asks of a PDS, but where the implementation itself differs", () => {
+    it("passes every check the spaces beta asks of a PDS, but where the implementation itself differs", () => {
       const failed = report.results.filter(
         ({ status }) => status === "fail" || status === "error"
       );

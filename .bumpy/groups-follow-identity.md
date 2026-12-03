@@ -1,0 +1,5 @@
+---
+"@saeris/terrarium": minor
+---
+
+Terrarium finds a group where its DID document says it is, as the network does, so a group moved to another host is followed there. A group's `endpoint` and `handle`, in `groups()` and `group`, are the PDS and handle its document names now, not the host and handle it was made with; `joinGroup`, `admit` and `confirmMembership` go to the host the document names; Slingshot gives a group's handle from it too. The image CDN fetches blobs for any `did:plc` in the sandbox's directory from the host its document names, so it follows a move and serves groups made on a host directly. A group handle's `_atproto` lookup over DNS-over-HTTPS and a preloaded process's `node:dns` is answered by the host whose handle domain the handle is under, as its `/.well-known/atproto-did` already was, so a group made on a host directly resolves too, and every lookup of a handle under a host's domain is the sandbox's, never the real DNS-over-HTTPS service's. Terrarium's list of groups keeps the name a test gave each and its founder, and state files from earlier versions load as before.

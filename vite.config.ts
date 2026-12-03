@@ -31,6 +31,7 @@ export default defineConfig({
       "src/wrangler.ts",
       "src/register.ts",
       "src/vite.ts",
+      "src/vitest.ts",
       // Not imported: started as a process of its own by the reference PDS engine.
       "src/reference-child.ts"
     ],
@@ -45,6 +46,7 @@ export default defineConfig({
     include: ["**/*.{test,spec}.{ts,tsx}"],
     exclude: ["**/node_modules/**", "**/dist/**"],
     environment: "node",
+    setupFiles: ["src/__tests__/setup.ts"],
     passWithNoTests: true
   }
 });
