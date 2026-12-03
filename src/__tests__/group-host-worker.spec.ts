@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { admit, requestJoin, type GroupHostClient } from "../groups";
+import type { TerrariumEvent } from "../events";
 import {
   createTerrarium,
   type Account,
@@ -374,4 +377,140 @@ describe("several group hosts in one sandbox", () => {
       ask(terrarium, "https://guilds.terrarium.test/xrpc/count")
     ).resolves.toBe("1");
   }, 120_000);
+});
+
+const isRunning = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Whether anything takes a connection on `port` at `127.0.0.1`. */
+const answers = async (port: number): Promise<boolean> =>
+  new Promise((resolve) => {
+    const socket = connect({ host: "127.0.0.1", port });
+
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      resolve(false);
+    });
+  });
+
+/**
+ * A sandbox stops in a test's `afterAll`, which Vitest gives ten seconds. A process is asked to stop by closing its input, which the reference host, through `terrarium-group-host`, stops on; the reference console, SvelteKit's Node server, never reads its input, and waiting five seconds for it to hear its input close put every sandbox with a console half way to that limit, and past it on a busy machine. Three hosts in one sandbox, each a process standing in for one kind: one that stops when its input closes, with a console that doesn't; one that doesn't; and one that ignores a signal too, where a signal can be ignored.
+ */
+describe("stopping a sandbox's processes", () => {
+  const groupHost: GroupHostConfig[] = [
+    { command: PROCESS, console: [...PROCESS, "--ignore-input"] },
+    { name: "guilds", command: [...PROCESS, "--ignore-input"] },
+    {
+      name: "clubs",
+      command: [...PROCESS, "--ignore-input", "--ignore-signals"]
+    }
+  ];
+  let dir: string;
+  /** Each process's id and the port it answered on, by its component. */
+  const running = new Map<string, { pid: number; port: number }>();
+  let events: TerrariumEvent[];
+
+  /** When `from` was last `state`, in the sandbox's clock. */
+  const when = (from: string, state: string): number => {
+    const found = events.findLast(
+      (event) =>
+        event.kind === "lifecycle" &&
+        event.from === from &&
+        event.data.state === state
+    );
+
+    if (!found) {
+      throw new Error(`${from} was never ${state}.`);
+    }
+
+    return found.time;
+  };
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-stopping-"));
+
+    const terrarium = await createTerrarium({ dir, groupHost });
+    const ready = await terrarium.events.list({
+      kinds: ["lifecycle"],
+      limit: 1000
+    });
+
+    for (const [component, url] of [
+      ["host:groups", "https://groups.terrarium.test/xrpc/given"],
+      ["console:groups", "https://groups.internal/"],
+      ["host:guilds", "https://guilds.terrarium.test/xrpc/given"],
+      ["host:clubs", "https://clubs.terrarium.test/xrpc/given"]
+    ] as const) {
+      const at = ready.find(
+        (event) =>
+          event.kind === "lifecycle" &&
+          event.from === component &&
+          event.data.state === "ready"
+      );
+      // oxlint-disable-next-line eslint/no-await-in-loop -- four processes, asked one after another.
+      const { pid } = JSON.parse(await ask(terrarium, url)) as { pid: number };
+
+      running.set(component, {
+        pid,
+        port: Number(
+          new URL(at?.kind === "lifecycle" ? (at.data.url ?? "") : "").port
+        )
+      });
+    }
+
+    await terrarium.dispose();
+    events = await terrarium.events.list({ kinds: ["lifecycle"], limit: 1000 });
+  }, 120_000);
+
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  // Signalled as its input closes, it's gone in tens of milliseconds, a few hundred on a busy machine: a second is well clear of that, and well short of the five seconds it was given to hear its input close.
+  it("signals a console as it's stopped, since it never reads its input", () => {
+    expect(
+      when("console:groups", "stopped") - when("console:groups", "stopping")
+    ).toBeLessThan(1000);
+  });
+
+  // The reference host writes its database and blobs as it stops: signalled first, it might not have.
+  it("lets a host that stops when its input closes stop on its own", () => {
+    expect(existsSync(join(dir, "groups", "stopped"))).toBe(true);
+  });
+
+  // One that doesn't hear its input close is signalled after a second's grace, which the reference host's 0.1 to 0.3 seconds through WSL is well inside: half a second more covers its proxy closing and its data going on a busy machine, and fails at the five seconds it once waited.
+  it("signals a host that doesn't stop when its input closes, after a second", () => {
+    expect(
+      when("host:guilds", "stopped") - when("terrarium", "stopping")
+    ).toBeLessThan(2500);
+  });
+
+  // A process left running holds its port and its data directory, and a sandbox started again from the state directory finds them taken.
+  it("leaves nothing running, and every port free, even of a process that ignores a signal", async () => {
+    const left = await Promise.all(
+      [...running].map(async ([component, { pid, port }]) => ({
+        component,
+        running: isRunning(pid),
+        answering: await answers(port)
+      }))
+    );
+
+    expect(left).toEqual(
+      [...running.keys()].map((component) => ({
+        component,
+        running: false,
+        answering: false
+      }))
+    );
+  });
 });

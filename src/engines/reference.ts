@@ -319,15 +319,19 @@ export const startReference = async ({
     },
     async dispose() {
       stopping = true;
-      // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; made to if it doesn't.
+      // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung.
       child.stdin?.end();
 
       const timeout = setTimeout(() => {
         child.kill();
       }, 5000);
+      const kill = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 6000);
 
       await exited;
       clearTimeout(timeout);
+      clearTimeout(kill);
 
       if (dir === undefined) {
         await rm(data, { recursive: true, force: true, maxRetries: 5 });
