@@ -75,6 +75,8 @@
     "@did-plc/lib": "1.0.0",
     "@getcirrus/pds": "0.20.1",
     "@getcirrus/space-conformance": "0.1.0",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "@saeris/configs": "^1.7.0",
     "@types/node": "^26.6.6",
     "@types/node-forge": "^1.3.14",
@@ -118,6 +120,7 @@
   "bin": "./dist/cli.mjs",
   "peerDependencies": {
     "@atproto/pds": "0.0.0-spaces-alpha-20261124235736",
+    "@modelcontextprotocol/server": "^2.4.0",
     "msw": "^3.0.0",
     "playwright-core": "^1.48.0",
     "vite": "*",
@@ -125,6 +128,9 @@
   },
   "peerDependenciesMeta": {
     "@atproto/pds": {
+      "optional": true
+    },
+    "@modelcontextprotocol/server": {
       "optional": true
     },
     "msw": {

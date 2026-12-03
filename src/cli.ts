@@ -363,6 +363,13 @@ const app = command(
       url
     )
   ),
+  command(
+    name("mcp"),
+    description(
+      "Serve the sandbox at --url to a coding agent as MCP tools, over stdio: its event log, accounts and groups to read, and marks, accounts, records, groups and Jetstream faults to make. Needs @modelcontextprotocol/server installed"
+    ),
+    url
+  ),
   command(name("health"), description("Check the sandbox is up"), url)
 );
 
@@ -699,6 +706,24 @@ if (!result.ok) {
         method: "POST",
         body: JSON.stringify({ label: result.model.label })
       });
+      break;
+    }
+    case "/mcp": {
+      // Only imported here: the MCP SDK is an optional peer, installed by whoever serves an agent.
+      const served = await import("./mcp").catch((error: unknown) => {
+        if (String(error).includes("@modelcontextprotocol/server")) {
+          console.error(
+            "terrarium mcp needs @modelcontextprotocol/server: install it beside @saeris/terrarium, such as with `npm install --save-dev @modelcontextprotocol/server`."
+          );
+          process.exitCode = 1;
+
+          return undefined;
+        }
+
+        throw error;
+      });
+
+      await served?.serveMcp(result.model.url);
       break;
     }
     case "/health": {

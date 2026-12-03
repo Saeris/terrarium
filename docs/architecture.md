@@ -364,6 +364,8 @@ What it can't see:
 - Bodies: a successful answer's and a request's are never read, except a form body's `client_assertion`; a refusal's first 4 KB are, from a copy.
 - A child process's last line, when it exits without ending it.
 
+Its readers are the API's `terrarium.events`, the control API's `/events` routes, `terrarium events`, and `terrarium mcp` (`src/mcp.ts`), which serves those routes to a coding agent as MCP tools over stdio, one control API call per tool, alongside the routes for accounts, groups, records and Jetstream's faults. It holds no state and reaches the log only through the control API, so it sees exactly what the CLI sees, in the same one-line forms; the MCP SDK (`@modelcontextprotocol/server`) is an optional peer, loaded only by that command.
+
 Times are the sandbox's clock, its Node process's `Date.now()`, which a Worker's clock can run ahead of (see the clocks row in [Where Miniflare is not Cloudflare](#where-miniflare-is-not-cloudflare)): a JWT's `iat` beside that clock is how a token stamped by a Worker in the sandbox's future shows. A request's time is when it reached the router, and its duration ends at the answer's headers.
 
 ## 3. Terrarium and Cloudflare

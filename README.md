@@ -212,7 +212,7 @@ Start a sandbox, and leave it running:
 terrarium start                       # keeps its state in ./.terrarium
 ```
 
-At a terminal it prints a summary. Run from a script or by an agent, it prints one line of JSON once it's ready, with the control API's, the PLC directory's and Jetstream's URLs and every account.
+At a terminal it prints a summary. Run from a script or by an agent, it prints one line of JSON once it's ready, with the control API's, the PLC directory's and Jetstream's URLs and every account. A coding agent can also use the running sandbox through [MCP tools](#for-coding-agents-over-mcp).
 
 Then, from another shell, make accounts as you need them and fill them with records. Every command prints JSON, and `terrarium --help` (or `--help` after any command) says what it takes.
 
@@ -547,6 +547,34 @@ const full = await terrarium.events.get(failures[0].seq);
 No token, password, cookie, DPoP proof or client assertion is ever kept: an event says one was sent, and a JWT's `iss`, `sub`, `aud`, `lxm`, `iat` and `exp`, never the JWT. Secret-looking headers and query parameters are kept as `[redacted]`. Bodies aren't read, but for a refusal's first 4 KB and a form body's `client_assertion`, each from a copy, so the real reader gets its body as it comes.
 
 The last 10,000 events are kept, and with a state directory they're in `events.jsonl` too, so a sandbox started again goes on from where it stopped. What the log can't see, such as one Durable Object calling another inside a host, is in [the architecture document](./docs/architecture.md#what-the-event-log-sees). `terrarium.fetch(request, { from })` and `outbound(terrarium, { from })` name who a request came from, for code that hands the sandbox requests itself.
+
+### For coding agents, over MCP
+
+`terrarium mcp` serves a running sandbox to a coding agent as [MCP](https://modelcontextprotocol.io) tools over stdio, so it can find out why something failed, and drive the sandbox, without shelling out or reading logs. Like the CLI, it's a thin client of the control API at `--url` (or `TERRARIUM_URL`): it starts nothing, and when no sandbox is running every tool says so and how to start one. It needs the MCP SDK beside Terrarium:
+
+```bash
+npm install --save-dev @modelcontextprotocol/server
+claude mcp add --scope project terrarium -- npx terrarium mcp   # Claude Code; on Windows: -- cmd /c npx terrarium mcp
+```
+
+Or, for any MCP client, in its config (Claude Code's is `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "terrarium": { "command": "npx", "args": ["terrarium", "mcp"] }
+  }
+}
+```
+
+| Tool                                                                     | Does                                                                                        |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `events_summary`, `events`, `event`                                      | The event log: a summary (start here, since a mark), a filtered list, one event in full     |
+| `status`, `accounts`, `groups`                                           | What's running: URLs and ports, accounts, groups                                            |
+| `mark`, `create_account`, `seed_records`, `create_group`, `group_member` | Drop a mark; make accounts and fill them; start groups, and join, admit and confirm members |
+| `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                |
+
+The first six only read, and say so in their annotations, so a client can allow them without asking. Answers are the event log's lines, not JSON dumps, and a list says when there's more and how to ask for it, so a diagnosis (a summary since a mark, then one failure in full) is a couple of thousand characters. Nothing secret is shown beyond what the event log keeps: `accounts` leaves passwords out unless asked for them with `passwords: true`, and an account made through `create_account` comes back without one.
 
 ### Without an interceptor
 
