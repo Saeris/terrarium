@@ -175,7 +175,7 @@ const createMcpServer = (url: string): McpServer => {
     "events_summary",
     {
       description:
-        'Start here when something in the sandbox failed. Sums up the event log in a few lines: how many events of each kind, how many requests failed, went to the real network or were refused, the marks, and the last 20 failures, one line each as `#seq time ! kind from→to what` (a failed request\'s line has its status, error and how it was authenticated). Typical first call: { "since": "<the mark you dropped>" }, or {} for the whole log. Then call event with a failure\'s seq to see it in full.',
+        'Start here when something in the sandbox failed. Sums up the event log in a few lines: how many events of each kind, how many requests failed, went to the real network or were refused, the marks, and the last 20 failures, one line each as `#seq time ! kind from→to what` (a failed request\'s line has its status, error and how it was authenticated); then the requests in flight for over 2 s now, oldest first, each waiting for an answer or answered but not yet delivered to the browser, which is where a hang shows. Typical first call: { "since": "<the mark you dropped>" }, or {} for the whole log. Then call event with a failure\'s seq to see it in full.',
       inputSchema: input<Bounds>({
         since: bound("after"),
         until: bound("before"),

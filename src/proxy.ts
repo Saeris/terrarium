@@ -303,8 +303,16 @@ export const startProxy = async (
     DOH_HOSTS.has(hostname) ||
     terrarium.accounts().some(({ handle }) => handle === hostname);
 
-  const answer = async (request: Request): Promise<Response> =>
-    terrarium.owns(request.url)
+  const answer = async (
+    request: Request,
+    outgoing: ServerResponse
+  ): Promise<Response> => {
+    // In flight until its answer has been written to the browser's connection, or the connection has closed: an answer the sandbox gave that never reached the browser is otherwise one the log says was answered. A browser already gone while its request was read has nothing to be delivered.
+    if (!outgoing.destroyed) {
+      outgoing.once("close", terrarium.events.hold(request));
+    }
+
+    return terrarium.owns(request.url)
       ? terrarium.fetch(request, { from })
       : observe(terrarium.events, request, from, async (trace) => {
           trace.to = unowned === "refuse" ? "refused" : "network";
@@ -313,6 +321,7 @@ export const startProxy = async (
             ? new Response(refuse(request.url), { status: 502 })
             : upstream(request);
         });
+  };
   /** A tunnel to somewhere the sandbox doesn't answer, opened or refused: what's said inside it isn't seen. */
   const tunnelled = (target: string, to: string, status: number): void => {
     terrarium.events.record({
@@ -330,7 +339,8 @@ export const startProxy = async (
 
     void respond(outgoing, async () =>
       answer(
-        await toRequest(incoming, `https://${target}${incoming.url ?? "/"}`)
+        await toRequest(incoming, `https://${target}${incoming.url ?? "/"}`),
+        outgoing
       )
     );
   });
@@ -370,7 +380,7 @@ export const startProxy = async (
       }
 
       // A plain http:// request, in the absolute form proxies are sent.
-      return answer(await toRequest(incoming, path));
+      return answer(await toRequest(incoming, path), outgoing);
     });
   });
 

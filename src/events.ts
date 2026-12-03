@@ -204,6 +204,24 @@ export interface EventQuery {
   readonly limit?: number | undefined;
 }
 
+/** A request the sandbox hasn't finished with, as it stands now. */
+export interface InFlight {
+  /** When it reached the sandbox, by the sandbox's clock. */
+  readonly time: number;
+  readonly from?: string;
+  /** Where it went, as far as the router has found out. */
+  readonly to: string;
+  readonly method: string;
+  /** Its origin and path, as its event has them. */
+  readonly url: string;
+  /** `waiting` for its answer, or `answered` and still being written to the browser that asked, by the proxy for browsers. */
+  readonly phase: "waiting" | "answered";
+  /** Its event, once it's answered. */
+  readonly seq?: number;
+  /** Milliseconds it has been in its phase: since it arrived, or since it was answered. */
+  readonly ms: number;
+}
+
 export interface EventSummary {
   /** The first and last `seq` it covers, when there are any. */
   readonly first?: number;
@@ -226,13 +244,29 @@ export interface EventSummary {
     readonly seq: number;
     readonly label: string;
   }>;
+  /** Requests in flight for over two seconds now, whatever the query: how many in each phase, and the oldest five. */
+  readonly inFlight: {
+    readonly waiting: number;
+    readonly answered: number;
+    readonly oldest: readonly InFlight[];
+  };
 }
 
 export interface EventLog {
   /** Add an event. */
   record(event: NewEvent): TerrariumEvent;
-  /** Add an event that's still being put together, such as a request whose refusal is being read. It takes its place in the log now, and reads wait a moment for it. */
-  recordLater(event: Promise<NewEvent | undefined>): void;
+  /** Add an event that's still being put together, such as a request whose refusal is being read. It takes its place in the log now, and reads wait a moment for it. Returns the `seq` it will have. */
+  recordLater(event: Promise<NewEvent | undefined>): number;
+  /** Count a request as in flight until the function this returns is called, with its event's `seq` once it's answered, or with nothing when it failed: what `observe` does for each request it sends on. */
+  begin(
+    request: Request,
+    from: string | undefined,
+    trace: Trace
+  ): (seq?: number) => void;
+  /** Keep a request in flight once it's answered, until the function this returns is called: the proxy for browsers keeps each one until its answer has been written to the browser's connection, or the connection has closed. */
+  hold(request: Request): () => void;
+  /** The requests the sandbox hasn't finished with, oldest first: each from when it reaches the sandbox until it's answered, or for one the proxy for browsers holds, until its answer is delivered. Kept in memory only, never in the log. */
+  inFlight(): InFlight[];
   /** Drop a labelled mark into the log, as a test does when it starts, so its events can be read since the mark. */
   mark(label: string): TerrariumEvent;
   /** Events, oldest first, without their detail. */
@@ -255,6 +289,14 @@ const BODY_CAP = 4096;
 const SETTLE_MS = 100;
 
 const DEFAULT_LIMIT = 50;
+
+/**
+ * How long a request has to be in flight before a summary lists it. The slowest answer in Terrarium's own suite, on a machine with every core busy, took 0.42 s (the reference PDS checking a password), so two seconds is past any ordinary request and still short of Vitest's five-second test timeout. Streams never count against it: a WebSocket, a firehose or a Jetstream subscription isn't a request the router waits on, and a streamed body's request is answered once its headers are.
+ */
+const IN_FLIGHT_MS = 2000;
+
+/** How many of the requests in flight a summary lists. */
+const IN_FLIGHT_SHOWN = 5;
 
 export const isEvent = (value: unknown): value is TerrariumEvent =>
   typeof value === "object" &&
@@ -291,6 +333,15 @@ const reopen = (file: string): TerrariumEvent[] => {
   return kept;
 };
 
+/** A request in flight, as the log keeps it: where it's gone is read from its trace as it's asked for. */
+interface Flight {
+  readonly time: number;
+  readonly from: string | undefined;
+  readonly trace: Trace;
+  seq?: number;
+  answered?: number;
+}
+
 const withoutDetail = (event: TerrariumEvent): TerrariumEvent => {
   if (event.kind !== "request" || event.detail === undefined) {
     return event;
@@ -307,6 +358,10 @@ const withoutDetail = (event: TerrariumEvent): TerrariumEvent => {
 export const createEventLog = (file?: string): EventLog => {
   const events: TerrariumEvent[] = file === undefined ? [] : reopen(file);
   const pending = new Set<Promise<unknown>>();
+  /** The requests in flight, by the request, oldest first: a map's order is the order they came in. Only ever added to and taken from as each request goes by, so keeping it never makes a request wait. */
+  const flights = new Map<Request, Flight>();
+  /** The requests the proxy for browsers is still to deliver the answers to. */
+  const held = new WeakSet<Request>();
   let next = (events.at(-1)?.seq ?? 0) + 1;
   let queued: string[] = [];
   let flushing: NodeJS.Immediate | undefined;
@@ -413,6 +468,27 @@ export const createEventLog = (file?: string): EventLog => {
     return found.seq;
   };
 
+  const inFlight = (): InFlight[] => {
+    const now = Date.now();
+
+    return [...flights].map(
+      ([request, { time, from, trace, seq, answered }]) => {
+        const url = new URL(request.url);
+
+        return {
+          time,
+          ...(from !== undefined && { from }),
+          to: trace.to,
+          method: request.method,
+          url: `${url.origin}${url.pathname}`,
+          phase: answered === undefined ? "waiting" : "answered",
+          ...(seq !== undefined && { seq }),
+          ms: now - (answered ?? time)
+        };
+      }
+    );
+  };
+
   const within = ({
     since,
     until,
@@ -453,7 +529,36 @@ export const createEventLog = (file?: string): EventLog => {
           }
         })()
       );
+
+      return seq;
     },
+    begin(request, from, trace) {
+      const flight: Flight = { time: Date.now(), from, trace };
+
+      flights.set(request, flight);
+
+      return (seq) => {
+        if (seq !== undefined && held.has(request)) {
+          flight.seq = seq;
+          flight.answered = Date.now();
+        } else if (flights.get(request) === flight) {
+          flights.delete(request);
+        }
+      };
+    },
+    hold(request) {
+      held.add(request);
+
+      return () => {
+        held.delete(request);
+
+        // Still waiting for its answer, it's still the sandbox's to finish.
+        if (flights.get(request)?.answered !== undefined) {
+          flights.delete(request);
+        }
+      };
+    },
+    inFlight,
     mark: (label) => record({ kind: "mark", data: { label } }),
     async list(query = {}) {
       await settled();
@@ -489,6 +594,9 @@ export const createEventLog = (file?: string): EventLog => {
       const kinds: Partial<Record<EventKind, number>> = {};
       const requests = { total: 0, failed: 0, network: 0, refused: 0 };
       const failures = covered.filter((event) => event.failed === true);
+      const stuck = inFlight().filter(
+        ({ time }) => Date.now() - time > IN_FLIGHT_MS
+      );
 
       for (const event of covered) {
         kinds[event.kind] = (kinds[event.kind] ?? 0) + 1;
@@ -515,7 +623,12 @@ export const createEventLog = (file?: string): EventLog => {
           event.kind === "mark"
             ? [{ seq: event.seq, label: event.data.label }]
             : []
-        )
+        ),
+        inFlight: {
+          waiting: stuck.filter(({ phase }) => phase === "waiting").length,
+          answered: stuck.filter(({ phase }) => phase === "answered").length,
+          oldest: stuck.slice(0, IN_FLIGHT_SHOWN)
+        }
       };
     },
     flush() {
@@ -807,10 +920,10 @@ const queryOf = (url: URL): Record<string, string> | undefined => {
 const XRPC = /^\/xrpc\/(?<nsid>[^/]+)$/u;
 
 /**
- * Send a request on, and record it: where it came from, where it went (`send` says, through `trace`), its status and how long the answer took, how it was authenticated, and why it was refused. Its body and the answer's are left for their own readers: a client assertion and a refusal's reason are read from copies, alongside them, and the event is recorded once both are in.
+ * Send a request on, and record it: where it came from, where it went (`send` says, through `trace`), its status and how long the answer took, how it was authenticated, and why it was refused. Its body and the answer's are left for their own readers: a client assertion and a refusal's reason are read from copies, alongside them, and the event is recorded once both are in. Until it's answered, it's in flight.
  */
 export const observe = async (
-  log: Pick<EventLog, "record" | "recordLater">,
+  log: Pick<EventLog, "record" | "recordLater" | "begin">,
   request: Request,
   from: string | undefined,
   send: (trace: Trace) => Promise<Response>
@@ -818,6 +931,7 @@ export const observe = async (
   const time = Date.now();
   const started = performance.now();
   const trace: Trace = { to: "none" };
+  const landed = log.begin(request, from, trace);
   // Only a form body is read before the request goes on, from a copy made now: everything else is worked out once it has been answered, off its way.
   const assertion = assertionOf(request);
 
@@ -874,6 +988,7 @@ export const observe = async (
   } catch (error) {
     const ms = performance.now() - started;
 
+    landed();
     log.recordLater(
       (async (): Promise<NewEvent> =>
         event(undefined, ms, {
@@ -902,12 +1017,12 @@ export const observe = async (
       : undefined;
 
   if (copy === undefined && assertion === undefined) {
-    log.record(event(status, ms, { headers }));
+    landed(log.record(event(status, ms, { headers })).seq);
 
     return response;
   }
 
-  log.recordLater(
+  const seq = log.recordLater(
     (async (): Promise<NewEvent> => {
       const claims = await assertion;
 
@@ -933,6 +1048,8 @@ export const observe = async (
       return event(status, ms, { headers, claims, ...(await refusalOf(copy)) });
     })()
   );
+
+  landed(seq);
 
   return response;
 };
@@ -1076,7 +1193,33 @@ export const formatEvent = (event: TerrariumEvent): string => {
   return `#${String(event.seq)} ${clock(event.time)}${event.failed ? " !" : ""} ${event.kind}${route} ${summaryOf(event)}`;
 };
 
-/** A summary as a few lines: what it covers, the requests, the marks, then each failure. */
+const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
+
+/** The requests a summary found in flight, as a line saying how many, then one line each for the oldest: nothing when there are none. */
+export const formatInFlight = ({
+  waiting,
+  answered,
+  oldest
+}: EventSummary["inFlight"]): string[] =>
+  waiting + answered === 0
+    ? []
+    : [
+        `in flight over ${String(IN_FLIGHT_MS / 1000)}s: ${[
+          ...(answered > 0
+            ? [`${String(answered)} answered but not delivered`]
+            : []),
+          ...(waiting > 0 ? [`${String(waiting)} waiting for an answer`] : [])
+        ].join(", ")}:`,
+        ...oldest.map(
+          ({ seq, phase, ms, from, to, method, url }) =>
+            `${seq === undefined ? "" : `#${String(seq)} `}${phase === "waiting" ? "waiting" : "answered, not delivered"} for ${seconds(ms)}: ${from ?? "?"}→${to} ${method} ${url.replace(/^https?:\/\//u, "")}`
+        ),
+        ...(waiting + answered > oldest.length
+          ? [`…and ${String(waiting + answered - oldest.length)} more.`]
+          : [])
+      ];
+
+/** A summary as a few lines: what it covers, the requests, the marks, then each failure, and what's in flight now. */
 export const formatSummary = (summary: EventSummary): string =>
   [
     summary.first === undefined
@@ -1093,5 +1236,6 @@ export const formatSummary = (summary: EventSummary): string =>
         ]
       : []),
     `failures: ${String(summary.failed)}${summary.failed > summary.failures.length ? `, the last ${String(summary.failures.length)}:` : ""}`,
-    ...summary.failures.map(formatEvent)
+    ...summary.failures.map(formatEvent),
+    ...formatInFlight(summary.inFlight)
   ].join("\n");

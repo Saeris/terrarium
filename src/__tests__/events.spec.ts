@@ -2,6 +2,7 @@ import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Request as WorkerRequest } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
@@ -399,6 +400,86 @@ describe("the event log", () => {
     await expect(
       terrarium.events.list({ since: "never dropped" })
     ).rejects.toThrow("There's no mark called never dropped.");
+  });
+
+  // The log records a request once it's answered, so one the sandbox never answered left no trace at all, and a test that hung on it read as a clean run until it timed out. What's still waiting has to be visible, with how long, and gone once answered; the summary names it only once it has waited longer than an ordinary request ever takes, so it stays a few lines.
+  it("lists a request still waiting for its answer, with how long it has waited, until it's answered", async () => {
+    const { promise: held, resolve: answer } =
+      Promise.withResolvers<Response>();
+
+    terrarium.mount("waits.example.test", async () => held);
+
+    const response = terrarium.fetch(
+      new Request("https://waits.example.test/feed"),
+      { from: "msw" }
+    );
+
+    await expect
+      .poll(() => terrarium.events.inFlight())
+      .toEqual([
+        expect.objectContaining({
+          from: "msw",
+          to: "app:waits.example.test",
+          method: "GET",
+          url: "https://waits.example.test/feed",
+          phase: "waiting",
+          ms: expect.any(Number)
+        })
+      ]);
+    // Young enough to be any request: not one to tell a reader about.
+    await expect(terrarium.events.summary()).resolves.toMatchObject({
+      inFlight: { waiting: 0, answered: 0, oldest: [] }
+    });
+
+    await sleep(2100);
+
+    const summary = await terrarium.events.summary();
+
+    expect(summary.inFlight).toMatchObject({
+      waiting: 1,
+      answered: 0,
+      oldest: [{ phase: "waiting", url: "https://waits.example.test/feed" }]
+    });
+    expect(summary.inFlight.oldest[0]?.ms).toBeGreaterThan(2000);
+    expect(formatSummary(summary)).toMatch(
+      /^in flight over 2s: 1 waiting for an answer:\nwaiting for 2\.\ds: msw→app:waits\.example\.test GET waits\.example\.test\/feed$/mu
+    );
+
+    answer(new Response("at last"));
+    await expect((await response).text()).resolves.toBe("at last");
+    expect(terrarium.events.inFlight()).toEqual([]);
+  });
+
+  // Keeping track of what's in flight is in every request's path: if it could make one request wait on another, a stall would spread to everything behind it, and the record of a hang would make hangs of its own.
+  it("answers another request while many are still waiting, without waiting on them", async () => {
+    const { promise: released, resolve: release } =
+      Promise.withResolvers<true>();
+
+    terrarium.mount("stalls.example.test", async () => {
+      await released;
+
+      return new Response("late");
+    });
+
+    const stalled = Array.from({ length: 500 }, async (_, at) =>
+      terrarium.fetch(new Request(`https://stalls.example.test/${String(at)}`))
+    );
+
+    await expect.poll(() => terrarium.events.inFlight()).toHaveLength(500);
+
+    const started = performance.now();
+    const other = await terrarium.fetch(
+      new Request("https://plc.directory/_health")
+    );
+
+    expect(other.status).toBe(200);
+    // Answered past them, while every one of them is still waiting.
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(terrarium.events.inFlight()).toHaveLength(500);
+
+    release(true);
+    await Promise.all(stalled);
+    expect(terrarium.events.inFlight()).toEqual([]);
   });
 
   // The CLI and an MCP tool read the log over the control API: each question they ask has to be one call.
