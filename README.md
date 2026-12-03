@@ -550,6 +550,8 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 
 ## 🚧 Not yet
 
+Every service the atmosphere has, what the sandbox runs for each, and where it differs from the network are mapped in [the architecture document](./docs/architecture.md).
+
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
