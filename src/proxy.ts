@@ -12,7 +12,10 @@ import {
 } from "node:http";
 import { connect, type Socket } from "node:net";
 import { buffer } from "node:stream/consumers";
-import { createSecureContext, TLSSocket, type SecureContext } from "node:tls";
+import {
+  createServer as createTlsServer,
+  type Server as TlsServer
+} from "node:tls";
 import forge from "node-forge";
 import * as v from "valibot";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -258,28 +261,40 @@ export const startProxy = async (
   }: ProxyOptions
 ): Promise<Proxy> => {
   const authority = await loadAuthority(file);
-  const contexts = new Map<string, SecureContext>();
+  /**
+   * What decrypts the connections tunnelled to each place the sandbox answers at: a TLS server of Node's own, listening nowhere, handed each connection, by its target. Not a `TLSSocket` made by hand, which never hears of a TLS error once its handshake is done: the connection is left open, the HTTP server inside never finishes another answer on it, and the browser waits on its next request forever. Such an error needn't even be the connection's own: OpenSSL keeps errors per thread, and one left behind by anything else in the process, as Mock Service Worker leaves one whenever `fetch` offers back the TLS session it made up, is taken as its own by whichever connection reads next. On a server of Node's the error ends the connection, as on any HTTPS server, and a browser sends again the request it was waiting on there.
+   */
+  const decrypters = new Map<string, TlsServer>();
   /** The host each decrypted connection was opened to, since a request on it names only its path. */
   const targets = new WeakMap<object, string>();
   const sockets = new WebSocketServer({ noServer: true });
   /** Every connection a browser has opened a tunnel on, which the servers stop counting as theirs once it's a tunnel, so closing ends them itself. Otherwise closing waits for the browser to close each one, and forever for a tunnel whose far end hung up: that one isn't read any more, so a browser that says anything more on it before it goes is never heard to go. */
   const tunnels = new Set<Socket>();
 
-  const contextFor = (hostname: string): SecureContext => {
-    const found = contexts.get(hostname);
+  const decrypterFor = (hostname: string, target: string): TlsServer => {
+    const found = decrypters.get(target);
 
     if (found) {
       return found;
     }
 
-    const context = createSecureContext({
+    const decrypter = createTlsServer({
       key: authority.hostKey,
-      cert: `${certificateFor(authority, hostname)}${authority.caCert}`
+      cert: `${certificateFor(authority, hostname)}${authority.caCert}`,
+      ALPNProtocols: ["http/1.1"]
     });
 
-    contexts.set(hostname, context);
+    decrypter.on("secureConnection", (tls) => {
+      tls.on("error", () => {
+        tls.destroy();
+      });
+      targets.set(tls, target);
+      // oxlint-disable-next-line eslint/no-use-before-define -- the server for what's inside, which these hand their connections to.
+      inner.emit("connection", tls);
+    });
+    decrypters.set(target, decrypter);
 
-    return context;
+    return decrypter;
   };
 
   /** Whether the sandbox answers anything at this host, so the proxy has to see inside its connections. A DNS-over-HTTPS service or a real domain an account holds as its handle is the sandbox's for some requests only, and the rest go on where they were going. */
@@ -407,20 +422,10 @@ export const startProxy = async (
       socket.unshift(head);
     }
 
-    const tls = new TLSSocket(socket, {
-      isServer: true,
-      secureContext: contextFor(hostname),
-      ALPNProtocols: ["http/1.1"]
-    });
-
-    tls.on("error", () => {
-      tls.destroy();
-    });
-    targets.set(
-      tls,
+    decrypterFor(
+      hostname,
       targetPort === "" ? hostname : `${hostname}:${targetPort}`
-    );
-    inner.emit("connection", tls);
+    ).emit("connection", socket);
   });
 
   await new Promise<void>((resolve, reject) => {
