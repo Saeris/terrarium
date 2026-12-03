@@ -9,7 +9,11 @@ import { chromeFlags, proxyOf } from "./browser";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
-import { GROUP_CONSOLE_HOST } from "./engines/group-host";
+import {
+  consoleOf,
+  DEFAULT_GROUP_HOST,
+  groupHostNames
+} from "./engines/group-host";
 import type { Account, Group, Terrarium } from "./terrarium";
 
 /**
@@ -388,11 +392,8 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
   }
 };
 
-/** Whether the page is on the group host's console. */
-const onConsole = (url: URL): boolean => url.hostname === GROUP_CONSOLE_HOST;
-
 /**
- * Approve an app's sign-in as a group, as a member does, once the app under test has sent the page to the group's host: on the host's console at `https://groups.internal`, the member signs in as themselves first if they haven't in this browser (their handle, then their own PDS's page, as `signIn` does it), then signs the app in as the group with what their roles allow. Resolves when the host has sent the page back to the app. When the member can't sign it in as that group, it throws with what the page says.
+ * Approve an app's sign-in as a group, as a member does, once the app under test has sent the page to the group's host: on the host's console at `https://groups.internal` (or the console of the host the group's `endpoint` names, in a sandbox with more than one), the member signs in as themselves first if they haven't in this browser (their handle, then their own PDS's page, as `signIn` does it), then signs the app in as the group with what their roles allow. Resolves when the host has sent the page back to the app. When the member can't sign it in as that group, it throws with what the page says.
  *
  *     await page.getByRole("button", { name: "Sign in as a group" }).click();
  *     await signInAsGroup(page, bob, club);
@@ -400,8 +401,14 @@ const onConsole = (url: URL): boolean => url.hostname === GROUP_CONSOLE_HOST;
 export const signInAsGroup = async (
   page: Page,
   member: Account,
-  group: Pick<Group, "did" | "handle">
+  group: Pick<Group, "did" | "handle"> & Partial<Pick<Group, "endpoint">>
 ): Promise<void> => {
+  const consoleHost =
+    group.endpoint === undefined
+      ? groupHostNames(DEFAULT_GROUP_HOST).console
+      : consoleOf(group.endpoint);
+  /** Whether the page is on the group's host's console. */
+  const onConsole = (url: URL): boolean => url.hostname === consoleHost;
   /** The approval page, once its script is running: its sign-in dialog and its way back to the app need it. */
   const approval = async (): Promise<void> => {
     await page.waitForURL(

@@ -416,6 +416,28 @@ const terrarium = await createTerrarium({
 
 Its variables are the settings a command is given, by the reference host's names: `PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `HANDLE_RESOLVERS`, `CONSOLE_URL`, `RATE_LIMITS`, `GROUP_FOUNDERS`, `PDS_CRAWLERS` and `ACTOR_SEARCH`. Each name in `secrets` is bound to a secp256k1 private key as 64 hex digits, made the first time the sandbox starts it and kept in the state directory's `groups` folder (`secrets.json`), beside its Durable Objects, each SQLite-backed, and its R2 buckets: so its groups and its own identity survive a restart. Without a state directory they're in memory. Everything it asks of anyone goes to the sandbox through Miniflare's outbound service, and anything the sandbox doesn't own is refused. It answers at `https://groups.terrarium.test` and at every group's handle under `.groups.test`, with nothing to set up for each, and on this machine at `127.0.0.1` (on `port`, or a free one), where its console reaches it.
 
+#### Several group hosts
+
+A sandbox can run more than one group host, to test a group moving from one to another, say. Give `groupHost` a list, and each host but one a `name`, which its addresses are made from as the one host's are from `groups`: a host called `guilds` is at `https://guilds.terrarium.test` (its DID is `did:web:guilds.terrarium.test`), its groups' handles are under `.guilds.test`, and its console, if it has one, is at `https://guilds.internal`. Each has its own settings, ports, keys and data (in the state directory's `group-hosts/guilds` folder), and they all share the sandbox's PLC directory, PDSes and Jetstream. Commands and Workers can be mixed. A name is lowercase letters, digits and dashes, and not an account's, whose PDS would be at the same address.
+
+```ts
+const terrarium = await createTerrarium({
+  groupHost: [
+    { worker }, // groups.terrarium.test
+    { name: "guilds", worker } // guilds.terrarium.test
+  ]
+});
+
+await terrarium.createGroup({ name: "club", founder: "alice" }); // club.groups.test, on the first host
+const crew = await terrarium.createGroup({
+  name: "crew", // crew.guilds.test
+  founder: "alice",
+  host: "guilds"
+});
+```
+
+`createGroup` makes a group on the host its `host` names, the first when left out, and the group's `endpoint` is that host's URL. `joinGroup`, `admit` and `confirmMembership` go to the host a group was made on, and `signInAsGroup` approves on the console of the host its `endpoint` names. `serviceAuth` and `writeAsGroup` call whichever host they're given: `{ fetch: terrarium.fetch, host: crew.endpoint, did: "did:web:guilds.terrarium.test" }`. `terrarium.groupHost` is the first host's URL. A group that moves is the hosts' business: Terrarium still lists it on the host it was made on, so reach the host it moved to through `serviceAuth` and `writeAsGroup`.
+
 ### On a LAN
 
 One machine runs the sandbox, and everyone else develops against it from their own laptops, as at a hackathon. Start it on an address the others can reach (its LAN address, or `0.0.0.0` for all of them), and let the control API's port (2580), Jetstream's (2584) and the proxy's (2586) through that machine's firewall. The PLC directory's port (2582) and the PDS ports (from 2600) matter only to clients nothing intercepts, such as `curl` at an account's `local` address, which the control API gives at the address its caller reached it by:
@@ -459,24 +481,24 @@ A seed file is a list of records, or an object with a `records` list. `$type` de
 
 The CLI is a thin client for the running sandbox's control API on `http://127.0.0.1:2580`, which `curl` can use as well:
 
-| Request                                                                          | Does                                                        |
-| -------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `GET /accounts`                                                                  | Every account                                               |
-| `POST /accounts` `{ name, handle?, password?, engine? }`                         | A new account, on its own Cirrus or the reference PDS       |
-| `GET /accounts/:name`                                                            | One account                                                 |
-| `POST /accounts/:name/records`                                                   | Seed records, as in a seed file                             |
-| `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]`                        | Publish lexicons from the account                           |
-| `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members? }` | The group host's groups, and a new one                      |
-| `GET /groups/:name`                                                              | One group                                                   |
-| `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`          | An account asks to join, then its founder lets it in        |
-| `POST /groups/:name/confirm` `{ account }`                                       | The account's side of its membership, as its app writes it  |
-| `GET /jetstream`                                                                 | Which faults are switched on                                |
-| `POST /jetstream/pause`, `/jetstream/resume`                                     | Hold events back, then release them                         |
-| `POST /jetstream/ignore/:name`, `/heed/:name`                                    | Stop, then start, carrying an account                       |
-| `GET /apps`, `POST /apps` `{ host, url }`                                        | Apps elsewhere on the LAN, put inside the sandbox           |
-| `DELETE /apps/:host`                                                             | Take an app out                                             |
-| `GET /proxy`                                                                     | The proxy's port, and what Chrome needs to trust it         |
-| `GET /health`                                                                    | The PLC and Jetstream URLs, and how many accounts there are |
+| Request                                                                                 | Does                                                        |
+| --------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `GET /accounts`                                                                         | Every account                                               |
+| `POST /accounts` `{ name, handle?, password?, engine? }`                                | A new account, on its own Cirrus or the reference PDS       |
+| `GET /accounts/:name`                                                                   | One account                                                 |
+| `POST /accounts/:name/records`                                                          | Seed records, as in a seed file                             |
+| `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]`                               | Publish lexicons from the account                           |
+| `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` | The group hosts' groups, and a new one                      |
+| `GET /groups/:name`                                                                     | One group                                                   |
+| `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`                 | An account asks to join, then its founder lets it in        |
+| `POST /groups/:name/confirm` `{ account }`                                              | The account's side of its membership, as its app writes it  |
+| `GET /jetstream`                                                                        | Which faults are switched on                                |
+| `POST /jetstream/pause`, `/jetstream/resume`                                            | Hold events back, then release them                         |
+| `POST /jetstream/ignore/:name`, `/heed/:name`                                           | Stop, then start, carrying an account                       |
+| `GET /apps`, `POST /apps` `{ host, url }`                                               | Apps elsewhere on the LAN, put inside the sandbox           |
+| `DELETE /apps/:host`                                                                    | Take an app out                                             |
+| `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |
+| `GET /health`                                                                           | The PLC and Jetstream URLs, and how many accounts there are |
 
 ### Without an interceptor
 
@@ -522,7 +544,7 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
 | Groups, their roles and members      | `groups`          |                     | None                                                           |
 
-The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out.
+The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out. `groupHost` can be a list of [several hosts](#several-group-hosts), each with its own ports.
 
 Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 
@@ -532,7 +554,7 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 - **Searching for people in the group host's console**: it reads handles from the PLC directory's `/export`, which Terrarium's hasn't got, so typing a handle there suggests nobody.
-- **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone.
+- **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).
 - **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets, and variables of its own: it's given Durable Objects, R2 buckets, secrets and the reference host's settings.
 
 ## 🤝 Contributing

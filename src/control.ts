@@ -11,7 +11,7 @@ import type { Account, Terrarium } from "./terrarium";
  * - `GET /accounts/:name`
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
  * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
- * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members? }`, `GET /groups/:name`: groups on the sandbox's group host.
+ * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }`, `GET /groups/:name`: groups on the sandbox's group hosts.
  * - `POST /groups/:name/join` `{ account }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, and the group's founder lets it in.
  * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
@@ -68,7 +68,8 @@ const newGroupSchema = v.object({
       })
     )
   ),
-  members: v.optional(v.record(v.string(), v.array(v.string())))
+  members: v.optional(v.record(v.string(), v.array(v.string()))),
+  host: v.optional(v.string())
 });
 
 const memberSchema = v.object({
