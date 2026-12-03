@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
+import { PDS_DOMAIN } from "../hosts";
 import { startProxy, type Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
 import {
@@ -20,19 +21,37 @@ import { forward, freePort } from "./reference";
  * The sandbox's group host: a PDS for group accounts, the authority for each group's spaces, and each group's OAuth server. Either a process, such as Bluesky's reference host, `bluesky-social/group-host`: a Rust server Terrarium can't ship, so the command that starts it is the caller's, built with the patch in `engines/group-host` so that its requests to others' servers go through a proxy and trust the proxy's certificate authority. Or a Worker, from its bundle, run under Miniflare (`./group-host-worker`). Everything else is Terrarium's: its configuration, named as the reference host names it, its way into the sandbox and no further, and its console, the SvelteKit app where a member approves an app's request to act as a group.
  */
 
-/** Where the group host lives, as its `PUBLIC_URL` says and its DID (`did:web:groups.terrarium.test`) names it. */
-export const GROUP_HOST = "groups.terrarium.test";
+/** The group host's name, unless it's given another: what its addresses are made from. */
+export const DEFAULT_GROUP_HOST = "groups";
 
-/** The domain groups' handles are under: `club.groups.test`. */
-export const GROUP_HANDLE_DOMAIN = "groups.test";
+/** Where a group host is, by its name. */
+export interface GroupHostNames {
+  /** Where it lives, as its `PUBLIC_URL` says and its DID (`did:web:groups.terrarium.test`) names it. */
+  readonly host: string;
+  /** The domain its groups' handles are under: `club.groups.test`. */
+  readonly handleDomain: string;
+  /** Where its console is, inside the sandbox: a `.internal` host, since it's an OAuth client of each member's PDS, and the host won't be one at a `.test` name. */
+  readonly console: string;
+}
 
-/** Where its console is, inside the sandbox: a `.internal` host, since it's an OAuth client of each member's PDS, and the host won't be one at a `.test` name. */
-export const GROUP_CONSOLE_HOST = "groups.internal";
+/** Where the group host called `name` is: `groups` is at `groups.terrarium.test`, its groups' handles under `groups.test`, and its console at `groups.internal`. */
+export const groupHostNames = (name: string): GroupHostNames => ({
+  host: `${name}.${PDS_DOMAIN}`,
+  handleDomain: `${name}.test`,
+  console: `${name}.internal`
+});
+
+/** The console of the group host at `endpoint`, as a group's `endpoint` names its host. */
+export const consoleOf = (endpoint: string): string =>
+  groupHostNames(new URL(endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length))
+    .console;
 
 /** The paths a deployment's proxy sends to the host itself, as the host's `docs/deploying.md` has it. It sends everything else at the host's address to the console, which apps link to there (`/new`, `/g/<handle>`). */
 const HOST_PATHS = /^\/(?:xrpc|oauth|\.well-known|img)\//u;
 
 export interface GroupHostOptions {
+  /** Its name, which its addresses are made from (`groupHostNames`). `groups` when left out. */
+  readonly name?: string | undefined;
   /** The command that starts the host, and its arguments. Run as it is, with Terrarium's settings in its environment. */
   readonly command?: readonly string[] | undefined;
   /** Or the host as a Worker: its bundle and bindings, run under Miniflare with Terrarium's settings as its variables. */
@@ -54,7 +73,7 @@ export interface GroupHostEngine {
   fetch(request: Request): Promise<Response>;
   /** Open its firehose. */
   upgrade(url: string): Promise<WebSocket | WorkerWebSocket>;
-  /** Its console, when it has one: a request to `https://groups.internal`. */
+  /** Its console, when it has one: a request to `https://groups.internal`, or wherever its name puts it. */
   readonly console?: (request: Request) => Promise<Response>;
   /** Where the host and its console really listen: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtimes: readonly string[];
@@ -185,13 +204,17 @@ const answers = async (
 };
 
 /** What Terrarium tells the host, named as the reference host names its settings: in a command's environment, or as a Worker's variables. */
-const SETTINGS: Readonly<Record<string, string>> = {
-  PUBLIC_URL: `https://${GROUP_HOST}`,
+const settings = ({
+  host,
+  handleDomain,
+  console
+}: GroupHostNames): Readonly<Record<string, string>> => ({
+  PUBLIC_URL: `https://${host}`,
   PLC_URL: "https://plc.directory",
-  HANDLE_DOMAIN: `.${GROUP_HANDLE_DOMAIN}`,
+  HANDLE_DOMAIN: `.${handleDomain}`,
   // A handle's own /.well-known/atproto-did, which the sandbox answers for every handle it holds, rather than Bluesky's AppView.
   HANDLE_RESOLVERS: "well-known",
-  CONSOLE_URL: `https://${GROUP_CONSOLE_HOST}`,
+  CONSOLE_URL: `https://${console}`,
   // Every request here comes from one address, the sandbox's.
   RATE_LIMITS: "off",
   // Anyone in the sandbox may start a group, and no relay is asked to crawl it: Jetstream follows its firehose.
@@ -199,12 +222,13 @@ const SETTINGS: Readonly<Record<string, string>> = {
   PDS_CRAWLERS: "",
   // Handles found in the PLC directory's export, not a typeahead service outside the sandbox.
   ACTOR_SEARCH: "plc"
-};
+});
 
 /** A host that's a process: started with Terrarium's settings in its environment and a proxy of its own into the sandbox, and stopped by closing its input. */
 const startCommandHost = async (
   terrarium: Terrarium,
   command: readonly string[],
+  vars: Readonly<Record<string, string>>,
   {
     port,
     proxyPort = 0,
@@ -241,7 +265,7 @@ const startCommandHost = async (
     const started = start(
       command,
       {
-        ...SETTINGS,
+        ...vars,
         PORT: String(hostPort),
         DATA_DIR: data,
         HTTPS_PROXY: proxy.url,
@@ -319,6 +343,7 @@ const startCommandHost = async (
 export const startGroupHost = async (
   terrarium: Terrarium,
   {
+    name = DEFAULT_GROUP_HOST,
     command,
     worker,
     console: consoleCommand,
@@ -334,19 +359,16 @@ export const startGroupHost = async (
     );
   }
 
+  const names = groupHostNames(name);
+  const vars = settings(names);
   const host =
     worker === undefined
-      ? await startCommandHost(terrarium, command ?? [], {
+      ? await startCommandHost(terrarium, command ?? [], vars, {
           port,
           proxyPort,
           dir
         })
-      : await startWorkerHost(terrarium, {
-          worker,
-          vars: SETTINGS,
-          port,
-          dir
-        });
+      : await startWorkerHost(terrarium, { worker, vars, port, dir });
   const runtimes = [host.origin];
   let web: Started | undefined;
   let console: ((request: Request) => Promise<Response>) | undefined;
@@ -394,11 +416,11 @@ export const startGroupHost = async (
       const { hostname, pathname, search } = new URL(request.url);
 
       // A console page asked for at the host's address, where a deployment serves it: sent to the console's own, where its sign-in and session cookie are.
-      if (console && hostname === GROUP_HOST && !HOST_PATHS.test(pathname)) {
+      if (console && hostname === names.host && !HOST_PATHS.test(pathname)) {
         return new Response(null, {
           status: 307,
           headers: {
-            location: `https://${GROUP_CONSOLE_HOST}${pathname}${search}`
+            location: `https://${names.console}${pathname}${search}`
           }
         });
       }

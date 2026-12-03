@@ -10,8 +10,8 @@ import {
   createTerrarium,
   DEFAULT_HOST,
   DEFAULT_PORTS,
-  type GroupHostConfig,
-  type Terrarium
+  type Terrarium,
+  type TerrariumOptions
 } from "./terrarium";
 
 /**
@@ -34,8 +34,8 @@ export interface ServerOptions {
     /** The proxy for browsers (default six above the control API's port: 2586). */
     readonly proxy?: number;
   };
-  /** A group host, for Atmosphere Groups: how to start it. */
-  readonly groupHost?: GroupHostConfig | undefined;
+  /** A group host, for Atmosphere Groups: how to start it. Or several, each with a `name` of its own. */
+  readonly groupHost?: TerrariumOptions["groupHost"];
 }
 
 export interface Server {

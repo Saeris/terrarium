@@ -12,11 +12,11 @@ import { control } from "./control";
 import { startCirrus } from "./engines/cirrus";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import {
-  GROUP_CONSOLE_HOST,
-  GROUP_HANDLE_DOMAIN,
-  GROUP_HOST,
+  DEFAULT_GROUP_HOST,
+  groupHostNames,
   startGroupHost,
-  type GroupHostEngine
+  type GroupHostEngine,
+  type GroupHostNames
 } from "./engines/group-host";
 import type { GroupHostWorker } from "./engines/group-host-worker";
 import {
@@ -158,7 +158,9 @@ const storedGroupSchema = v.object({
   did: v.string(),
   handle: v.string(),
   /** The account that started it. */
-  founder: v.string()
+  founder: v.string(),
+  /** The name of the host it was made on: `groups` when left out, as a Terrarium with one host kept it. */
+  host: v.optional(v.string())
 });
 
 const stateSchema = v.object({
@@ -238,13 +240,15 @@ export interface TerrariumOptions {
   };
   /** Have each PDS answer on its own port too, for clients outside this process that nothing intercepts. */
   readonly listen?: boolean;
-  /** A group host, for Atmosphere Groups: how to start it. Without one, there are no groups. */
-  readonly groupHost?: GroupHostConfig | undefined;
+  /** A group host, for Atmosphere Groups: how to start it. Or several, each with a `name` of its own, sharing the sandbox's PLC directory, PDSes and Jetstream. Without one, there are no groups. */
+  readonly groupHost?: GroupHostConfig | readonly GroupHostConfig[] | undefined;
 }
 
-/** What every group host takes: its console, and the ports it and its console answer on. */
+/** What every group host takes: its name, its console, and the ports it and its console answer on. */
 interface GroupHostBase {
-  /** The command that starts its console (`["node", "<group-host>/web/build"]`), where a member approves an app's sign-in as a group, at `https://groups.internal`. Without it, apps can't sign in as a group. */
+  /** Its name, which its addresses are made from: `guilds` is at `https://guilds.terrarium.test` (its DID `did:web:guilds.terrarium.test`), its groups' handles are under `.guilds.test`, and its console is at `https://guilds.internal`. `groups` when left out. Lowercase letters, digits and dashes, and not an account's name, since an account's PDS is at `https://<name>.terrarium.test` too. */
+  readonly name?: string | undefined;
+  /** The command that starts its console (`["node", "<group-host>/web/build"]`), where a member approves an app's sign-in as a group, at `https://groups.internal` (`https://<name>.internal`). Without it, apps can't sign in as a group. */
   readonly console?: readonly string[] | undefined;
   /** The port the host listens on, at `127.0.0.1`. A free one when left out. */
   readonly port?: number | undefined;
@@ -253,7 +257,7 @@ interface GroupHostBase {
 }
 
 /**
- * How to start the sandbox's group host, at `https://groups.terrarium.test`: a command, or a Worker. Terrarium gives it its configuration, named as Bluesky's reference host names it, a way into the sandbox and nowhere else, and its groups' handles under `groups.test`.
+ * How to start the sandbox's group host, at `https://groups.terrarium.test` unless it's given another `name`: a command, or a Worker. Terrarium gives it its configuration, named as Bluesky's reference host names it, a way into the sandbox and nowhere else, and its groups' handles under `groups.test`.
  *
  * A command, such as the reference host (`bluesky-social/group-host`), a Rust server Terrarium can't ship, so it's yours, built as the README says, and sends its requests through a proxy Terrarium starts. A Worker is its bundle and bindings, run under Miniflare as each Cirrus account is.
  */
@@ -278,6 +282,8 @@ export interface NewGroup {
   readonly name: string;
   /** The account that starts it, which becomes its first admin. */
   readonly founder: string;
+  /** The name of the group host to start it on, in a sandbox with more than one: `guilds` makes it `club.guilds.test`. The first host when left out. */
+  readonly host?: string | undefined;
   /** What the group calls itself. Its name when left out. */
   readonly displayName?: string | undefined;
   readonly description?: string | undefined;
@@ -379,7 +385,7 @@ export interface Terrarium {
     name: string,
     lexicons: readonly LexiconDocument[]
   ): Promise<Seeded[]>;
-  /** The group host's URL, `https://groups.terrarium.test`, when the sandbox has one. */
+  /** The group host's URL, `https://groups.terrarium.test`, when the sandbox has one: the first one's, when it has several. */
   readonly groupHost?: string | undefined;
   groups(): readonly Group[];
   group(name: string): Group | undefined;
@@ -513,14 +519,23 @@ const groupView = ({
   name,
   did,
   handle,
-  founder
+  founder,
+  host = DEFAULT_GROUP_HOST
 }: v.InferOutput<typeof storedGroupSchema>): Group => ({
   name,
   did,
   handle,
-  endpoint: `https://${GROUP_HOST}`,
+  endpoint: `https://${groupHostNames(host).host}`,
   founder
 });
+
+/** A group host the sandbox has started: its name, where it is, and how the calls in `./groups` reach it, through the sandbox, as any app in it would. */
+interface GroupHostRunning {
+  readonly name: string;
+  readonly names: GroupHostNames;
+  readonly engine: GroupHostEngine;
+  readonly client: GroupHostClient;
+}
 
 /** The account that publishes Atmosphere Groups' lexicons, at the domain that holds them, as `atgrp.org` does on the network. */
 const ATGRP_ACCOUNT = { name: "atgrp", handle: "atgrp.org" } as const;
@@ -546,8 +561,8 @@ export const createTerrarium = async ({
   state.groups ??= [];
 
   const storedGroups = state.groups;
-  /** The group host, once it's started. */
-  let groupEngine: GroupHostEngine | undefined;
+  /** The group hosts, by name, in the order they were given, once they've started. */
+  const groupHosts = new Map<string, GroupHostRunning>();
   /** Each account's PDS, by the host its DID document names. The reference PDS is one, at one host, for every account on it. */
   const engines = new Map<string, Engine>();
   /** The reference PDS, once an account needs it, and the private control API its interception forwards the sandbox's addresses to. */
@@ -746,9 +761,13 @@ export const createTerrarium = async ({
       return engine.fetch(request);
     }
 
-    // A group's handle, whose /.well-known/atproto-did the host answers by the name it was asked at.
-    if (groupEngine && url.hostname.endsWith(`.${GROUP_HANDLE_DOMAIN}`)) {
-      return groupEngine.fetch(request);
+    // A group's handle, whose /.well-known/atproto-did its host answers by the name it was asked at.
+    const handledBy = [...groupHosts.values()].find(({ names }) =>
+      url.hostname.endsWith(`.${names.handleDomain}`)
+    );
+
+    if (handledBy) {
+      return handledBy.engine.fetch(request);
     }
 
     const app = mounted.get(url.host);
@@ -998,13 +1017,6 @@ export const createTerrarium = async ({
     return socket;
   };
 
-  /** How the calls in `./groups` reach the group host: through the sandbox, as any app in it would. */
-  const groupClient: GroupHostClient = {
-    fetch: async (request) => route(request),
-    host: `https://${GROUP_HOST}`,
-    did: `did:web:${GROUP_HOST}`
-  };
-
   /** An account, as the group host's callers need it: by its name, signed in with its password. */
   const person = (name: string): StoredAccount => {
     const found = stored.find((account) => account.name === name);
@@ -1028,21 +1040,56 @@ export const createTerrarium = async ({
     return found;
   };
 
-  /** Is the group host running? Every group method needs it. */
+  /** Is a group host running? Every group method needs one. */
   const needGroupHost = (): void => {
-    if (!groupEngine) {
+    if (groupHosts.size === 0) {
       throw new Error(
         "This sandbox has no group host: start it with `groupHost: { command }` or `groupHost: { worker }`."
       );
     }
   };
 
-  /** The group host and its console, started with the sandbox, and Atmosphere Groups' lexicons published from the account at `atgrp.org`, for members' PDSes to find when an app asks for one of its permission sets. */
-  const startGroups = async (config: GroupHostConfig): Promise<void> => {
+  /** The group host called `name`, or the first, running. */
+  const groupHostOf = (name?: string): GroupHostRunning => {
+    needGroupHost();
+
+    const found =
+      name === undefined ? [...groupHosts.values()][0] : groupHosts.get(name);
+
+    if (!found) {
+      throw new Error(
+        `This sandbox has no group host called ${String(name)}: it has ${[...groupHosts.keys()].join(", ")}.`
+      );
+    }
+
+    return found;
+  };
+
+  /** A group host and its console, started with the sandbox. */
+  const startGroupHostNamed = async (
+    config: GroupHostConfig
+  ): Promise<void> => {
+    const name = v.parse(nameSchema, config.name ?? DEFAULT_GROUP_HOST);
+    const names = groupHostNames(name);
+
+    // Its address would be another's: each account's PDS is at `<name>.terrarium.test`, as the reference PDS is at `reference.terrarium.test`.
+    if (engines.has(names.host) || names.host === REFERENCE_HOST) {
+      throw new Error(
+        `There's already a host at ${names.host}: give each group host a \`name\` of its own, and none an account's.`
+      );
+    }
+
     // oxlint-disable-next-line eslint/no-use-before-define -- the group host's proxy answers from the sandbox, which starts it only once it exists.
     const started = await startGroupHost(terrarium, {
       ...config,
-      dir: dir === undefined ? undefined : resolve(dir, "groups")
+      name,
+      // `groups` is kept where a sandbox with one host has always kept it.
+      ...(dir !== undefined && {
+        dir:
+          name === DEFAULT_GROUP_HOST
+            ? resolve(dir, "groups")
+            : resolve(dir, "group-hosts", name)
+      })
     });
     const engine: Engine = {
       runtime: started.runtimes[0] ?? "",
@@ -1054,14 +1101,33 @@ export const createTerrarium = async ({
       }
     };
 
-    groupEngine = started;
-    engines.set(GROUP_HOST, engine);
+    groupHosts.set(name, {
+      name,
+      names,
+      engine: started,
+      client: {
+        fetch: async (request) => route(request),
+        host: `https://${names.host}`,
+        did: `did:web:${names.host}`
+      }
+    });
+    engines.set(names.host, engine);
 
     if (started.console) {
-      mounted.set(GROUP_CONSOLE_HOST, started.console);
+      mounted.set(names.console, started.console);
     }
 
-    await follow(engine, `https://${GROUP_HOST}`);
+    await follow(engine, `https://${names.host}`);
+  };
+
+  /** The group hosts, started with the sandbox, one after another, and Atmosphere Groups' lexicons published from the account at `atgrp.org`, for members' PDSes to find when an app asks for one of its permission sets. */
+  const startGroups = async (
+    configs: readonly GroupHostConfig[]
+  ): Promise<void> => {
+    for (const config of configs) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each name is checked against the hosts already started.
+      await startGroupHostNamed(config);
+    }
 
     if (!stored.some(({ name }) => name === ATGRP_ACCOUNT.name)) {
       // oxlint-disable-next-line eslint/no-use-before-define -- run once the sandbox exists, as it starts.
@@ -1081,7 +1147,7 @@ export const createTerrarium = async ({
     internal: (url) =>
       [
         ...[...engines.values()].map(({ runtime }) => runtime),
-        ...(groupEngine?.runtimes ?? [])
+        ...[...groupHosts.values()].flatMap(({ engine }) => engine.runtimes)
       ].includes(new URL(url).origin),
     mount(appHost, handler) {
       if (!isSandboxHost(appHost)) {
@@ -1175,6 +1241,12 @@ export const createTerrarium = async ({
         await save();
 
         return publicView(account);
+      }
+
+      if (groupHosts.has(name)) {
+        throw new Error(
+          `${name} is a group host's name, at https://${name}.${PDS_DOMAIN}, where the account's PDS would be.`
+        );
       }
 
       const port = nextPdsPort();
@@ -1339,7 +1411,7 @@ export const createTerrarium = async ({
       return seeded;
     },
     get groupHost() {
-      return groupEngine && `https://${GROUP_HOST}`;
+      return [...groupHosts.values()][0]?.client.host;
     },
     groups: () => storedGroups.map(groupView),
     group(name) {
@@ -1354,37 +1426,38 @@ export const createTerrarium = async ({
       description,
       joinPolicy,
       roles,
-      members = {}
+      members = {},
+      host: hostName
     }) {
-      needGroupHost();
+      const on = groupHostOf(hostName);
       v.parse(nameSchema, name);
 
       if (storedGroups.some((group) => group.name === name)) {
         throw new Error(`There's already a group called ${name}.`);
       }
 
-      const handle = `${name}.${GROUP_HANDLE_DOMAIN}`;
-      const { did } = await createOnHost(groupClient, person(founder), {
+      const handle = `${name}.${on.names.handleDomain}`;
+      const { did } = await createOnHost(on.client, person(founder), {
         handle,
         displayName,
         description,
         joinPolicy,
         roles
       });
-      const group = { name, did, handle, founder };
+      const group = { name, did, handle, founder, host: on.name };
 
       // Kept as soon as the host has it, so the sandbox's state never lacks a group its PLC directory and host know.
       storedGroups.push(group);
       await save();
 
       // The founder's side of their membership, as the app they made it with writes it.
-      await confirm(groupClient, person(founder), did);
+      await confirm(on.client, person(founder), did);
 
       for (const [member, memberRoles] of Object.entries(members)) {
         if (member !== founder) {
           // Only their request, which the group's write admits: their own side is their app's to write, once they're in.
           // oxlint-disable-next-line eslint/no-await-in-loop -- each member's writes as the group are one commit after another's.
-          await requestJoin(groupClient, person(member), did);
+          await requestJoin(on.client, person(member), did);
         }
 
         // oxlint-disable-next-line eslint/no-await-in-loop -- each member's writes as the group are one commit after another's.
@@ -1401,11 +1474,12 @@ export const createTerrarium = async ({
       needGroupHost();
 
       const group = storedGroup(name);
+      const { client } = groupHostOf(group.host ?? DEFAULT_GROUP_HOST);
       const member = person(account);
-      const status = await requestJoin(groupClient, member, group.did);
+      const status = await requestJoin(client, member, group.did);
 
       if (status === "admitted") {
-        await confirm(groupClient, member, group.did);
+        await confirm(client, member, group.did);
       }
 
       return status;
@@ -1414,10 +1488,11 @@ export const createTerrarium = async ({
       needGroupHost();
 
       const group = storedGroup(name);
+      const { client } = groupHostOf(group.host ?? DEFAULT_GROUP_HOST);
       const member = person(account);
 
       await admitToGroup(
-        groupClient,
+        client,
         person(group.founder),
         group.did,
         member.did,
@@ -1426,7 +1501,11 @@ export const createTerrarium = async ({
     },
     async confirmMembership(name, account) {
       needGroupHost();
-      await confirm(groupClient, person(account), storedGroup(name).did);
+
+      const group = storedGroup(name);
+      const { client } = groupHostOf(group.host ?? DEFAULT_GROUP_HOST);
+
+      await confirm(client, person(account), group.did);
     },
     async dispose() {
       disposed = true;
@@ -1444,9 +1523,11 @@ export const createTerrarium = async ({
     await start(account);
   }
 
-  if (groupHost) {
+  const groupHostConfigs = groupHost === undefined ? [] : [groupHost].flat();
+
+  if (groupHostConfigs.length > 0) {
     try {
-      await startGroups(groupHost);
+      await startGroups(groupHostConfigs);
     } catch (error) {
       await terrarium.dispose();
       throw error;

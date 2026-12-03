@@ -1059,6 +1059,213 @@ for (const host of KINDS) {
           }
         }, 300_000);
       });
+
+      // Moving a group from one host to another needs both in one sandbox, each holding its own groups: the move is tested in the host, and this is what it stands on.
+      describe("two hosts in one sandbox", () => {
+        let terrarium: Terrarium;
+        let bob: Account;
+        let club: Group;
+        let crew: Group;
+
+        beforeAll(async () => {
+          terrarium = await createTerrarium({
+            groupHost: [
+              groupHost(31_160),
+              { ...groupHost(31_170), name: "guilds" }
+            ]
+          });
+          await terrarium.createAccount({ name: "alice" });
+          bob = await terrarium.createAccount({ name: "bob" });
+          club = await terrarium.createGroup({
+            name: "club",
+            founder: "alice",
+            joinPolicy: "open"
+          });
+          crew = await terrarium.createGroup({
+            name: "crew",
+            founder: "alice",
+            joinPolicy: "open",
+            host: "guilds"
+          });
+        }, 240_000);
+
+        afterAll(async () => {
+          await terrarium?.dispose();
+        });
+
+        // An app finds a group's host from its DID document, and its handle from that host: a group made on one but named for the other would be found nowhere.
+        it("makes each group on the host it's asked for, under that host's domain, with a DID document naming that host", async () => {
+          const found = await Promise.all(
+            [club, crew].map(async ({ did, handle, endpoint }) => {
+              const document = await json<{
+                service: { id: string; serviceEndpoint: string }[];
+              }>(
+                await terrarium.fetch(new Request(`${terrarium.plcUrl}/${did}`))
+              );
+              const resolved = await terrarium.fetch(
+                new Request(`https://${handle}/.well-known/atproto-did`)
+              );
+
+              return {
+                handle,
+                endpoint,
+                pds: document.service.find(({ id }) => id === "#atproto_pds")
+                  ?.serviceEndpoint,
+                resolves: (await resolved.text()) === did
+              };
+            })
+          );
+
+          expect(found).toEqual([
+            {
+              handle: "club.groups.test",
+              endpoint: "https://groups.terrarium.test",
+              pds: "https://groups.terrarium.test",
+              resolves: true
+            },
+            {
+              handle: "crew.guilds.test",
+              endpoint: "https://guilds.terrarium.test",
+              pds: "https://guilds.terrarium.test",
+              resolves: true
+            }
+          ]);
+        });
+
+        // Each host knows only its own groups, and takes service auth only for its own DID: a member of both is in one group on each.
+        it("sends each group's joins to its own host, which lists only its own", async () => {
+          await expect(terrarium.joinGroup("club", "bob")).resolves.toBe(
+            "admitted"
+          );
+          await expect(terrarium.joinGroup("crew", "bob")).resolves.toBe(
+            "admitted"
+          );
+
+          const listed = await Promise.all(
+            [club, crew].map(async ({ endpoint }) => {
+              const lxm = "org.atgrp.internal.getActorGroups";
+              const token = await serviceAuth(
+                {
+                  fetch: async (request) => terrarium.fetch(request),
+                  host: endpoint,
+                  did: `did:web:${new URL(endpoint).host}`
+                },
+                bob,
+                lxm
+              );
+              const { groups } = await json<{ groups: { did: string }[] }>(
+                await terrarium.fetch(
+                  new Request(`${endpoint}/xrpc/${lxm}?actor=${bob.did}`, {
+                    headers: { authorization: `Bearer ${token}` }
+                  })
+                )
+              );
+
+              return groups.map(({ did }) => did);
+            })
+          );
+
+          expect(listed).toEqual([[club.did], [crew.did]]);
+        });
+
+        it.runIf(CONSOLE !== undefined)(
+          "signs an app in as a group on its own host's console",
+          async () => {
+            const APP = "guildapp.example.internal";
+            let tokens: Tokens = {};
+            const client = mountApp(
+              terrarium,
+              APP,
+              "atproto",
+              () => crew.handle,
+              (said) => {
+                tokens = said;
+              }
+            );
+            const browser = await chromium.launch();
+
+            try {
+              const context = await browser.newContext();
+
+              await route(context, terrarium);
+
+              const page = await context.newPage();
+
+              await page.goto(`https://${APP}/sign-in`);
+              await signInAsGroup(page, bob, crew);
+              await expect(page.locator("body").innerText()).resolves.toBe(
+                `Signed in as ${crew.did}`
+              );
+              expect(tokens).toMatchObject({ sub: crew.did, member: bob.did });
+              await expect(client.restore(crew.did)).resolves.toBeDefined();
+            } finally {
+              await browser.close();
+            }
+          },
+          120_000
+        );
+      });
     }
   );
 }
+
+// A group may move between kinds of host, so a sandbox runs both kinds at once.
+describe.skipIf(COMMAND === undefined || WORKER === undefined)(
+  `a command's host and a Worker's in one sandbox${COMMAND && WORKER ? "" : " (skipped: set both TERRARIUM_GROUP_HOST and TERRARIUM_GROUP_WORKER)"}`,
+  () => {
+    let terrarium: Terrarium;
+
+    beforeAll(async () => {
+      terrarium = await createTerrarium({
+        groupHost: [
+          groupHostOf({
+            kind: "command",
+            host: COMMAND && { command: COMMAND },
+            skipped: ""
+          })(31_210),
+          {
+            ...groupHostOf({
+              kind: "worker",
+              host: WORKER && { worker: WORKER },
+              skipped: ""
+            })(31_220),
+            name: "guilds"
+          }
+        ]
+      });
+      await terrarium.createAccount({ name: "alice" });
+      await terrarium.createAccount({ name: "bob" });
+    }, 240_000);
+
+    afterAll(async () => {
+      await terrarium?.dispose();
+    });
+
+    it("makes a group on each, and lets a member into both", async () => {
+      const groups = [
+        await terrarium.createGroup({
+          name: "club",
+          founder: "alice",
+          joinPolicy: "open"
+        }),
+        await terrarium.createGroup({
+          name: "crew",
+          founder: "alice",
+          joinPolicy: "open",
+          host: "guilds"
+        })
+      ];
+
+      expect(groups.map(({ handle }) => handle)).toEqual([
+        "club.groups.test",
+        "crew.guilds.test"
+      ]);
+      await expect(terrarium.joinGroup("club", "bob")).resolves.toBe(
+        "admitted"
+      );
+      await expect(terrarium.joinGroup("crew", "bob")).resolves.toBe(
+        "admitted"
+      );
+    }, 120_000);
+  }
+);
