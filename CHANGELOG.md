@@ -14,6 +14,15 @@
 
 
 
+
+## 0.11.0
+<sub>2026-12-03</sub>
+
+- [#35](https://github.com/Saeris/terrarium/pull/35)  *(minor)* Thanks [@Saeris](https://github.com/Saeris)!
+  A group host that's a Worker takes variables of its own, as `vars` beside its bindings, the way its `wrangler.jsonc` gives them: settings of the host's own, such as who its operators are, and the sandbox's choices for it, such as who may found groups (`GROUP_FOUNDERS`, which Terrarium leaves empty), which they replace. They can't set where the host is or what it reaches (`PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `CONSOLE_URL`), or one of its `secrets`: a Worker given one of those isn't started, rather than answering at an address the sandbox doesn't send anyone to.
+- [#35](https://github.com/Saeris/terrarium/pull/35)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  `admit`, and a group's `members`, work on any group host that follows Atmosphere Groups, not only Bluesky's reference host. `admit` used to try making the membership and change it instead only when the host refused with the reference host's own `JoinRequestNotFound`, so on a host that refuses a record made over one that's there with a generic error, giving roles to a member already in (as everyone is the moment they ask to join an open group) failed, and `createGroup` with an open `joinPolicy` and `members` couldn't make the group. It now asks the host's `listJoinRequests` whether the person is waiting, and approves their request by making the membership if they are, or changes the membership they have if they aren't.
+
 ## 0.10.0
 <sub>2026-12-03</sub>
 
