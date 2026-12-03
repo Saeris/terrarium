@@ -16,6 +16,7 @@ import {
   type OperationOrTombstone
 } from "@atcute/did-plc";
 import * as v from "valibot";
+import type { NewEvent } from "./events";
 
 /**
  * A PLC directory: the same API as `plc.directory`, checking operations the way it does (signatures, the chain of `prev`, the DID derived from the genesis operation, which rotation keys may sign and recover, its limits on an operation's size and fields, `If-Match`), and answering in its words, so an identity made here behaves like a real one. Only on this machine, so tests can mint as many as they like without leaving DIDs on the public directory.
@@ -35,6 +36,8 @@ export interface Plc {
 export interface PlcOptions {
   /** A JSON file to keep the operation logs in. In memory when left out. */
   readonly file?: string;
+  /** Where to tell the sandbox's event log of each operation it takes or refuses, and why. */
+  readonly record?: (event: NewEvent) => void;
 }
 
 type Log = IndexedEntryWithSigner[];
@@ -261,7 +264,10 @@ const documentOf = (
   };
 };
 
-export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
+export const createPlc = async ({
+  file,
+  record
+}: PlcOptions = {}): Promise<Plc> => {
   const logs = new Map<string, Log>(
     file
       ? Object.entries(
@@ -307,10 +313,22 @@ export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
 
   const submit = async (did: string, request: Request): Promise<Response> => {
     const text = await request.text();
+    let op: string | undefined;
+    /** Refuse the operation, and say why, there and in the event log. */
+    const refuse = (message: string, status = 400): Response => {
+      record?.({
+        kind: "plc",
+        to: "plc",
+        failed: true,
+        data: { did, ...(op !== undefined && { op }), error: message }
+      });
+
+      return json({ message }, status);
+    };
 
     // plc.directory's body parser stops at 100kb.
     if (new TextEncoder().encode(text).byteLength > 100 * 1024) {
-      return json({ message: "request entity too large" }, 413);
+      return refuse("request entity too large", 413);
     }
 
     let body: unknown;
@@ -318,33 +336,31 @@ export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
     try {
       body = JSON.parse(text);
     } catch (error) {
-      return json(
-        { message: error instanceof Error ? error.message : String(error) },
-        400
-      );
+      return refuse(error instanceof Error ? error.message : String(error));
     }
 
+    const type: unknown =
+      typeof body === "object" && body !== null
+        ? Reflect.get(body, "type")
+        : undefined;
+
+    op = typeof type === "string" ? type : undefined;
+
     if (CBOR.encode(body).byteLength > 4000) {
-      return json(
-        {
-          message: "Operation too large (4000 bytes maximum in cbor encoding)"
-        },
-        400
+      return refuse(
+        "Operation too large (4000 bytes maximum in cbor encoding)"
       );
     }
 
     if (!isIncoming(body)) {
-      return json(
-        { message: `Not a valid operation: ${JSON.stringify(body)}` },
-        400
-      );
+      return refuse(`Not a valid operation: ${JSON.stringify(body)}`);
     }
 
     const operation: OperationOrTombstone = body;
     const invalid = unfit(operation);
 
     if (invalid) {
-      return json({ message: invalid }, 400);
+      return refuse(invalid);
     }
 
     const before = logs.get(did);
@@ -354,19 +370,16 @@ export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
 
     // `If-Match` names the operation the sender built on, so an update made from a stale read is refused rather than clobbering a newer one.
     if (ifMatch !== null && !head) {
-      return json({ message: "DID not registered" }, 412);
+      return refuse("DID not registered", 412);
     }
 
     if (ifMatch !== null && ifMatch !== "*" && ifMatch !== `"${head?.cid}"`) {
-      return json(
-        { message: "If-Match does not match the most recent operation" },
-        412
-      );
+      return refuse("If-Match does not match the most recent operation", 412);
     }
 
     // No operation can be a malformed DID's genesis.
     if (!v.is(defs.didPlcString, did)) {
-      return json({ message: await misfiled(operation) }, 400);
+      return refuse(await misfiled(operation));
     }
 
     let result: Awaited<ReturnType<typeof processIndexedEntry>>;
@@ -382,16 +395,13 @@ export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
         createdAt: new Date().toISOString()
       });
     } catch (error) {
-      return json({ message: await refusal(error, operation) }, 400);
+      return refuse(await refusal(error, operation));
     }
 
     // Another operation for this DID landed while this one was checked: plc.directory refuses whichever comes second rather than fork the log, in these words.
     if (logs.get(did) !== before) {
-      return json(
-        {
-          message:
-            "Proposed prev does not match the most recent operation: [object Object],[object Object]"
-        },
+      return refuse(
+        "Proposed prev does not match the most recent operation: [object Object],[object Object]",
         409
       );
     }
@@ -410,6 +420,7 @@ export const createPlc = async ({ file }: PlcOptions = {}): Promise<Plc> => {
     // The one just taken, last in its history.
     accepted.push(...ops.slice(-1));
     await save();
+    record?.({ kind: "plc", to: "plc", data: { did, op: operation.type } });
 
     return new Response("OK", {
       headers: { "content-type": "text/plain; charset=utf-8" }

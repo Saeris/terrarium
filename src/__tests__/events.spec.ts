@@ -1,0 +1,624 @@
+import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Request as WorkerRequest } from "miniflare";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { control } from "../control";
+import { formatEvent, formatSummary, type TerrariumEvent } from "../events";
+import { outbound } from "../miniflare";
+import { createTerrarium, type Terrarium } from "../terrarium";
+
+/**
+ * The event log is how a person or an agent finds out why something in the sandbox went wrong, from one place, in few lines. A refusal between two services that the service in the middle swallowed has to be findable with one query and show its cause; nothing secret may ever land in it, since it's read by agents and pasted into issues; and reading it must never change what the services see, or it hides the very thing it's for.
+ */
+
+/** A JWT with these claims, signed with something recognisable, so a test can tell whether the token itself was kept. */
+const SIGNATURE = "c2lnbmF0dXJlLXRoYXQtbXVzdC1uZXZlci1iZS1rZXB0";
+const jwt = (claims: Readonly<Record<string, unknown>>): string =>
+  [{ alg: "ES256", typ: "JWT" }, claims]
+    .map((part) => Buffer.from(JSON.stringify(part)).toString("base64url"))
+    .concat(SIGNATURE)
+    .join(".");
+
+const claimsOf = (token: string | null): { iat?: number } =>
+  JSON.parse(
+    Buffer.from(token?.split(".")[1] ?? "", "base64url").toString("utf8")
+  ) as { iat?: number };
+
+const form = (fields: Readonly<Record<string, string>>): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams(fields).toString()
+});
+
+describe("the event log", () => {
+  let dir: string;
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-events-"));
+    terrarium = await createTerrarium({ dir });
+    // A PDS's token endpoint, as far as this needs one: it refuses a client assertion stamped later than its clock, in jose's words, as the reference PDS's does.
+    terrarium.mount("pds.example.test", async (request) => {
+      const assertion = new URLSearchParams(await request.text()).get(
+        "client_assertion"
+      );
+      const { iat = 0 } = claimsOf(assertion);
+
+      return iat > Math.floor(Date.now() / 1000)
+        ? Response.json(
+            {
+              error: "invalid_client",
+              error_description:
+                '"iat" claim timestamp check failed (it should be in the past)'
+            },
+            { status: 400 }
+          )
+        : Response.json({ token_type: "DPoP" });
+    });
+  });
+
+  afterAll(async () => {
+    await terrarium.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  // The bug this log was made for: a group host's client assertion refused one time in sixty because a Worker's clock ran ahead of Node's. The host swallowed the refusal, so the log has to hold it, and the assertion's `iat` beside the sandbox's clock is what names the cause.
+  it("finds a refusal between two services with one query, its reason and the assertion's iat beside the sandbox's clock", async () => {
+    const iat = Math.floor(Date.now() / 1000) + 1;
+    const response = await terrarium.fetch(
+      new Request(
+        "https://pds.example.test/oauth/token",
+        form({
+          grant_type: "authorization_code",
+          client_assertion_type:
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+          client_assertion: jwt({
+            iss: "https://groups.terrarium.test",
+            aud: "https://pds.example.test",
+            iat,
+            exp: iat + 60
+          })
+        })
+      ),
+      { from: "host:groups" }
+    );
+
+    // Its caller still gets the whole refusal: the log read a copy.
+    await expect(response.json()).resolves.toMatchObject({
+      error: "invalid_client"
+    });
+
+    const refusals = await terrarium.events.list({
+      component: "host:groups",
+      failed: true
+    });
+    const [refusal] = refusals;
+
+    expect(refusals).toHaveLength(1);
+    expect(refusal).toMatchObject({
+      kind: "request",
+      from: "host:groups",
+      to: "app:pds.example.test",
+      failed: true,
+      data: {
+        method: "POST",
+        url: "https://pds.example.test/oauth/token",
+        status: 400,
+        error: {
+          name: "invalid_client",
+          message:
+            '"iat" claim timestamp check failed (it should be in the past)'
+        },
+        auth: {
+          assertion: {
+            iss: "https://groups.terrarium.test",
+            aud: "https://pds.example.test",
+            iat
+          }
+        }
+      }
+    });
+    // Stamped after the moment the request reached the sandbox, by the sandbox's own clock: said outright on the event's line.
+    expect(iat * 1000).toBeGreaterThan(refusal?.time ?? Infinity);
+    expect(refusals.map(formatEvent)).toEqual([
+      expect.stringMatching(
+        /! request host:groups→app:pds\.example\.test POST pds\.example\.test\/oauth\/token 400 .*invalid_client: "iat" claim timestamp check failed.*assertion iss=https:\/\/groups\.terrarium\.test aud=https:\/\/pds\.example\.test iat=now\+\d\.\d{3}s/u
+      )
+    ]);
+  });
+
+  // Agents read this log and people paste it into issues: a token, cookie, password or DPoP proof in it would be a leak. That one was sent is what a reader needs.
+  it("never keeps a secret, only that one was there", async () => {
+    const access = jwt({
+      iss: "https://pds.example.test",
+      sub: "did:plc:alice",
+      iat: 1,
+      exp: 2
+    });
+    const proof = jwt({
+      htm: "POST",
+      htu: "https://pds.example.test/",
+      iat: 1
+    });
+    const assertion = jwt({ iss: "https://app.example.test", iat: 1 });
+    const secrets = [
+      access,
+      proof,
+      assertion,
+      SIGNATURE,
+      "cookie-that-must-never-be-kept",
+      "password-that-must-never-be-kept",
+      "code-that-must-never-be-kept",
+      "query-code-that-must-never-be-kept",
+      "response-cookie-that-must-never-be-kept"
+    ];
+
+    terrarium.mount("secrets.example.test", async () =>
+      Response.json(
+        { error: "AuthRequired", message: "Not today." },
+        {
+          status: 401,
+          headers: {
+            "set-cookie": "sid=response-cookie-that-must-never-be-kept"
+          }
+        }
+      )
+    );
+
+    const response = await terrarium.fetch(
+      new Request(
+        "https://secrets.example.test/oauth/token?code=query-code-that-must-never-be-kept&client_id=app",
+        {
+          method: "POST",
+          headers: {
+            authorization: `DPoP ${access}`,
+            dpop: proof,
+            cookie: "session=cookie-that-must-never-be-kept",
+            "content-type": "application/x-www-form-urlencoded"
+          },
+          body: new URLSearchParams({
+            client_assertion: assertion,
+            password: "password-that-must-never-be-kept",
+            code: "code-that-must-never-be-kept"
+          }).toString()
+        }
+      )
+    );
+
+    expect(response.status).toBe(401);
+
+    const listed = await terrarium.events.list({
+      component: "app:secrets.example.test"
+    });
+    const full = await terrarium.events.get(listed[0]?.seq ?? 0);
+    const summary = await terrarium.events.summary();
+
+    terrarium.events.flush();
+
+    const kept = [
+      JSON.stringify(await terrarium.events.list({ limit: 10_000 })),
+      JSON.stringify(full),
+      JSON.stringify(summary),
+      ...listed.map(formatEvent),
+      await readFile(join(dir, "events.jsonl"), "utf8")
+    ].join("\n");
+
+    for (const secret of secrets) {
+      expect(kept).not.toContain(secret);
+    }
+
+    expect(full).toMatchObject({
+      data: {
+        auth: {
+          scheme: "DPoP",
+          token: { iss: "https://pds.example.test", sub: "did:plc:alice" },
+          dpop: { iat: 1 },
+          assertion: { iss: "https://app.example.test" },
+          cookie: true
+        }
+      },
+      detail: {
+        query: { code: "[redacted]", client_id: "app" },
+        requestHeaders: {
+          authorization: "DPoP [redacted]",
+          dpop: "[redacted]",
+          cookie: "[redacted]"
+        },
+        responseHeaders: { "set-cookie": "[redacted]" },
+        body: '{"error":"AuthRequired","message":"Not today."}'
+      }
+    });
+  });
+
+  // Recording a refusal reads its body, and a reader waiting on that read would get a stream late, or a socket never: the log reads a copy, alongside.
+  it("leaves a refusal's body to stream to its caller as it comes", async () => {
+    const { promise: held, resolve: release } = Promise.withResolvers<true>();
+    const encoder = new TextEncoder();
+
+    terrarium.mount(
+      "slow.example.test",
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("the start, "));
+              await held;
+              controller.enqueue(encoder.encode("then the rest"));
+              controller.close();
+            }
+          }),
+          { status: 500 }
+        )
+    );
+
+    // Answered before the body has finished: the log hasn't waited on it.
+    const response = await terrarium.fetch(
+      new Request("https://slow.example.test/")
+    );
+    const reader = (response.body ?? new ReadableStream()).getReader();
+    const first = await reader.read();
+
+    expect(new TextDecoder().decode(first.value)).toBe("the start, ");
+    release(true);
+
+    const [refusal] = await terrarium.events.list({
+      component: "app:slow.example.test"
+    });
+
+    expect(refusal?.kind === "request" && refusal.data.error).toEqual({
+      message: "the start, then the rest"
+    });
+  });
+
+  // A request that went nowhere, or to the real network when it shouldn't have, is otherwise silent: where each went is the first thing to know.
+  it("says where each request went: a service, nothing, refused, or the network", async () => {
+    const local: Server = createServer((_, answer) => {
+      answer.end("from this machine");
+    });
+
+    await new Promise<void>((resolve) => {
+      local.listen(0, "127.0.0.1", resolve);
+    });
+
+    const address = local.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const mark = terrarium.events.mark("where it went");
+
+    try {
+      await terrarium.fetch(
+        new Request("https://plc.directory/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+      );
+      await terrarium.fetch(new Request("https://nowhere.test/"));
+      await terrarium.fetch(
+        new Request(
+          "https://cloudflare-dns.com/dns-query?name=_atproto.nobody.test&type=TXT"
+        )
+      );
+
+      const worker = outbound(terrarium, {
+        unowned: "refuse",
+        from: "worker:app"
+      });
+      const leaky = outbound(terrarium, { from: "worker:app" });
+
+      expect(
+        (await worker(new WorkerRequest("https://example.com/"))).status
+      ).toBe(502);
+      await expect(
+        (
+          await leaky(new WorkerRequest(`http://127.0.0.1:${String(port)}/`))
+        ).text()
+      ).resolves.toBe("from this machine");
+    } finally {
+      local.close();
+    }
+
+    const requests = await terrarium.events.list({
+      since: mark.seq,
+      kinds: ["request"]
+    });
+
+    expect(
+      requests.map((event) =>
+        event.kind === "request"
+          ? [event.from, event.to, event.data.status, event.failed ?? false]
+          : []
+      )
+    ).toEqual([
+      [undefined, "plc", 404, true],
+      [undefined, "none", 502, true],
+      [undefined, "identity", 200, false],
+      ["worker:app", "refused", 502, true],
+      ["worker:app", "network", 200, false]
+    ]);
+    expect(requests[2]).toMatchObject({
+      data: { lookup: { name: "_atproto.nobody.test", did: null } }
+    });
+  });
+
+  // An operation the directory refused says why only in a body the code that sent it may not show; the log keeps the reason.
+  it("records the PLC directory's refusals, with its reason", async () => {
+    await terrarium.fetch(
+      new Request("https://plc.directory/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "create", prev: null, sig: "x" })
+      })
+    );
+
+    const [refused] = await terrarium.events.list({ kinds: ["plc"] });
+
+    expect(refused).toMatchObject({
+      to: "plc",
+      failed: true,
+      data: {
+        did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+        op: "create",
+        error: expect.stringMatching(/^Not a valid operation/u)
+      }
+    });
+  });
+
+  // A test asks about what it caused, not about everything before it: between its marks, and summed up, so a long run costs a reader a few lines.
+  it("reads since a mark or between two, and sums up what happened there", async () => {
+    terrarium.events.mark("test starts");
+    await terrarium.fetch(new Request("https://plc.directory/_health"));
+    await terrarium.fetch(new Request("https://nowhere.test/one"));
+    terrarium.events.mark("test ends");
+    await terrarium.fetch(new Request("https://nowhere.test/after"));
+
+    const between = await terrarium.events.list({
+      since: "test starts",
+      until: "test ends"
+    });
+    const summary = await terrarium.events.summary({ since: "test starts" });
+
+    expect(between.map((event) => event.kind)).toEqual(["request", "request"]);
+    expect(summary).toMatchObject({
+      events: 4,
+      requests: { total: 3, failed: 2, network: 0, refused: 0 },
+      failed: 2,
+      marks: [{ label: "test ends" }]
+    });
+    expect(
+      summary.failures.map(
+        (event) => event.kind === "request" && event.data.url
+      )
+    ).toEqual(["https://nowhere.test/one", "https://nowhere.test/after"]);
+    expect(formatSummary(summary)).toContain("requests: 3, 2 failed");
+    await expect(
+      terrarium.events.list({ since: "never dropped" })
+    ).rejects.toThrow("There's no mark called never dropped.");
+  });
+
+  // The CLI and an MCP tool read the log over the control API: each question they ask has to be one call.
+  it("answers over the control API: a filtered list as lines, one event in full, a summary, and marks", async () => {
+    const api = control(terrarium);
+    const ask = async (path: string, init?: RequestInit): Promise<Response> =>
+      api(new Request(`http://127.0.0.1:2580${path}`, init));
+
+    const marked = await ask("/events/marks", {
+      method: "POST",
+      body: JSON.stringify({ label: "over the api" })
+    });
+
+    expect(marked.status).toBe(201);
+    await terrarium.fetch(new Request("https://nowhere.test/api"), {
+      from: "msw"
+    });
+
+    const lines = await (
+      await ask("/events?since=over%20the%20api&failed=1&format=text")
+    ).text();
+    const [line] = lines.split("\n");
+    const seq = Number(/^#(?<seq>\d+)/u.exec(line ?? "")?.groups?.["seq"]);
+    const full = (await (
+      await ask(`/events/${String(seq)}`)
+    ).json()) as TerrariumEvent;
+
+    expect(lines.split("\n")).toHaveLength(1);
+    expect(line).toMatch(
+      /^#\d+ \d\d:\d\d:\d\d\.\d{3} ! request msw→none GET nowhere\.test\/api 502 /u
+    );
+    expect(full).toMatchObject({
+      seq,
+      detail: {
+        requestHeaders: {},
+        body: "Terrarium has no service at https://nowhere.test."
+      }
+    });
+    await expect(
+      (await ask("/events/summary?since=over%20the%20api&format=text")).text()
+    ).resolves.toContain("requests: 1, 1 failed");
+    expect((await ask("/events?kind=nonsense")).status).toBe(400);
+    expect((await ask("/events/999999")).status).toBe(404);
+  });
+});
+
+describe("the event log of a sandbox started again from its directory", () => {
+  let dir: string;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-events-again-"));
+  });
+
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  // A sandbox that crashed, or was stopped, still has to say what happened before it stopped, and a mark made before then still has to mean the same events.
+  it("keeps what it recorded, and goes on from the same seq", async () => {
+    const first = await createTerrarium({ dir });
+    const mark = first.events.mark("before the restart");
+
+    await first.fetch(new Request("https://nowhere.test/before"));
+    await first.dispose();
+
+    const again = await createTerrarium({ dir });
+
+    try {
+      const kept = await again.events.list({ since: "before the restart" });
+
+      expect(kept[0]).toMatchObject({
+        kind: "request",
+        data: { url: "https://nowhere.test/before" }
+      });
+      expect(kept.at(-1)).toMatchObject({
+        from: "terrarium",
+        data: { state: "ready" }
+      });
+      expect(kept.every((event, at) => event.seq === mark.seq + at + 1)).toBe(
+        true
+      );
+    } finally {
+      await again.dispose();
+    }
+  });
+});
+
+const worker = {
+  script: fileURLToPath(
+    new URL("./fixtures/group-host/index.js", import.meta.url)
+  ),
+  compatibilityDate: "2026-09-01",
+  durableObjects: { COUNT: "Count" },
+  r2Buckets: ["FILES"],
+  secrets: ["KEY"]
+};
+
+/** A process standing where a group host's console would (`fixtures/group-host/process.js`): it says it's listening, on stdout. */
+const PROCESS = [
+  process.execPath,
+  fileURLToPath(new URL("./fixtures/group-host/process.js", import.meta.url))
+];
+
+describe("the event log of a sandbox with hosts", () => {
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium({
+      groupHost: { worker, console: PROCESS }
+    });
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  });
+
+  // What a component printed, and when it started, were each somewhere else, or nowhere: in the log, each says which component it was.
+  it("records each component starting, and what it prints, tagged with it", async () => {
+    const lifecycle = await terrarium.events.list({
+      kinds: ["lifecycle"],
+      limit: 1000
+    });
+    const output = await terrarium.events.list({
+      kinds: ["output"],
+      component: "console:groups"
+    });
+
+    expect(
+      lifecycle.map(
+        (event) => event.kind === "lifecycle" && [event.from, event.data.state]
+      )
+    ).toEqual([
+      ["terrarium", "starting"],
+      ["host:groups", "starting"],
+      ["host:groups", "ready"],
+      ["console:groups", "ready"],
+      ["pds:atgrp", "starting"],
+      ["pds:atgrp", "ready"],
+      ["terrarium", "ready"]
+    ]);
+    expect(output).toEqual([
+      expect.objectContaining({
+        from: "console:groups",
+        data: {
+          stream: "stdout",
+          line: expect.stringMatching(/^listening on \d+$/u)
+        }
+      })
+    ]);
+  });
+
+  // A host's own requests are where it goes wrong out of sight: each says it came from the host, and one to the real network says it was refused.
+  it("names the host a request came from, and refuses what's outside", async () => {
+    const mark = terrarium.events.mark("the host asks");
+
+    await terrarium.fetch(
+      new Request("https://groups.terrarium.test/xrpc/outside")
+    );
+
+    const requests = await terrarium.events.list({
+      since: mark.seq,
+      kinds: ["request"]
+    });
+
+    expect(
+      requests.map(
+        (event) =>
+          event.kind === "request" && [event.from, event.to, event.data.url]
+      )
+    ).toEqual([
+      ["host:groups", "refused", "https://example.com/"],
+      [undefined, "host:groups", "https://groups.terrarium.test/xrpc/outside"]
+    ]);
+  });
+
+  // Which events a host put on its firehose, in what order, and what Jetstream did with each, once took a firehose opened on a fixed port to find out.
+  it("records what each host's firehose said and what Jetstream did with it", async () => {
+    const alice = await terrarium.createAccount({ name: "alice" });
+    const note = { collection: "com.example.note", record: { text: "hi" } };
+    const heard = async (): Promise<string[]> =>
+      (
+        await terrarium.events.list({
+          component: "pds:alice",
+          kinds: ["firehose"],
+          limit: 1000
+        })
+      ).flatMap((event) =>
+        event.kind === "firehose" && event.data.type === "#commit"
+          ? [
+              `${event.data.ops?.[0]?.split("/")[0] ?? ""} ${event.data.jetstream}`
+            ]
+          : []
+      );
+
+    await terrarium.seed("alice", [note]);
+    await expect.poll(heard).toEqual(["create com.example.note delivered"]);
+    terrarium.jetstream.pause();
+    await terrarium.seed("alice", [note]);
+    await expect.poll(heard).toHaveLength(2);
+    terrarium.jetstream.resume();
+    terrarium.jetstream.ignore(alice.did);
+    await terrarium.seed("alice", [note]);
+    await expect.poll(heard).toHaveLength(3);
+    terrarium.jetstream.heed(alice.did);
+
+    await expect(heard()).resolves.toEqual([
+      "create com.example.note delivered",
+      "create com.example.note held",
+      "create com.example.note ignored"
+    ]);
+    await expect(
+      terrarium.events.list({ kinds: ["jetstream"] })
+    ).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ data: { action: "paused" } }),
+        expect.objectContaining({ data: { action: "resumed", released: 1 } }),
+        expect.objectContaining({ data: { action: "ignored", did: alice.did } })
+      ])
+    );
+    await expect(
+      terrarium.events.list({ kinds: ["plc"], component: "plc" })
+    ).resolves.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          data: { did: alice.did, op: "plc_operation" }
+        })
+      ])
+    );
+  });
+});

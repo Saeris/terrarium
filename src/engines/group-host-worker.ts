@@ -9,6 +9,7 @@ import {
 import * as v from "valibot";
 import type { WebSocket } from "ws";
 import { responseFromWorker, toWorker } from "../bridge";
+import { reporter, workerdLogs } from "../events";
 import { newKey } from "../keys";
 import { outbound } from "../miniflare";
 import type { Terrarium } from "../terrarium";
@@ -43,6 +44,8 @@ export interface WorkerHostOptions {
   readonly port?: number | undefined;
   /** Where its storage and secrets are kept. In memory, and new each start, when left out. */
   readonly dir?: string | undefined;
+  /** What the sandbox's event log calls it: `host:groups`. */
+  readonly component: string;
 }
 
 /** The host as the sandbox runs it. */
@@ -94,7 +97,8 @@ export const startWorkerHost = async (
     },
     vars,
     port,
-    dir
+    dir,
+    component
   }: WorkerHostOptions
 ): Promise<StartedHost> => {
   const entry = resolve(script);
@@ -133,7 +137,11 @@ export const startWorkerHost = async (
       host: "127.0.0.1",
       ...(port !== undefined && { port }),
       // Everything it asks of anyone, from the sandbox, and nothing from anywhere else.
-      outboundService: outbound(terrarium, { unowned: "refuse" })
+      outboundService: outbound(terrarium, {
+        unowned: "refuse",
+        from: component
+      }),
+      handleStructuredLogs: workerdLogs(reporter(terrarium.events, component))
     })
   );
 

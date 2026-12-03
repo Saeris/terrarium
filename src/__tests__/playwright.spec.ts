@@ -419,6 +419,51 @@ describe("terrarium inside a Playwright browser", () => {
     local.close();
   });
 
+  // A page that reaches the real network, or is kept from it, says nothing of it: the sandbox's event log has to.
+  it("records what a page let out to the network, and what it was kept from", async () => {
+    terrarium.mount(
+      "leaky.example.internal",
+      async () =>
+        new Response("<!doctype html><title>Leaky</title>", {
+          headers: { "content-type": "text/html" }
+        })
+    );
+
+    const mark = terrarium.events.mark("a page leaks");
+    const page = await context.newPage();
+    const strict = await browser.newContext();
+
+    await route(strict, terrarium, { unowned: "refuse" });
+    await page.goto("https://leaky.example.internal/");
+    await page.evaluate(async () => {
+      try {
+        await fetch("https://leak.invalid/out");
+      } catch {
+        // It doesn't resolve: what matters is that it was let out.
+      }
+    });
+    await (await strict.newPage()).goto("https://example.com/");
+
+    const outside = async (): Promise<unknown[]> =>
+      (
+        await terrarium.events.list({
+          since: mark.seq,
+          component: "playwright"
+        })
+      )
+        .filter(({ to }) => to === "network" || to === "refused")
+        .map((event) => event.kind === "request" && [event.to, event.data.url]);
+
+    await expect.poll(outside).toEqual(
+      expect.arrayContaining([
+        ["network", "https://leak.invalid/out"],
+        ["refused", "https://example.com/"]
+      ])
+    );
+    await strict.close();
+    await page.close();
+  });
+
   describe("signing in with OAuth", () => {
     const app = "https://oauth.example.internal";
     let client: OAuthClient;

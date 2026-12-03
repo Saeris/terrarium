@@ -10,6 +10,7 @@ import {
   responseToWorker,
   toWorker
 } from "./bridge";
+import { observe } from "./events";
 import { refuse, type Unowned } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -24,6 +25,8 @@ import type { Terrarium } from "./terrarium";
 export interface OutboundOptions {
   /** What to do with a request for an address Terrarium doesn't own: send it to the network (the default), or refuse it with a 502. */
   readonly unowned?: Unowned;
+  /** What the sandbox's event log calls the Worker its requests come from: `worker` when left out. */
+  readonly from?: string;
 }
 
 /**
@@ -73,7 +76,10 @@ const socketTo = (terrarium: Terrarium, url: string): WorkerResponse => {
 };
 
 export const outbound =
-  (terrarium: Terrarium, { unowned = "network" }: OutboundOptions = {}) =>
+  (
+    terrarium: Terrarium,
+    { unowned = "network", from = "worker" }: OutboundOptions = {}
+  ) =>
   async (request: WorkerRequest): Promise<WorkerResponse> => {
     if (
       request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
@@ -85,13 +91,21 @@ export const outbound =
     const standard = await fromWorker(request);
 
     if (terrarium.owns(standard.url)) {
-      return responseToWorker(await terrarium.fetch(standard));
+      return responseToWorker(await terrarium.fetch(standard, { from }));
     }
 
     return responseToWorker(
-      unowned === "refuse"
-        ? new Response(refuse(standard.url), { status: 502 })
-        : await fetch(standard)
+      await observe(terrarium.events, standard, from, async (trace) => {
+        if (unowned === "refuse") {
+          trace.to = "refused";
+
+          return new Response(refuse(standard.url), { status: 502 });
+        }
+
+        trace.to = "network";
+
+        return fetch(standard);
+      })
     );
   };
 

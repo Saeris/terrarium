@@ -121,16 +121,16 @@ export const startServer = async ({
       const { pathname, search } = new URL(request.url);
 
       return terrarium.fetch(
-        new Request(`${terrarium.plcUrl}${pathname}${search}`, request)
+        new Request(`${terrarium.plcUrl}${pathname}${search}`, request),
+        { from: "local" }
       );
     },
     { host, port: ports.plc }
   );
-  const jetstream = await serve(async (request) => terrarium.fetch(request), {
-    host,
-    port: ports.jetstream,
-    upgrade: subscribe
-  });
+  const jetstream = await serve(
+    async (request) => terrarium.fetch(request, { from: "local" }),
+    { host, port: ports.jetstream, upgrade: subscribe }
+  );
 
   return {
     url: api.url,

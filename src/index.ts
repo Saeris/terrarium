@@ -5,6 +5,15 @@ export {
   type CirrusOptions
 } from "./engines/cirrus";
 export { control } from "./control";
+export {
+  formatEvent,
+  formatSummary,
+  type EventKind,
+  type EventLog,
+  type EventQuery,
+  type EventSummary,
+  type TerrariumEvent
+} from "./events";
 export { createPlc, type Plc, type PlcOptions } from "./plc";
 export {
   DEFAULT_CONTROL_PORT,

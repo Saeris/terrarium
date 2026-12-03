@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
+import { outputLines, reporter, type Reporter } from "../events";
 import { PDS_DOMAIN } from "../hosts";
 import { startProxy, type Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
@@ -116,7 +117,8 @@ const LOG_LEVEL = process.env["TERRARIUM_GROUP_HOST_LOG"];
 const start = (
   command: readonly string[],
   env: Readonly<Record<string, string>>,
-  paths: readonly string[]
+  paths: readonly string[],
+  report: Reporter
 ): Started => {
   const [file = "", ...args] = command;
   const names = [
@@ -136,6 +138,8 @@ const start = (
     }
   });
   const stderr: string[] = [];
+  const errors = outputLines(report, "stderr");
+  let stopping = false;
   const exited = new Promise<number | null>((resolve) => {
     child.once("exit", resolve);
     child.once("error", () => {
@@ -143,8 +147,18 @@ const start = (
     });
   });
 
+  child.once("exit", (code) => {
+    if (!stopping) {
+      report({
+        kind: "lifecycle",
+        failed: true,
+        data: { state: "exited", code }
+      });
+    }
+  });
   child.stderr.on("data", (chunk: Buffer) => {
     stderr.push(chunk.toString("utf8"));
+    errors(chunk);
 
     if (LOG_LEVEL !== undefined) {
       process.stderr.write(chunk);
@@ -156,6 +170,8 @@ const start = (
     stderr,
     exited,
     async stop() {
+      stopping = true;
+
       if (child.exitCode !== null || child.signalCode !== null) {
         return;
       }
@@ -240,17 +256,22 @@ const startCommandHost = async (
   {
     port,
     proxyPort = 0,
-    dir
-  }: Pick<GroupHostOptions, "port" | "proxyPort" | "dir">
+    dir,
+    component
+  }: Pick<GroupHostOptions, "port" | "proxyPort" | "dir"> & {
+    readonly component: string;
+  }
 ): Promise<StartedHost> => {
   const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-groups-")));
   const hostPort = port ?? (await freePort());
   const wsl = inWsl(command);
+  const report = reporter(terrarium.events, component);
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
   const proxy: Proxy = await startProxy(terrarium, {
     host: wsl ? wslAddress() : "127.0.0.1",
     port: proxyPort,
     unowned: "refuse",
+    from: component,
     upgrade(_, socket) {
       socket.close(1008, "The group host has no Jetstream to follow.");
     }
@@ -282,7 +303,8 @@ const startCommandHost = async (
         SSL_CERT_FILE: ca,
         ...(LOG_LEVEL !== undefined && { RUST_LOG: LOG_LEVEL })
       },
-      ["DATA_DIR", "SSL_CERT_FILE"]
+      ["DATA_DIR", "SSL_CERT_FILE"],
+      report
     );
 
     host = started;
@@ -298,7 +320,13 @@ const startCommandHost = async (
         if (!ready && line.startsWith("listening on")) {
           ready = true;
           resolve();
-        } else if (LOG_LEVEL !== undefined) {
+
+          return;
+        }
+
+        report({ kind: "output", data: { stream: "stdout", line } });
+
+        if (LOG_LEVEL !== undefined) {
           process.stderr.write(`${line}\n`);
         }
       });
@@ -379,15 +407,24 @@ export const startGroupHost = async (
     );
   }
 
+  const component = `host:${name}`;
   const host =
     worker === undefined
       ? await startCommandHost(terrarium, command ?? [], vars, {
           port,
           proxyPort,
-          dir
+          dir,
+          component
         })
-      : await startWorkerHost(terrarium, { worker, vars, port, dir });
+      : await startWorkerHost(terrarium, {
+          worker,
+          vars,
+          port,
+          dir,
+          component
+        });
   const runtimes = [host.origin];
+  const consoleReport = reporter(terrarium.events, `console:${name}`);
   let web: Started | undefined;
   let console: ((request: Request) => Promise<Response>) | undefined;
 
@@ -406,11 +443,12 @@ export const startGroupHost = async (
           // As much as the host takes in one upload, past the Node adapter's 512K.
           BODY_SIZE_LIMIT: "64M"
         },
-        []
+        [],
+        consoleReport
       );
 
       web = started;
-      started.child.stdout?.resume();
+      started.child.stdout?.on("data", outputLines(consoleReport, "stdout"));
 
       const origin = `http://127.0.0.1:${String(webPort)}`;
 

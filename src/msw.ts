@@ -25,7 +25,7 @@ export const handlers = (
   ),
   http.all(
     ({ request }) => terrarium.owns(request.url),
-    async ({ request }) => terrarium.fetch(request)
+    async ({ request }) => terrarium.fetch(request, { from: "msw" })
   ),
   jetstream.addEventListener("connection", ({ client }) => {
     const connection = accept(terrarium.jetstream, client.url, {

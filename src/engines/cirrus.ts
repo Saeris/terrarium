@@ -44,6 +44,8 @@ export interface CirrusOptions {
   readonly outbound: (request: Request) => Promise<Response>;
   /** Also answer on a socket, for clients outside this process. Left out, it's reachable only through `fetch`. */
   readonly listen?: { readonly host: string; readonly port: number };
+  /** What its `workerd` prints, the Worker's `console` output and the runtime's own warnings, each message as it comes. Printed on this process's stdout and stderr when left out, as Miniflare prints it. */
+  readonly output?: (log: { level: string; message: string }) => void;
 }
 
 export interface CirrusEngine {
@@ -72,7 +74,8 @@ export const startCirrus = async ({
   account,
   persist,
   outbound,
-  listen
+  listen,
+  output
 }: CirrusOptions): Promise<CirrusEngine> => {
   if (!existsSync(BUNDLE)) {
     throw new Error(
@@ -118,6 +121,7 @@ export const startCirrus = async ({
       },
       ...(persist !== undefined && { resourcePersistencePath: persist }),
       ...(listen && { host: listen.host, port: listen.port }),
+      ...(output && { handleStructuredLogs: output }),
       outboundService: async (request): Promise<WorkerResponse> =>
         responseToWorker(await outbound(await fromWorker(request)))
     })
