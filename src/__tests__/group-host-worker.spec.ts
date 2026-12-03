@@ -524,6 +524,8 @@ describe("stopping a sandbox's processes", () => {
       }))
     );
   });
+});
+
 /**
  * A group moved from one host to another by the standard migration flow: the host it joins makes it, deactivated, a PLC operation names that host as its PDS and the handle there, then the new host activates it and the old host deactivates it. Each host's firehose says so, in an order no one controls. A relay takes an account's events only from the host its DID document names, so a reader of Jetstream hears the new host's word last, as on the network; taking every host's, it would hear the old host switch the group off after the move. And everything else that finds the group finds it by its DID document, so it follows the move. The group's DID and its operations are the test's, signed with its own rotation key; the two hosts stand in for real ones (`fixtures/group-host`, with its `Firehose`).
  */
