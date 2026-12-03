@@ -1,0 +1,67 @@
+import { setTimeout as pause } from "node:timers/promises";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Terrarium } from "../../../terrarium";
+
+/**
+ * A suite that fails on purpose, run by `vitest.spec.ts` in a Vitest of its own: each test asks the PLC directory for a DID it doesn't have, which the sandbox records as a failed request, and some then fail on something unrelated, as a test whose real cause was a refusal nothing surfaced does. With `TERRARIUM_URL`, the sandbox is another process's, reached through the preload; without, it's this one's.
+ */
+
+const control = process.env["TERRARIUM_URL"];
+const secret = process.env["EVIDENCE_SECRET"] ?? "";
+let terrarium: Terrarium | undefined;
+
+/** A JWT signed with the secret, which must never reach the output. */
+const jwt = [
+  { alg: "ES256", typ: "JWT" },
+  { iss: "did:plc:evidenceissuer", aud: "did:web:plc.directory" }
+]
+  .map((part) => Buffer.from(JSON.stringify(part)).toString("base64url"))
+  .concat(secret)
+  .join(".");
+
+/** Ask for a DID the directory doesn't have: a refusal the test itself never looks at. */
+const resolve = async (did: string): Promise<void> => {
+  const request = new Request(`https://plc.directory/${did}`, {
+    headers: { authorization: `Bearer ${jwt}`, cookie: `session=${secret}` }
+  });
+
+  await (terrarium ? terrarium.fetch(request) : fetch(request));
+};
+
+describe("the fixture", () => {
+  beforeAll(async () => {
+    // Loaded only when it's this process's sandbox: loading the sandbox's modules through Vite is a second or two of this run.
+    terrarium =
+      control === undefined
+        ? await (await import("../../../terrarium")).createTerrarium()
+        : undefined;
+  });
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  });
+
+  it("passes after a refusal", async () => {
+    await resolve("did:plc:passesaaaaaaaaaaaaaaaaaa");
+    expect(true).toBe(true);
+  });
+
+  it("fails after a refusal", async () => {
+    await resolve("did:plc:failsaaaaaaaaaaaaaaaaaaa");
+    expect("signed in").toBe("signed out");
+  });
+
+  describe.concurrent("at the same time", () => {
+    it("fails while another test runs", async () => {
+      await resolve("did:plc:overlapsaaaaaaaaaaaaaaaa");
+      await pause(300);
+      expect("signed in").toBe("signed out");
+    });
+
+    it("runs alongside", async () => {
+      await pause(100);
+      await resolve("did:plc:alongsideaaaaaaaaaaaaaaa");
+      expect(true).toBe(true);
+    });
+  });
+});

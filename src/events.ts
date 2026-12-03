@@ -256,7 +256,7 @@ const SETTLE_MS = 100;
 
 const DEFAULT_LIMIT = 50;
 
-const isEvent = (value: unknown): value is TerrariumEvent =>
+export const isEvent = (value: unknown): value is TerrariumEvent =>
   typeof value === "object" &&
   value !== null &&
   typeof Reflect.get(value, "seq") === "number" &&
@@ -527,6 +527,9 @@ export const createEventLog = (file?: string): EventLog => {
     }
   };
 };
+
+/** The event logs of the sandboxes open in this process, for `@saeris/terrarium/vitest` to mark and read without being handed a sandbox. */
+export const openLogs = new Set<EventLog>();
 
 /** A reporter for one component: what it reports is recorded as from it. */
 export const reporter =

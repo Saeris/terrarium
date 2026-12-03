@@ -13,6 +13,7 @@ import { startCirrus } from "./engines/cirrus";
 import {
   createEventLog,
   observe,
+  openLogs,
   reporter,
   workerdLogs,
   type EventLog,
@@ -1713,6 +1714,7 @@ export const createTerrarium = async ({
     },
     async dispose() {
       disposed = true;
+      openLogs.delete(events);
       note({
         kind: "lifecycle",
         from: "terrarium",
@@ -1757,6 +1759,7 @@ export const createTerrarium = async ({
   }
 
   note({ kind: "lifecycle", from: "terrarium", data: { state: "ready" } });
+  openLogs.add(events);
 
   return terrarium;
 };

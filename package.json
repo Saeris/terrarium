@@ -54,6 +54,10 @@
     "./vite": {
       "types": "./dist/vite.d.mts",
       "default": "./dist/vite.mjs"
+    },
+    "./vitest": {
+      "types": "./dist/vitest.d.mts",
+      "default": "./dist/vitest.mjs"
     }
   },
   "publishConfig": {
@@ -124,6 +128,7 @@
     "msw": "^3.0.0",
     "playwright-core": "^1.48.0",
     "vite": "*",
+    "vitest": "^5.0.0",
     "wrangler": "^4.130.0"
   },
   "peerDependenciesMeta": {
@@ -140,6 +145,9 @@
       "optional": true
     },
     "vite": {
+      "optional": true
+    },
+    "vitest": {
       "optional": true
     },
     "wrangler": {

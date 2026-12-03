@@ -67,7 +67,8 @@ describe("the event log", () => {
 
   // The bug this log was made for: a group host's client assertion refused one time in sixty because a Worker's clock ran ahead of Node's. The host swallowed the refusal, so the log has to hold it, and the assertion's `iat` beside the sandbox's clock is what names the cause.
   it("finds a refusal between two services with one query, its reason and the assertion's iat beside the sandbox's clock", async () => {
-    const iat = Math.floor(Date.now() / 1000) + 1;
+    // A minute ahead, so it is still ahead when the request arrives however long that takes: a second ahead was behind again whenever the clock ticked over first, and the endpoint then took it.
+    const iat = Math.floor(Date.now() / 1000) + 60;
     const response = await terrarium.fetch(
       new Request(
         "https://pds.example.test/oauth/token",
@@ -125,7 +126,7 @@ describe("the event log", () => {
     expect(iat * 1000).toBeGreaterThan(refusal?.time ?? Infinity);
     expect(refusals.map(formatEvent)).toEqual([
       expect.stringMatching(
-        /! request host:groups→app:pds\.example\.test POST pds\.example\.test\/oauth\/token 400 .*invalid_client: "iat" claim timestamp check failed.*assertion iss=https:\/\/groups\.terrarium\.test aud=https:\/\/pds\.example\.test iat=now\+\d\.\d{3}s/u
+        /! request host:groups→app:pds\.example\.test POST pds\.example\.test\/oauth\/token 400 .*invalid_client: "iat" claim timestamp check failed.*assertion iss=https:\/\/groups\.terrarium\.test aud=https:\/\/pds\.example\.test iat=now\+\d+\.\d{3}s/u
       )
     ]);
   });

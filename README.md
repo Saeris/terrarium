@@ -68,6 +68,22 @@ server.events.on("request:start", ({ request }) => {
 
 A sandbox takes seconds to start, so give the hook that starts it a timeout of its own. Measured on a 16-thread Windows machine: each Cirrus account takes about a second to start (two on a machine whose CPU is saturated); a [group host that's a Worker](#a-group-host-thats-a-worker) adds one to three seconds, since the sandbox also starts the PDS that publishes Atmosphere Groups' lexicons; and the [reference PDS](#the-reference-pds) takes four seconds or more for its first account, nearly all of it Node loading `@atproto/pds`'s 3,800 modules, which took from 12 to 80 seconds on a saturated machine. `dispose()` takes a few tenths of a second, up to two seconds on a saturated machine, well inside Vitest's ten for a hook.
 
+### In CI
+
+Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck.
+
+- **Linux**: a current image, such as `ubuntu-latest` (24.04). Cirrus's `workerd` needs glibc 2.27 or newer. The reference PDS's `better-sqlite3` loads a prebuilt binary that needs 2.29 at 12.x, the version `@atproto/pds` asks for, and 2.34 at 13.x, so Ubuntu 20.04 (2.31) can't run 13.x.
+- **A browser**, for Playwright: `playwright-core` brings none, so install the Chromium it drives with its system libraries, as Terrarium's own CI does: `yarn playwright-core install --with-deps --only-shell chromium`.
+- **A group host built from source**, such as the reference host and its console: build it outside the checkout, so the project's test globs and linter don't pick up its files, and cache the build by the host's tag.
+
+When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password:
+
+```yaml
+- uses: actions/upload-artifact@v7
+  if: failure()
+  with: { name: terrarium-events, path: .terrarium/events.jsonl }
+```
+
 ### In a browser, with Playwright
 
 ```ts
@@ -575,6 +591,28 @@ Or, for any MCP client, in its config (Claude Code's is `.mcp.json`):
 | `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                |
 
 The first six only read, and say so in their annotations, so a client can allow them without asking. Answers are the event log's lines, not JSON dumps, and a list says when there's more and how to ask for it, so a diagnosis (a summary since a mark, then one failure in full) is a couple of thousand characters. Nothing secret is shown beyond what the event log keeps: `accounts` leaves passwords out unless asked for them with `passwords: true`, and an account made through `create_account` comes back without one.
+
+### A failing test's evidence
+
+Under Vitest, a failing test can bring what went wrong in the sandbox while it ran, so whoever reads the failure needn't know the log is there. In a [setup file](https://vitest.dev/config/setupfiles):
+
+```ts
+import { evidence } from "@saeris/terrarium/vitest";
+
+evidence(process.env.TERRARIUM_URL); // the sandboxes open in this process, and the one at this URL if it's set
+```
+
+Each test then drops a mark labelled with its full name as it starts, and a test that fails gets one more error, printed beside its own by the default reporter (in a CI log too) and kept in the JSON and JUnit reports. Here an assertion failed because signing in hadn't worked:
+
+```text
+ FAIL  src/profile.spec.ts > a profile > shows the display name after saving it
+TerrariumEvents: During this test the sandbox saw 2 events (#9–#10: 2 request), 2 failed, 0 on stderr:
+#9 08:43:50.586 ! request msw→pds:alice POST alice.terrarium.test/xrpc/com.atproto.server.createSession 401 46.2ms AuthenticationRequired: Invalid identifier or password
+#10 08:43:50.643 ! request msw→pds:alice POST alice.terrarium.test/xrpc/com.atproto.repo.putRecord 401 12.7ms AuthenticationRequired: Invalid authentication token [Bearer]
+More: terrarium.events.list({ since: "a profile > shows the display name after saving it" })
+```
+
+It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A passing test adds nothing. Tests that run at the same time against one sandbox can't have their events told apart, so a test that ran alongside others in its process names them, and a sandbox at a URL is said to hold other processes' events too, such as other test files'. A sandbox a test opens itself isn't read. It needs Vitest 5. Playwright Test isn't covered: a Playwright test can drop a mark and read the log itself, as above.
 
 ### Without an interceptor
 
