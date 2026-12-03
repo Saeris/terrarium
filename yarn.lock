@@ -4548,6 +4548,7 @@ __metadata:
     msw: ^3.0.0
     playwright-core: ^1.48.0
     vite: "*"
+    vitest: ^5.0.0
     wrangler: ^4.130.0
   dependenciesMeta:
     better-sqlite3:
@@ -4560,6 +4561,8 @@ __metadata:
     playwright-core:
       optional: true
     vite:
+      optional: true
+    vitest:
       optional: true
     wrangler:
       optional: true

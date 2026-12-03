@@ -544,6 +544,28 @@ No token, password, cookie, DPoP proof or client assertion is ever kept: an even
 
 The last 10,000 events are kept, and with a state directory they're in `events.jsonl` too, so a sandbox started again goes on from where it stopped. What the log can't see, such as one Durable Object calling another inside a host, is in [the architecture document](./docs/architecture.md#what-the-event-log-sees). `terrarium.fetch(request, { from })` and `outbound(terrarium, { from })` name who a request came from, for code that hands the sandbox requests itself.
 
+### A failing test's evidence
+
+Under Vitest, a failing test can bring what went wrong in the sandbox while it ran, so whoever reads the failure needn't know the log is there. In a [setup file](https://vitest.dev/config/setupfiles):
+
+```ts
+import { evidence } from "@saeris/terrarium/vitest";
+
+evidence(process.env.TERRARIUM_URL); // the sandboxes open in this process, and the one at this URL if it's set
+```
+
+Each test then drops a mark labelled with its full name as it starts, and a test that fails gets one more error, printed beside its own by the default reporter (in a CI log too) and kept in the JSON and JUnit reports. Here an assertion failed because signing in hadn't worked:
+
+```text
+ FAIL  src/profile.spec.ts > a profile > shows the display name after saving it
+TerrariumEvents: During this test the sandbox saw 2 events (#9–#10: 2 request), 2 failed, 0 on stderr:
+#9 08:43:50.586 ! request msw→pds:alice POST alice.terrarium.test/xrpc/com.atproto.server.createSession 401 46.2ms AuthenticationRequired: Invalid identifier or password
+#10 08:43:50.643 ! request msw→pds:alice POST alice.terrarium.test/xrpc/com.atproto.repo.putRecord 401 12.7ms AuthenticationRequired: Invalid authentication token [Bearer]
+More: terrarium.events.list({ since: "a profile > shows the display name after saving it" })
+```
+
+It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A passing test adds nothing. Tests that run at the same time against one sandbox can't have their events told apart, so a test that ran alongside others in its process names them, and a sandbox at a URL is said to hold other processes' events too, such as other test files'. A sandbox a test opens itself isn't read. It needs Vitest 5. Playwright Test isn't covered: a Playwright test can drop a mark and read the log itself, as above.
+
 ### Without an interceptor
 
 The sandbox can also be called directly, without an interceptor or a server's ports: every service is reached through its `fetch`. Its PDSes still run on ports of their own on this machine, which is how Terrarium reaches them: each Cirrus account's `workerd` on a loopback port Miniflare picks, and the reference PDS, once an account needs it, on one Terrarium picks.
