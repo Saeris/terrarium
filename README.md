@@ -66,6 +66,22 @@ server.events.on("request:start", ({ request }) => {
 });
 ```
 
+### In CI
+
+Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck.
+
+- **Linux**: a current image, such as `ubuntu-latest` (24.04). Cirrus's `workerd` needs glibc 2.27 or newer. The reference PDS's `better-sqlite3` loads a prebuilt binary that needs 2.29 at 12.x, the version `@atproto/pds` asks for, and 2.34 at 13.x, so Ubuntu 20.04 (2.31) can't run 13.x.
+- **A browser**, for Playwright: `playwright-core` brings none, so install the Chromium it drives with its system libraries, as Terrarium's own CI does: `yarn playwright-core install --with-deps --only-shell chromium`.
+- **A group host built from source**, such as the reference host and its console: build it outside the checkout, so the project's test globs and linter don't pick up its files, and cache the build by the host's tag.
+
+When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password:
+
+```yaml
+- uses: actions/upload-artifact@v7
+  if: failure()
+  with: { name: terrarium-events, path: .terrarium/events.jsonl }
+```
+
 ### In a browser, with Playwright
 
 ```ts
