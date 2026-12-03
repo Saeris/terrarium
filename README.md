@@ -553,7 +553,7 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
-- **Searching for people in the group host's console**: it reads handles from the PLC directory's `/export`, which Terrarium's hasn't got, so typing a handle there suggests nobody.
+- **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
 - **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).
 - **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets, and variables of its own: it's given Durable Objects, R2 buckets, secrets and the reference host's settings.
 
@@ -572,6 +572,7 @@ yarn bumpy add       # create a bump file for your PR
 
 - [Cirrus](https://github.com/ascorbic/cirrus) by Matt Kane, the PDS every account runs on.
 - [atcute](https://github.com/mary-ext/atcute) by Mary, for `did:plc` operations and keys.
+- [did-method-plc](https://github.com/did-method-plc/did-method-plc), `plc.directory`'s own code: the sandbox's directory is checked against its rules, and holds operations to its server's limits, ported from it.
 - [Atmosphere in a Box](https://tangled.org/kandake.africa/atmosphereinabox/), whose lessons about running the Atmosphere locally shaped this one.
 - [tinbase](https://github.com/tinbase/tinbase), for the shape: one process, real implementations, an in-process mode for tests.
 
