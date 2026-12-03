@@ -155,7 +155,20 @@ describe("a failing Vitest test's evidence", () => {
       ).toBe("passed");
       // Its refusal is in no one's evidence: it happened before any failing test began.
       expect(run.printed).not.toContain(PASSES);
-      expect(run.evidence.size).toBe(2);
+      expect(run.evidence.size).toBe(3);
+    });
+
+    // A test that times out on a request the sandbox never answered has no failure in the log to show: what's still in flight is the evidence.
+    it("shows what's still in flight when the test fails", () => {
+      const evidence =
+        run.evidence.get(
+          "the fixture in this process fails while a request is still unanswered"
+        ) ?? "";
+
+      expect(evidence).toMatch(
+        /^in flight over 2s: 1 waiting for an answer:\nwaiting for 2\.\ds: \?→app:stalls\.example\.test GET stalls\.example\.test\/feed$/mu
+      );
+      expect(run.printed).toContain(evidence);
     });
 
     it("says when another test ran at the same time, rather than passing its events off as the failing test's", () => {

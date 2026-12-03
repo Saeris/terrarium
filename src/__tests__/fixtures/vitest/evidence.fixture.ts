@@ -64,4 +64,18 @@ describe("the fixture", () => {
       expect(true).toBe(true);
     });
   });
+
+  // The rest need this process's sandbox, to make it stall.
+  describe.skipIf(control !== undefined)("in this process", () => {
+    it("fails while a request is still unanswered", async () => {
+      // A service that never answers, as a page waits on until its test times out.
+      terrarium?.mount(
+        "stalls.example.test",
+        async () => new Promise(() => {})
+      );
+      void terrarium?.fetch(new Request("https://stalls.example.test/feed"));
+      await pause(2100);
+      expect("loaded").toBe("still loading");
+    });
+  });
 });

@@ -2,6 +2,7 @@ import * as v from "valibot";
 import { beforeEach } from "vitest";
 import {
   formatEvent,
+  formatInFlight,
   isEvent,
   openLogs,
   type EventLog,
@@ -127,6 +128,7 @@ const evidenceIn = async (
       : `During this test the sandbox saw ${String(summary.events)} event${summary.events === 1 ? "" : "s"} (#${String(summary.first)}–#${String(summary.last ?? summary.first)}: ${kinds}), ${String(summary.failed)} failed, ${String(stderr.length)} on stderr${shown.length > 0 ? ":" : "."}`,
     ...shown.map(formatEvent),
     ...(hidden > 0 ? [`…and ${String(hidden)} more.`] : []),
+    ...formatInFlight(summary.inFlight),
     ...(alongside.size > 0
       ? [
           `Not only this test's: ${[...alongside].map((name) => JSON.stringify(name)).join(", ")} ran at the same time, so some of these may be theirs.`
