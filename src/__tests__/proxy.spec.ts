@@ -268,7 +268,9 @@ describe("a browser's connection the proxy decrypts", () => {
   });
 
   // Seen as an app's pages stopping partway through loading, every request after a point never reaching the app, in a sandbox inside a Vite dev server: the app's `fetch` goes through Mock Service Worker there, which makes up a TLS session for each connection it answers, and `fetch` offers that session back on its next connection to the same host. OpenSSL can't read it, and leaves its errors on this thread for the next connection that reads to take as its own: often a browser's. A connection that hears of a TLS error has to end, so the browser sends its request again on another, as it does when a connection it reused closes; left open, it answered once more and then never again, and the page waited on it until the test timed out.
-  it("ends a connection whose TLS fails, rather than leaving the browser waiting on it for an answer", async () => {
+  it("ends a connection whose TLS fails, rather than leaving the browser waiting on it for an answer", async ({
+    skip
+  }) => {
     const proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
       port: 0,
@@ -337,7 +339,11 @@ describe("a browser's connection the proxy decrypts", () => {
 
       // Answered, or closed so the browser knows to ask again: never left open and silent.
       expect(outcomes).not.toContain("silent");
-      expect(outcomes).toContain("closed");
+      // The error is made by a leak of Node's, which not every Node has: 24.23 on Linux and 26.13 on Windows leave it for the connection to take, 26.14 on Linux leaves nothing. Where nothing reached the connection the proxy had nothing to end, and this says so rather than passing for having shown it.
+      skip(
+        !outcomes.includes("closed"),
+        "this Node left no OpenSSL error behind for the connection to take"
+      );
     } finally {
       browser.kill();
       await proxy.close();
