@@ -2,6 +2,7 @@ import * as v from "valibot";
 import { beforeEach } from "vitest";
 import {
   formatEvent,
+  formatInFlight,
   isEvent,
   openLogs,
   type EventLog,
@@ -107,14 +108,30 @@ const evidenceIn = async (
   const stderr = output.filter(
     (event) => event.kind === "output" && event.data.stream === "stderr"
   );
+  /** Each line on stderr once, where it was first printed, with how many times it was: a process that prints the same lines for every request, as the reference PDS does in a dev server, would otherwise fill the last five, and push out a line printed between them. */
+  const lines = new Map<string, { event: TerrariumEvent; times: number }>();
+
+  for (const event of stderr) {
+    const line = event.kind === "output" ? event.data.line : "";
+    const seen = lines.get(line);
+
+    if (seen) {
+      seen.times += 1;
+    } else {
+      lines.set(line, { event, times: 1 });
+    }
+  }
+
   const shown = [
-    ...summary.failures.slice(0, FAILURES),
-    ...stderr.slice(-STDERR)
-  ].toSorted((a, b) => a.seq - b.seq);
+    ...summary.failures
+      .slice(0, FAILURES)
+      .map((event) => ({ event, times: 1 })),
+    ...[...lines.values()].slice(-STDERR)
+  ].toSorted((a, b) => a.event.seq - b.event.seq);
   const hidden =
     summary.failed -
     Math.min(summary.failures.length, FAILURES) +
-    Math.max(stderr.length - STDERR, 0);
+    Math.max(lines.size - STDERR, 0);
   // Marks of tests this process didn't see start: in other processes, or the test's own.
   const marks = summary.marks.filter((mark) => !alongside.has(mark.label));
   const kinds = Object.entries(summary.kinds)
@@ -125,8 +142,17 @@ const evidenceIn = async (
     summary.first === undefined
       ? "The sandbox saw nothing during this test."
       : `During this test the sandbox saw ${String(summary.events)} event${summary.events === 1 ? "" : "s"} (#${String(summary.first)}–#${String(summary.last ?? summary.first)}: ${kinds}), ${String(summary.failed)} failed, ${String(stderr.length)} on stderr${shown.length > 0 ? ":" : "."}`,
-    ...shown.map(formatEvent),
+    ...(summary.dropped === undefined
+      ? []
+      : [
+          `The log no longer has this test's first ${String(summary.dropped)} events: it keeps the last 10,000.`
+        ]),
+    ...shown.map(
+      ({ event, times }) =>
+        `${formatEvent(event)}${times > 1 ? ` (×${String(times)})` : ""}`
+    ),
     ...(hidden > 0 ? [`…and ${String(hidden)} more.`] : []),
+    ...formatInFlight(summary.inFlight),
     ...(alongside.size > 0
       ? [
           `Not only this test's: ${[...alongside].map((name) => JSON.stringify(name)).join(", ")} ran at the same time, so some of these may be theirs.`

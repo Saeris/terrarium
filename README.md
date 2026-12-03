@@ -520,7 +520,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `DELETE /apps/:host`                                                                    | Take an app out                                             |
 | `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |
 | `GET /events?since&until&kind&component&failed&limit&format=text`                       | The [event log](#the-event-log), filtered                   |
-| `GET /events/summary?since&until&component&format=text`                                 | Counts, and the latest failures                             |
+| `GET /events/summary?since&until&component&format=text`                                 | Counts, the latest failures, and what's in flight           |
 | `GET /events/:seq`                                                                      | One event in full                                           |
 | `POST /events/marks` `{ label }`                                                        | A mark, to read since                                       |
 | `GET /health`                                                                           | The PLC and Jetstream URLs, and how many accounts there are |
@@ -533,7 +533,7 @@ Everything the sandbox sees goes in one log, always on, so finding out why somet
 terrarium events --failed                   # what went wrong: the latest 50
 terrarium events mark "signs in"            # then, after doing it:
 terrarium events --since "signs in" --component host:groups
-terrarium events summary --since "signs in" # how many of each, and the latest failures
+terrarium events summary --since "signs in" # how many of each, the latest failures, and what's in flight
 terrarium events show 36                    # one event in full, as JSON: its headers, and the start of a refusal's body
 ```
 
@@ -542,6 +542,20 @@ terrarium events show 36                    # one event in full, as JSON: its he
 ```
 
 That's alice's PDS proxying an app's call to a group host, which refused it. `!` marks what went wrong, and a failed request's line says how it was authenticated: each JWT's claims (a bearer token, a DPoP proof, an OAuth client assertion in a form body), with `iat` and `exp` beside the sandbox's clock when the request arrived. `iat=now+0.004s` is a token stamped four milliseconds in the sandbox's future, which a server checking against that clock refuses. Times are UTC. `--json` prints events as JSON.
+
+A request goes in the log once it's answered, so a hang would leave nothing there. The summary ends with the requests in flight for over two seconds now, oldest first, the first five: each one still waiting for its answer, or answered but not yet delivered by the proxy for browsers, which keeps a request in flight until its answer has been written to the browser's connection or the browser has gone:
+
+```text
+in flight over 2s: 3 answered but not delivered, 4 waiting for an answer:
+#4 answered, not delivered for 2.5s: proxy→app:slow.example.test GET slow.example.test/xrpc/app.bsky.feed.getTimeline
+#5 answered, not delivered for 2.5s: proxy→app:slow.example.test GET slow.example.test/xrpc/app.bsky.feed.getTimeline
+waiting for 2.5s: msw→app:stalls.example.test GET stalls.example.test/feed/0
+waiting for 2.5s: msw→app:stalls.example.test GET stalls.example.test/feed/1
+waiting for 2.5s: msw→app:stalls.example.test GET stalls.example.test/feed/2
+…and 2 more.
+```
+
+An answered one's `#seq` is its event, which says what the sandbox answered. No ordinary request takes two seconds in the sandbox, and streams are never listed: a WebSocket, a firehose or a Jetstream subscription isn't a request waiting on an answer, and a streamed body's request is answered once its headers are. A long poll would be, as waiting. `terrarium.events.inFlight()` gives every request in flight, however young, as `{ time, from?, to, method, url, phase, seq?, ms }`.
 
 In a test, mark each one, and ask about its own events:
 
@@ -562,7 +576,7 @@ const full = await terrarium.events.get(failures[0].seq);
 
 No token, password, cookie, DPoP proof or client assertion is ever kept: an event says one was sent, and a JWT's `iss`, `sub`, `aud`, `lxm`, `iat` and `exp`, never the JWT. Secret-looking headers and query parameters are kept as `[redacted]`. Bodies aren't read, but for a refusal's first 4 KB and a form body's `client_assertion`, each from a copy, so the real reader gets its body as it comes.
 
-The last 10,000 events are kept, and with a state directory they're in `events.jsonl` too, so a sandbox started again goes on from where it stopped. What the log can't see, such as one Durable Object calling another inside a host, is in [the architecture document](./docs/architecture.md#what-the-event-log-sees). `terrarium.fetch(request, { from })` and `outbound(terrarium, { from })` name who a request came from, for code that hands the sandbox requests itself.
+The last 10,000 events are kept, and with a state directory they're in `events.jsonl` too, so a sandbox started again goes on from where it stopped. A long run makes more than that, and a summary since a mark whose events have been dropped says how many are gone (`dropped`); a list since a mark the log no longer has says it may have been dropped. What the log can't see, such as one Durable Object calling another inside a host, is in [the architecture document](./docs/architecture.md#what-the-event-log-sees). `terrarium.fetch(request, { from })` and `outbound(terrarium, { from })` name who a request came from, for code that hands the sandbox requests itself.
 
 ### For coding agents, over MCP
 
@@ -583,12 +597,12 @@ Or, for any MCP client, in its config (Claude Code's is `.mcp.json`):
 }
 ```
 
-| Tool                                                                     | Does                                                                                        |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `events_summary`, `events`, `event`                                      | The event log: a summary (start here, since a mark), a filtered list, one event in full     |
-| `status`, `accounts`, `groups`                                           | What's running: URLs and ports, accounts, groups                                            |
-| `mark`, `create_account`, `seed_records`, `create_group`, `group_member` | Drop a mark; make accounts and fill them; start groups, and join, admit and confirm members |
-| `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                |
+| Tool                                                                     | Does                                                                                                          |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `events_summary`, `events`, `event`                                      | The event log: a summary with what's in flight (start here, since a mark), a filtered list, one event in full |
+| `status`, `accounts`, `groups`                                           | What's running: URLs and ports, accounts, groups                                                              |
+| `mark`, `create_account`, `seed_records`, `create_group`, `group_member` | Drop a mark; make accounts and fill them; start groups, and join, admit and confirm members                   |
+| `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                                  |
 
 The first six only read, and say so in their annotations, so a client can allow them without asking. Answers are the event log's lines, not JSON dumps, and a list says when there's more and how to ask for it, so a diagnosis (a summary since a mark, then one failure in full) is a couple of thousand characters. Nothing secret is shown beyond what the event log keeps: `accounts` leaves passwords out unless asked for them with `passwords: true`, and an account made through `create_account` comes back without one.
 
@@ -612,7 +626,17 @@ TerrariumEvents: During this test the sandbox saw 2 events (#9–#10: 2 request)
 More: terrarium.events.list({ since: "a profile > shows the display name after saving it" })
 ```
 
-It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A passing test adds nothing. Tests that run at the same time against one sandbox can't have their events told apart, so a test that ran alongside others in its process names them, and a sandbox at a URL is said to hold other processes' events too, such as other test files'. A sandbox a test opens itself isn't read. It needs Vitest 5. Playwright Test isn't covered: a Playwright test can drop a mark and read the log itself, as above.
+It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A line printed more than once is shown once, where it was first printed, with how many times (`(×3)`), so a process that prints the same lines for every request, as the reference PDS does in a dev server for each first DPoP request, can't push out a line printed between them. Then come the requests in flight for over two seconds, as in [the summary](#the-event-log), so a test that timed out waiting on a request the sandbox never answered, or one the proxy never delivered, says so:
+
+```text
+ FAIL  src/feed.spec.ts > a feed > shows the timeline
+TerrariumEvents: The sandbox saw nothing during this test.
+in flight over 2s: 1 waiting for an answer:
+waiting for 4.8s: msw→pds:alice GET alice.terrarium.test/xrpc/app.bsky.feed.getTimeline
+More: terrarium.events.list({ since: "a feed > shows the timeline" })
+```
+
+When a long test makes more events than the log keeps, it says how many of the test's first events are gone. A passing test adds nothing. Tests that run at the same time against one sandbox can't have their events told apart, so a test that ran alongside others in its process names them, and a sandbox at a URL is said to hold other processes' events too, such as other test files'. A sandbox a test opens itself isn't read. It needs Vitest 5. Playwright Test isn't covered: a Playwright test can drop a mark and read the log itself, as above.
 
 ### Without an interceptor
 

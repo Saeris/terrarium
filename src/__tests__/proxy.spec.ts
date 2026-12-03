@@ -5,8 +5,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { connect as tlsConnect, TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { WebSocket } from "ws";
+import { formatSummary } from "../events";
 import { startProxy, type Proxy } from "../proxy";
 import { createTerrarium, type Terrarium } from "../terrarium";
+
+const JETSTREAM = "jetstream2.us-east.bsky.network";
 
 /**
  * The proxy for browsers has to close when the sandbox does, whatever the browsers on it have left open. A program that stops the sandbox, `terrarium start` on Ctrl+C or one embedding it, waits for it to close before it goes on: a connection the proxy keeps open keeps that program waiting, for as long as a browser's left open, or forever.
@@ -254,6 +258,149 @@ describe("a proxy for a server that must stay in the sandbox", () => {
       await proxy.close();
     }
   }, 15_000);
+});
+
+// A page loaded through the proxy stalled until its test timed out: the sandbox had answered every request, and the log said so, but an answer was never written to the browser. Until an answer has reached the browser's connection, the request is still in flight, and has to be seen to be; a browser that goes away mid-answer is a browser going away, not a failure.
+describe("an answer the proxy has yet to deliver", () => {
+  let terrarium: Terrarium;
+  let proxy: Proxy;
+  const { promise: rest, resolve: finish } = Promise.withResolvers<true>();
+
+  /** A browser's connection to a host through the proxy, decrypted as a browser's is. */
+  const browserTo = async (host: string): Promise<TLSSocket> => {
+    const browser = tlsConnect({
+      socket: await tunnel(proxy, `${host}:443`),
+      servername: host,
+      ca: proxy.ca
+    });
+
+    browser.on("error", () => undefined);
+
+    return browser;
+  };
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium();
+    terrarium.mount("quick.example.test", async () => new Response("hello"));
+    // Answered at once, with a body that's still coming: the proxy has the whole body before it writes, so nothing reaches the browser until it's all there. (A browser that stops reading a large body would do as well where a connection holds little unread, but this machine's loopback took 256 MB from a client reading nothing, and finished the write.)
+    terrarium.mount(
+      "slow.example.test",
+      async () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("the start"));
+              await rest;
+              controller.close();
+            }
+          })
+        )
+    );
+    proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 0,
+      upgrade: () => undefined
+    });
+  });
+
+  afterAll(async () => {
+    finish(true);
+    await proxy.close();
+    await terrarium.dispose();
+  });
+
+  it("is listed as answered and not delivered until it reaches the browser, and simply goes when the browser does", async () => {
+    // An answer delivered: nothing left in flight once it's written.
+    const quick = await browserTo("quick.example.test");
+
+    quick.write("GET / HTTP/1.1\r\nHost: quick.example.test\r\n\r\n");
+    await expect(statusLine(quick)).resolves.toBe("HTTP/1.1 200 OK");
+    await expect.poll(() => terrarium.events.inFlight()).toEqual([]);
+    quick.destroy();
+
+    const browser = await browserTo("slow.example.test");
+
+    browser.write("GET /page HTTP/1.1\r\nHost: slow.example.test\r\n\r\n");
+
+    try {
+      await expect
+        .poll(() => terrarium.events.inFlight())
+        .toEqual([
+          expect.objectContaining({
+            from: "proxy",
+            to: "app:slow.example.test",
+            url: "https://slow.example.test/page",
+            phase: "answered",
+            seq: expect.any(Number)
+          })
+        ]);
+
+      await sleep(2100);
+
+      // Its event says it was answered; only what's in flight says it never arrived.
+      const summary = await terrarium.events.summary();
+
+      expect(summary.requests.failed).toBe(0);
+      expect(formatSummary(summary)).toMatch(
+        /^in flight over 2s: 1 answered but not delivered:\n#\d+ answered, not delivered for 2\.\ds: proxy→app:slow\.example\.test GET slow\.example\.test\/page$/mu
+      );
+    } finally {
+      // Gone mid-answer, as a browser that navigates away goes.
+      browser.destroy();
+    }
+
+    await expect.poll(() => terrarium.events.inFlight()).toEqual([]);
+    await expect(
+      terrarium.events.list({ failed: true, limit: 1000 })
+    ).resolves.toEqual([]);
+  }, 15_000);
+
+  // A firehose, a Jetstream subscription or a WebSocket is open for as long as its reader wants it: it's not waiting on anything, and listing one as stuck would bury the request that is.
+  it("never lists a long-lived stream: a firehose, a subscription, a WebSocket or a streamed body", async () => {
+    // Its PDS's firehose, which the sandbox follows for as long as the account is there.
+    await terrarium.createAccount({ name: "streams" });
+
+    // A WebSocket to Jetstream, through the proxy, as a browser opens one.
+    const socket = await tunnel(proxy, `${JETSTREAM}:443`);
+    const subscriber = new WebSocket(`wss://${JETSTREAM}/subscribe`, {
+      createConnection: () =>
+        tlsConnect({ socket, servername: JETSTREAM, ca: proxy.ca })
+    });
+
+    await new Promise((resolve, reject) => {
+      subscriber.once("open", resolve);
+      subscriber.once("error", reject);
+    });
+
+    // A Jetstream subscription in the sandbox, as a Worker's is.
+    const jetstream = terrarium.connect(`wss://${JETSTREAM}/subscribe`);
+
+    // A body that streams for as long as its reader reads, answered once its headers are.
+    terrarium.mount(
+      "events.example.test",
+      async () =>
+        new Response(new ReadableStream({ start: () => undefined }), {
+          headers: { "content-type": "text/event-stream" }
+        })
+    );
+
+    const streamed = await terrarium.fetch(
+      new Request("https://events.example.test/")
+    );
+
+    try {
+      await sleep(2100);
+
+      expect(terrarium.events.inFlight()).toEqual([]);
+      await expect(terrarium.events.summary()).resolves.toMatchObject({
+        inFlight: { waiting: 0, answered: 0, oldest: [] }
+      });
+    } finally {
+      subscriber.terminate();
+      jetstream.close();
+      await streamed.body?.cancel();
+    }
+  }, 30_000);
 });
 
 describe("a browser's connection the proxy decrypts", () => {

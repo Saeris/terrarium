@@ -338,7 +338,7 @@ const app = command(
     command(
       name("summary"),
       description(
-        "How many events of each kind, how many requests failed or left the sandbox, the marks, and the latest failures"
+        "How many events of each kind, how many requests failed or left the sandbox, the marks, the latest failures, and the requests in flight for over 2 s"
       ),
       since,
       until,

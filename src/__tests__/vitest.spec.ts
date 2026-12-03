@@ -155,7 +155,45 @@ describe("a failing Vitest test's evidence", () => {
       ).toBe("passed");
       // Its refusal is in no one's evidence: it happened before any failing test began.
       expect(run.printed).not.toContain(PASSES);
-      expect(run.evidence.size).toBe(2);
+      expect(run.evidence.size).toBe(5);
+    });
+
+    // A test that times out on a request the sandbox never answered has no failure in the log to show: what's still in flight is the evidence.
+    it("shows what's still in flight when the test fails", () => {
+      const evidence =
+        run.evidence.get(
+          "the fixture in this process fails while a request is still unanswered"
+        ) ?? "";
+
+      expect(evidence).toMatch(
+        /^in flight over 2s: 1 waiting for an answer:\nwaiting for 2\.\ds: \?→app:stalls\.example\.test GET stalls\.example\.test\/feed$/mu
+      );
+      expect(run.printed).toContain(evidence);
+    });
+
+    // The reference PDS, in a dev server, prints the same lines for every first request: in five lines of stderr, they'd leave no room for the one that matters.
+    it("shows a line printed over and over once, with how many times", () => {
+      const evidence =
+        run.evidence.get(
+          "the fixture in this process fails after a process printed the same lines over and over"
+        ) ?? "";
+
+      expect(evidence).toContain("19 on stderr:");
+      expect(evidence).toContain("stderr: the line that matters");
+      expect(evidence).toContain("stderr: } (×3)");
+      expect(evidence).toContain("…and 2 more.");
+    });
+
+    // A long run makes more events than the log keeps: evidence that has lost its start must say so, not pass what's left off as all of it.
+    it("says when the log no longer has the start of the test", () => {
+      const evidence =
+        run.evidence.get(
+          "the fixture in this process fails after more events than the log keeps"
+        ) ?? "";
+
+      expect(evidence).toMatch(
+        /^The log no longer has this test's first \d+ events: it keeps the last 10,000\.$/mu
+      );
     });
 
     it("says when another test ran at the same time, rather than passing its events off as the failing test's", () => {
