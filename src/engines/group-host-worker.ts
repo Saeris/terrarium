@@ -31,11 +31,13 @@ export interface GroupHostWorker {
   readonly r2Buckets?: readonly string[] | undefined;
   /** The names of the secrets it's given, each a secp256k1 private key as 64 hex digits (32 random bytes, so good for any key a host signs or MACs with): made when the sandbox first starts it, and kept with the sandbox's state, so a restart keeps the host's identity. */
   readonly secrets?: readonly string[] | undefined;
+  /** Its own variables, as its `wrangler.jsonc`'s `vars` gives them, such as `GROUP_FOUNDERS`: over the sandbox's settings for it, but never where Terrarium puts it and what it reaches (`PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `CONSOLE_URL`), nor one of its `secrets`, which it refuses to start with. */
+  readonly vars?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface WorkerHostOptions {
   readonly worker: GroupHostWorker;
-  /** Its variables. */
+  /** Terrarium's settings for it, beneath the Worker's own `vars`. */
   readonly vars: Readonly<Record<string, string>>;
   /** The port it answers on at `127.0.0.1`, where its console reaches it. A free one when left out. */
   readonly port?: number | undefined;
@@ -87,7 +89,8 @@ export const startWorkerHost = async (
       compatibilityFlags = [],
       durableObjects = {},
       r2Buckets = [],
-      secrets = []
+      secrets = [],
+      vars: own = {}
     },
     vars,
     port,
@@ -120,6 +123,7 @@ export const startWorkerHost = async (
       r2Buckets: [...r2Buckets],
       bindings: {
         ...vars,
+        ...own,
         ...(await secretsFor(
           secrets,
           dir === undefined ? undefined : join(dir, "secrets.json")

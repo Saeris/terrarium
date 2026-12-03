@@ -407,14 +407,15 @@ const terrarium = await createTerrarium({
       compatibilityDate: "2026-09-01",
       durableObjects: { GROUP: "GroupDO", HOST: "HostDO" }, // each binding, and the class the bundle exports for it
       r2Buckets: ["BLOBS"],
-      secrets: ["PLC_ROTATION_KEY", "SIGNING_KEY"]
+      secrets: ["PLC_ROTATION_KEY", "SIGNING_KEY"],
+      vars: { GROUP_FOUNDERS: "did:plc:…" } // its own, as its wrangler.jsonc's vars
     },
     console: ["node", "C:/src/group-host/web/build"] // the reference's, as for a command
   }
 });
 ```
 
-Its variables are the settings a command is given, by the reference host's names: `PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `HANDLE_RESOLVERS`, `CONSOLE_URL`, `RATE_LIMITS`, `GROUP_FOUNDERS`, `PDS_CRAWLERS` and `ACTOR_SEARCH`. Each name in `secrets` is bound to a secp256k1 private key as 64 hex digits, made the first time the sandbox starts it and kept in the state directory's `groups` folder (`secrets.json`), beside its Durable Objects, each SQLite-backed, and its R2 buckets: so its groups and its own identity survive a restart. Without a state directory they're in memory. Everything it asks of anyone goes to the sandbox through Miniflare's outbound service, and anything the sandbox doesn't own is refused. It answers at `https://groups.terrarium.test` and at every group's handle under `.groups.test`, with nothing to set up for each, and on this machine at `127.0.0.1` (on `port`, or a free one), where its console reaches it.
+Its variables are the settings a command is given, by the reference host's names: `PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `HANDLE_RESOLVERS`, `CONSOLE_URL`, `RATE_LIMITS`, `GROUP_FOUNDERS`, `PDS_CRAWLERS` and `ACTOR_SEARCH`, with its own `vars` over them. Those can change the sandbox's choices, such as who may found groups (`GROUP_FOUNDERS`, empty so anyone may), and add settings of the host's own, but not `PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN` or `CONSOLE_URL`, which say where it is and what it reaches, nor one of its `secrets`: a Worker given one of those doesn't start. Each name in `secrets` is bound to a secp256k1 private key as 64 hex digits, made the first time the sandbox starts it and kept in the state directory's `groups` folder (`secrets.json`), beside its Durable Objects, each SQLite-backed, and its R2 buckets: so its groups and its own identity survive a restart. Without a state directory they're in memory. Everything it asks of anyone goes to the sandbox through Miniflare's outbound service, and anything the sandbox doesn't own is refused. It answers at `https://groups.terrarium.test` and at every group's handle under `.groups.test`, with nothing to set up for each, and on this machine at `127.0.0.1` (on `port`, or a free one), where its console reaches it.
 
 #### Several group hosts
 
@@ -557,7 +558,7 @@ Every service the atmosphere has, what the sandbox runs for each, and where it d
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 - **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
 - **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).
-- **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets, and variables of its own: it's given Durable Objects, R2 buckets, secrets and the reference host's settings.
+- **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets: it's given Durable Objects, R2 buckets, secrets, variables and the reference host's settings.
 
 ## 🤝 Contributing
 
