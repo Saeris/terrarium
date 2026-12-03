@@ -18,6 +18,14 @@ const VITEST = fileURLToPath(
 );
 const REGISTER = new URL("../../dist/register.mjs", import.meta.url);
 
+/**
+ * How long a nested run may take. It's a Vitest of its own starting up, loading its config and, for a sandbox in its process, the sandbox's modules through Vite: 1.4–1.7 s on an idle machine, and up to 9.6 s in the full suite with every core kept busy, where the default ten-second hook timed out. Thirty seconds is three times the worst seen; past it the run is killed and the test says so, rather than leaving a hook timeout that doesn't say what it was waiting for.
+ */
+const NESTED_RUN_MS = 30_000;
+
+/** A hook that runs the fixture: the nested run, with ten seconds more for starting a sandbox for it and reading its report. */
+const HOOK_MS = NESTED_RUN_MS + 10_000;
+
 interface Assertion {
   readonly fullName: string;
   readonly status: string;
@@ -49,7 +57,7 @@ const runFixture = async (
   );
 
   try {
-    const printed = await new Promise<string>((resolve) => {
+    const printed = await new Promise<string>((resolve, reject) => {
       execFile(
         process.execPath,
         [
@@ -63,11 +71,20 @@ const runFixture = async (
         ],
         {
           cwd: FIXTURE,
-          env: { ...inherited, ...env, NO_COLOR: "1", EVIDENCE_SECRET: secret }
+          env: { ...inherited, ...env, NO_COLOR: "1", EVIDENCE_SECRET: secret },
+          timeout: NESTED_RUN_MS
         },
-        // It fails, as the fixture means it to.
-        (_, stdout, stderr) => {
-          resolve(`${stdout}${stderr}`);
+        // It fails, as the fixture means it to: only a run that had to be stopped is an error here.
+        (error, stdout, stderr) => {
+          if (error?.killed === true) {
+            reject(
+              new Error(
+                `The nested Vitest run of ${FIXTURE} didn't finish in ${String(NESTED_RUN_MS)} ms, and was stopped. It printed:\n${stdout}${stderr}`
+              )
+            );
+          } else {
+            resolve(`${stdout}${stderr}`);
+          }
         }
       );
     });
@@ -108,7 +125,7 @@ describe("a failing Vitest test's evidence", () => {
 
     beforeAll(async () => {
       run = await runFixture(secret);
-    });
+    }, HOOK_MS);
 
     it("shows the refusal from the failing test's own window, and not the one from the test before it", () => {
       const evidence =
@@ -182,7 +199,7 @@ describe("a failing Vitest test's evidence", () => {
         TERRARIUM_URL: server.url,
         NODE_OPTIONS: `--import ${REGISTER.href}`
       });
-    });
+    }, HOOK_MS);
 
     afterAll(async () => {
       await server?.close();

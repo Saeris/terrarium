@@ -1,6 +1,6 @@
 import { setTimeout as pause } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createTerrarium, type Terrarium } from "../../../terrarium";
+import type { Terrarium } from "../../../terrarium";
 
 /**
  * A suite that fails on purpose, run by `vitest.spec.ts` in a Vitest of its own: each test asks the PLC directory for a DID it doesn't have, which the sandbox records as a failed request, and some then fail on something unrelated, as a test whose real cause was a refusal nothing surfaced does. With `TERRARIUM_URL`, the sandbox is another process's, reached through the preload; without, it's this one's.
@@ -30,7 +30,11 @@ const resolve = async (did: string): Promise<void> => {
 
 describe("the fixture", () => {
   beforeAll(async () => {
-    terrarium = control === undefined ? await createTerrarium() : undefined;
+    // Loaded only when it's this process's sandbox: loading the sandbox's modules through Vite is a second or two of this run.
+    terrarium =
+      control === undefined
+        ? await (await import("../../../terrarium")).createTerrarium()
+        : undefined;
   });
 
   afterAll(async () => {
