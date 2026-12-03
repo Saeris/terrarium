@@ -28,6 +28,27 @@ const resolve = async (did: string): Promise<void> => {
   await (terrarium ? terrarium.fetch(request) : fetch(request));
 };
 
+/** A line on the reference PDS's stderr, as this process's sandbox records it. */
+const print = (line: string): void => {
+  terrarium?.events.record({
+    kind: "output",
+    from: "pds:reference",
+    data: { stream: "stderr", line }
+  });
+};
+
+/** What the reference PDS prints for every first request, in a dev server: the same lines each time. */
+const nonce = (): void => {
+  print(
+    `OAuthProvider error (OAuth "use_dpop_nonce" error): UseDpopNonceError: Authorization server requires nonce in DPoP proof`
+  );
+  print("    at DpopManager.checkProof (dpop-manager.js:85:19)");
+  print("  error: 'use_dpop_nonce',");
+  print("  status: 400,");
+  print("  [cause]: undefined");
+  print("}");
+};
+
 describe("the fixture", () => {
   beforeAll(async () => {
     // Loaded only when it's this process's sandbox: loading the sandbox's modules through Vite is a second or two of this run.
@@ -65,7 +86,7 @@ describe("the fixture", () => {
     });
   });
 
-  // The rest need this process's sandbox, to make it stall.
+  // The rest need this process's sandbox, to make it stall or print.
   describe.skipIf(control !== undefined)("in this process", () => {
     it("fails while a request is still unanswered", async () => {
       // A service that never answers, as a page waits on until its test times out.
@@ -76,6 +97,15 @@ describe("the fixture", () => {
       void terrarium?.fetch(new Request("https://stalls.example.test/feed"));
       await pause(2100);
       expect("loaded").toBe("still loading");
+    });
+
+    it("fails after a process printed the same lines over and over", () => {
+      nonce();
+      print("the line that matters");
+      nonce();
+      nonce();
+
+      expect("signed in").toBe("signed out");
     });
   });
 });
