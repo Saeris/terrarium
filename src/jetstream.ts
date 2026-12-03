@@ -9,6 +9,7 @@ import { fromUint8Array } from "@atcute/car";
 import * as CID from "@atcute/cid";
 import { isCidLink, type CidLink } from "@atcute/cid";
 import * as v from "valibot";
+import type { NewEvent } from "./events";
 import { JETSTREAM_HOSTS } from "./hosts";
 import { SUBSCRIBE_EVENTS, subscribeEvents } from "./jetstream-v2";
 
@@ -74,8 +75,8 @@ export interface Filter {
 }
 
 export interface Jetstream {
-  /** One `subscribeRepos` frame from a PDS. */
-  ingest(frame: Uint8Array): void;
+  /** One `subscribeRepos` frame from a PDS, or another host, named `from` in the event log. */
+  ingest(frame: Uint8Array, from?: string): void;
   /** Events matching the filter, each with its seq: the replay first, then as they happen. Returns how to stop. */
   subscribe(
     filter: Filter,
@@ -237,10 +238,16 @@ const reopen = (file: string): { since: number; kept: Logged[] } => {
   return { since, kept };
 };
 
+/** How many of a commit's operations the event log names. */
+const OPS_SHOWN = 10;
+
 /**
- * A Jetstream, kept in memory. With a `file`, everything it keeps is written there as it happens and read back when it starts again, as Bluesky's keeps its history through a restart of its own: a client resuming from a cursor, or reading from a while back, gets what happened before.
+ * A Jetstream, kept in memory. With a `file`, everything it keeps is written there as it happens and read back when it starts again, as Bluesky's keeps its history through a restart of its own: a client resuming from a cursor, or reading from a while back, gets what happened before. With `record`, each frame a host sends and what became of it go in the sandbox's event log, as do its faults switching and its subscribers coming and going.
  */
-export const createJetstream = (file?: string): Jetstream => {
+export const createJetstream = (
+  file?: string,
+  record?: (event: NewEvent) => void
+): Jetstream => {
   const reopened = file === undefined ? undefined : reopen(file);
   const events: Logged[] = reopened?.kept ?? [];
   const subscribers = new Set<{
@@ -328,20 +335,76 @@ export const createJetstream = (file?: string): Jetstream => {
     }
   };
 
+  /** Tell the event log what a host's frame said, and what became of it: delivered, or held back while paused, when it's carried. */
+  const heard = (
+    from: string | undefined,
+    type: string,
+    body: unknown,
+    carried: boolean | "skipped",
+    commit?: v.InferOutput<typeof commitSchema>
+  ): void => {
+    if (!record) {
+      return;
+    }
+
+    const field = (name: string): unknown =>
+      typeof body === "object" && body !== null
+        ? Reflect.get(body, name)
+        : undefined;
+    const seq = field("seq");
+    const did = field("did") ?? field("repo");
+    const ops = commit?.ops.map(({ action, path }) => `${action} ${path}`);
+
+    record({
+      kind: "firehose",
+      ...(from !== undefined && { from }),
+      to: "jetstream",
+      data: {
+        type,
+        ...(typeof seq === "number" && { seq }),
+        ...(typeof did === "string" && { did }),
+        ...(commit && { rev: commit.rev }),
+        ...(ops && { ops: ops.slice(0, OPS_SHOWN) }),
+        ...(ops && ops.length > OPS_SHOWN && { more: ops.length - OPS_SHOWN }),
+        jetstream:
+          carried === "skipped"
+            ? "skipped"
+            : carried
+              ? paused
+                ? "held"
+                : "delivered"
+              : "ignored"
+      }
+    });
+  };
+
   return {
-    ingest(frame) {
+    ingest(frame, from) {
       const decoded = frameOf(frame);
+      const type = decoded?.type ?? "unreadable";
 
       if (decoded?.type === "#commit") {
         const commit = v.safeParse(commitSchema, decoded.body);
+        const carried = commit.success && !ignored.has(commit.output.repo);
 
-        if (commit.success && !ignored.has(commit.output.repo)) {
+        heard(
+          from,
+          type,
+          decoded.body,
+          commit.success ? carried : "skipped",
+          commit.success ? commit.output : undefined
+        );
+
+        if (carried) {
           commits(commit.output);
         }
       } else if (decoded?.type === "#identity") {
         const identity = v.safeParse(identitySchema, decoded.body);
+        const carried = identity.success && !ignored.has(identity.output.did);
 
-        if (identity.success && !ignored.has(identity.output.did)) {
+        heard(from, type, decoded.body, identity.success ? carried : "skipped");
+
+        if (carried) {
           publish({
             did: identity.output.did,
             time_us: now(),
@@ -351,8 +414,11 @@ export const createJetstream = (file?: string): Jetstream => {
         }
       } else if (decoded?.type === "#account") {
         const account = v.safeParse(accountSchema, decoded.body);
+        const carried = account.success && !ignored.has(account.output.did);
 
-        if (account.success && !ignored.has(account.output.did)) {
+        heard(from, type, decoded.body, account.success ? carried : "skipped");
+
+        if (carried) {
           publish({
             did: account.output.did,
             time_us: now(),
@@ -360,10 +426,25 @@ export const createJetstream = (file?: string): Jetstream => {
             account: account.output
           });
         }
+      } else {
+        heard(from, type, decoded?.body, "skipped");
       }
     },
     subscribe(filter, listener) {
-      const subscriber = { filter, listener };
+      let delivered = 0;
+      const subscriber = {
+        filter,
+        listener(event: JetstreamEvent, seq: number): void {
+          delivered += 1;
+          listener(event, seq);
+        }
+      };
+
+      record?.({
+        kind: "jetstream",
+        from: "jetstream",
+        data: { action: "subscribed", filter: { ...filter } }
+      });
 
       const { seq: fromSeq, cursor: fromTime } = filter;
 
@@ -378,7 +459,7 @@ export const createJetstream = (file?: string): Jetstream => {
             !held.includes(logged) &&
             matches(filter, event)
           ) {
-            listener(event, seq);
+            subscriber.listener(event, seq);
           }
         }
       }
@@ -386,11 +467,22 @@ export const createJetstream = (file?: string): Jetstream => {
       subscribers.add(subscriber);
 
       return () => {
-        subscribers.delete(subscriber);
+        if (subscribers.delete(subscriber)) {
+          record?.({
+            kind: "jetstream",
+            from: "jetstream",
+            data: { action: "unsubscribed", delivered }
+          });
+        }
       };
     },
     pause() {
       paused = true;
+      record?.({
+        kind: "jetstream",
+        from: "jetstream",
+        data: { action: "paused" }
+      });
     },
     resume() {
       paused = false;
@@ -398,6 +490,11 @@ export const createJetstream = (file?: string): Jetstream => {
       const release = held;
 
       held = [];
+      record?.({
+        kind: "jetstream",
+        from: "jetstream",
+        data: { action: "resumed", released: release.length }
+      });
 
       for (const event of release) {
         deliver(event);
@@ -405,9 +502,19 @@ export const createJetstream = (file?: string): Jetstream => {
     },
     ignore(did) {
       ignored.add(did);
+      record?.({
+        kind: "jetstream",
+        from: "jetstream",
+        data: { action: "ignored", did }
+      });
     },
     heed(did) {
       ignored.delete(did);
+      record?.({
+        kind: "jetstream",
+        from: "jetstream",
+        data: { action: "heeded", did }
+      });
     },
     get state() {
       return { paused, ignored: [...ignored] };

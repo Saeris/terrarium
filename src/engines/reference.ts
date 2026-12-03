@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";
+import { outputLines, type Reporter } from "../events";
 
 /**
  * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs.
@@ -58,6 +59,8 @@ export interface ReferenceOptions {
   readonly control: string;
   /** Where to keep its databases and blobs. A temporary directory, removed on dispose, when left out. */
   readonly dir?: string | undefined;
+  /** Where to report what it prints, and its exit if it stops on its own. */
+  readonly report?: Reporter | undefined;
 }
 
 export interface ReferenceEngine {
@@ -185,7 +188,8 @@ export const startReference = async ({
   host,
   port,
   control,
-  dir
+  dir,
+  report
 }: ReferenceOptions): Promise<ReferenceEngine> => {
   if (!hasMsw()) {
     throw new Error(
@@ -237,9 +241,12 @@ export const startReference = async ({
     }
   );
   const stderr: string[] = [];
+  const errors = report && outputLines(report, "stderr");
+  let stopping = false;
 
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr.push(chunk.toString("utf8"));
+    errors?.(chunk);
 
     if (LOG_LEVEL !== undefined) {
       process.stderr.write(chunk);
@@ -249,6 +256,16 @@ export const startReference = async ({
   let ready = false;
   const exited = new Promise<number | null>((resolve) => {
     child.once("exit", resolve);
+  });
+
+  child.once("exit", (code) => {
+    if (!stopping) {
+      report?.({
+        kind: "lifecycle",
+        failed: true,
+        data: { state: "exited", code }
+      });
+    }
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -261,7 +278,13 @@ export const startReference = async ({
       if (!ready && v.is(readySchema, said)) {
         ready = true;
         resolve();
-      } else if (LOG_LEVEL !== undefined) {
+
+        return;
+      }
+
+      report?.({ kind: "output", data: { stream: "stdout", line } });
+
+      if (LOG_LEVEL !== undefined) {
         process.stderr.write(`${line}\n`);
       }
     });
@@ -295,6 +318,7 @@ export const startReference = async ({
       return socket;
     },
     async dispose() {
+      stopping = true;
       // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; made to if it doesn't.
       child.stdin?.end();
 

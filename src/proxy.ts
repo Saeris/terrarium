@@ -17,6 +17,7 @@ import forge from "node-forge";
 import * as v from "valibot";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Apps } from "./apps";
+import { observe } from "./events";
 import { DOH_HOSTS, JETSTREAM_HOSTS, refuse, type Unowned } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -38,6 +39,8 @@ export interface ProxyOptions {
   readonly apps?: Pick<Apps, "upgrade">;
   /** What to do with a request for anywhere the sandbox doesn't own: send it there (the default), as a browser's proxy does, or refuse it with a 502, for a server that must never leave the sandbox. */
   readonly unowned?: Unowned;
+  /** What the sandbox's event log calls whoever uses this proxy: `proxy` when left out. */
+  readonly from?: string;
 }
 
 export interface Proxy {
@@ -244,7 +247,15 @@ const respond = async (
 
 export const startProxy = async (
   terrarium: Terrarium,
-  { host, port, file, upgrade, apps, unowned = "network" }: ProxyOptions
+  {
+    host,
+    port,
+    file,
+    upgrade,
+    apps,
+    unowned = "network",
+    from = "proxy"
+  }: ProxyOptions
 ): Promise<Proxy> => {
   const authority = await loadAuthority(file);
   const contexts = new Map<string, SecureContext>();
@@ -279,10 +290,24 @@ export const startProxy = async (
 
   const answer = async (request: Request): Promise<Response> =>
     terrarium.owns(request.url)
-      ? terrarium.fetch(request)
-      : unowned === "refuse"
-        ? new Response(refuse(request.url), { status: 502 })
-        : upstream(request);
+      ? terrarium.fetch(request, { from })
+      : observe(terrarium.events, request, from, async (trace) => {
+          trace.to = unowned === "refuse" ? "refused" : "network";
+
+          return unowned === "refuse"
+            ? new Response(refuse(request.url), { status: 502 })
+            : upstream(request);
+        });
+  /** A tunnel to somewhere the sandbox doesn't answer, opened or refused: what's said inside it isn't seen. */
+  const tunnelled = (target: string, to: string, status: number): void => {
+    terrarium.events.record({
+      kind: "request",
+      from,
+      to,
+      ...(status >= 400 && { failed: true }),
+      data: { method: "CONNECT", url: `https://${target}`, status, ms: 0 }
+    });
+  };
 
   /** Requests inside the connections the proxy decrypts. */
   const inner = createServer((incoming, outgoing) => {
@@ -353,6 +378,7 @@ export const startProxy = async (
 
     if (!intercepts(hostname) && unowned === "refuse") {
       refuse(`https://${incoming.url ?? ""}`);
+      tunnelled(incoming.url ?? "", "refused", 502);
       socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
 
       return;
@@ -360,6 +386,7 @@ export const startProxy = async (
 
     if (!intercepts(hostname)) {
       const tunnel = connect(Number(targetPort || 443), hostname, () => {
+        tunnelled(incoming.url ?? "", "network", 200);
         socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         tunnel.write(head);
         tunnel.pipe(socket);
@@ -367,6 +394,7 @@ export const startProxy = async (
       });
 
       tunnel.on("error", () => {
+        tunnelled(incoming.url ?? "", "network", 502);
         socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
       });
 

@@ -499,7 +499,50 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /apps`, `POST /apps` `{ host, url }`                                               | Apps elsewhere on the LAN, put inside the sandbox           |
 | `DELETE /apps/:host`                                                                    | Take an app out                                             |
 | `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |
+| `GET /events?since&until&kind&component&failed&limit&format=text`                       | The [event log](#the-event-log), filtered                   |
+| `GET /events/summary?since&until&component&format=text`                                 | Counts, and the latest failures                             |
+| `GET /events/:seq`                                                                      | One event in full                                           |
+| `POST /events/marks` `{ label }`                                                        | A mark, to read since                                       |
 | `GET /health`                                                                           | The PLC and Jetstream URLs, and how many accounts there are |
+
+### The event log
+
+Everything the sandbox sees goes in one log, always on, so finding out why something failed doesn't mean instrumenting it: every request it routes, with where it came from and where it went (a PDS, a group host, the PLC directory, a stand-in, a mounted app, the real network, or refused), its status and how long it took, how it was authenticated, and why it was refused; each PDS, group host and console starting, stopping or crashing, and what it prints; the PLC directory's operations, taken or refused and why; what each host's firehose said and what Jetstream did with it; and marks a test drops in. Each event is one line, and filters apply in the sandbox, so a reader pays for the lines it asked for.
+
+```bash
+terrarium events --failed                   # what went wrong: the latest 50
+terrarium events mark "signs in"            # then, after doing it:
+terrarium events --since "signs in" --component host:groups
+terrarium events summary --since "signs in" # how many of each, and the latest failures
+terrarium events show 36                    # one event in full, as JSON: its headers, and the start of a refusal's body
+```
+
+```text
+#36 07:28:16.462 ! request pds:alice→host:groups GET groups.terrarium.test/xrpc/org.atgrp.listJoinRequests 400 8.1ms GroupNotFound: no such group here [Bearer iss=did:plc:ifsytfajf7f3xlmibj4rsrho aud=did:web:groups.terrarium.test lxm=org.atgrp.listJoinRequests iat=now-0.462s exp=now+299.538s]
+```
+
+That's alice's PDS proxying an app's call to a group host, which refused it. `!` marks what went wrong, and a failed request's line says how it was authenticated: each JWT's claims (a bearer token, a DPoP proof, an OAuth client assertion in a form body), with `iat` and `exp` beside the sandbox's clock when the request arrived. `iat=now+0.004s` is a token stamped four milliseconds in the sandbox's future, which a server checking against that clock refuses. Times are UTC. `--json` prints events as JSON.
+
+In a test, mark each one, and ask about its own events:
+
+```ts
+beforeEach(({ task }) => {
+  terrarium.events.mark(task.name);
+});
+
+const failures = await terrarium.events.list({
+  since: "signs in", // a mark's label, or a seq
+  failed: true
+});
+const summary = await terrarium.events.summary({ since: "signs in" });
+const full = await terrarium.events.get(failures[0].seq);
+```
+
+`list` takes `since` and `until` (a seq, or the label of a mark, its latest), `kinds` (`request`, `lifecycle`, `output`, `plc`, `firehose`, `jetstream`, `mark`), `component` (`pds:alice`, or `pds` for every PDS, `host` for every group host), `failed`, and `limit` (the latest 50 by default). A list never carries headers or bodies; `get` does, for one event. An event is `{ seq, time, kind, from?, to?, failed?, data }`, where `data` depends on its kind, and `time` is the sandbox's clock in milliseconds. `formatEvent` and `formatSummary` give the lines the CLI prints.
+
+No token, password, cookie, DPoP proof or client assertion is ever kept: an event says one was sent, and a JWT's `iss`, `sub`, `aud`, `lxm`, `iat` and `exp`, never the JWT. Secret-looking headers and query parameters are kept as `[redacted]`. Bodies aren't read, but for a refusal's first 4 KB and a form body's `client_assertion`, each from a copy, so the real reader gets its body as it comes.
+
+The last 10,000 events are kept, and with a state directory they're in `events.jsonl` too, so a sandbox started again goes on from where it stopped. What the log can't see, such as one Durable Object calling another inside a host, is in [the architecture document](./docs/architecture.md#what-the-event-log-sees). `terrarium.fetch(request, { from })` and `outbound(terrarium, { from })` name who a request came from, for code that hands the sandbox requests itself.
 
 ### Without an interceptor
 

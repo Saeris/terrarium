@@ -6,6 +6,7 @@ import type {
   Route
 } from "playwright-core";
 import { chromeFlags, proxyOf } from "./browser";
+import { observe } from "./events";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
@@ -25,6 +26,9 @@ import type { Account, Group, Terrarium } from "./terrarium";
  * The page needs no configuration and can't tell: there's no TLS or DNS involved, because Playwright hands the request over before it reaches the network.
  */
 const REDIRECTS: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/** What the sandbox's event log calls a page's requests. */
+const FROM = "playwright";
 
 /** As many redirects as a browser follows before giving up. */
 const MAX_REDIRECTS = 20;
@@ -156,10 +160,16 @@ const follow = async (
       redirect: "manual",
       ...(body !== undefined && body.byteLength > 0 && { body })
     });
+    const following = request;
+
     // oxlint-disable-next-line eslint/no-await-in-loop -- each hop follows the response before it.
-    response = await (terrarium.owns(request.url)
-      ? terrarium.fetch(request)
-      : fetch(request));
+    response = await (terrarium.owns(following.url)
+      ? terrarium.fetch(following, { from: FROM })
+      : observe(terrarium.events, following, FROM, async (trace) => {
+          trace.to = "network";
+
+          return fetch(following);
+        }));
   }
 
   return response;
@@ -191,7 +201,7 @@ export const route = async (
       ...(body !== null && body.length > 0 && { body })
     });
     // A copy goes to Terrarium, so a 307 can send the body again.
-    const response = await terrarium.fetch(first.clone());
+    const response = await terrarium.fetch(first.clone(), { from: FROM });
     const location = REDIRECTS.has(response.status)
       ? response.headers.get("location")
       : null;
@@ -252,16 +262,89 @@ export const route = async (
     const outside = (url: URL): boolean =>
       !terrarium.owns(url) && !isLoopback(url.hostname);
 
+    /** A refusal, in the event log: the page may swallow it. */
+    const refused = (method: string, url: string): void => {
+      const { origin, pathname } = new URL(url);
+
+      terrarium.events.record({
+        kind: "request",
+        from: FROM,
+        to: "refused",
+        failed: true,
+        data: { method, url: `${origin}${pathname}`, status: 502, ms: 0 }
+      });
+    };
+
     await target.route(outside, async (intercepted) => {
+      refused(intercepted.request().method(), intercepted.request().url());
       await intercepted.fulfill({
         status: 502,
         body: refuse(intercepted.request().url())
       });
     });
     await target.routeWebSocket(outside, async (socket) => {
+      refused("GET", socket.url());
       refuse(socket.url());
       await socket.close({ code: 1008, reason: "Refused by Terrarium" });
     });
+
+    return;
+  }
+
+  /** A request the page let out to the network, in the event log, since nothing else would say so. Heard as the page's own events, so the page's requests are left as they were. */
+  const leftOut = async (
+    request: PageRequest,
+    failure?: string
+  ): Promise<void> => {
+    const url = new URL(request.url());
+
+    if (
+      !url.protocol.startsWith("http") ||
+      terrarium.owns(url) ||
+      isLoopback(url.hostname)
+    ) {
+      return;
+    }
+
+    try {
+      const status =
+        failure === undefined
+          ? (await request.response())?.status()
+          : undefined;
+      const { startTime, responseStart } = request.timing();
+
+      terrarium.events.record({
+        kind: "request",
+        time: startTime,
+        from: FROM,
+        to: "network",
+        ...((status === undefined || status >= 400) && { failed: true }),
+        data: {
+          method: request.method(),
+          url: `${url.origin}${url.pathname}`,
+          ...(status !== undefined && { status }),
+          ms: Math.max(responseStart, 0),
+          ...(failure !== undefined && { error: { message: failure } })
+        }
+      });
+    } catch {
+      // The page went before its answer could be read: there's nothing to say of it.
+    }
+  };
+  const finished = (request: PageRequest): void => {
+    void leftOut(request);
+  };
+  const failed = (request: PageRequest): void => {
+    void leftOut(request, request.failure()?.errorText ?? "failed");
+  };
+
+  // The same on either, but each has its own overloads of `on`, which TypeScript can't call on the two together.
+  if ("pages" in target) {
+    target.on("requestfinished", finished);
+    target.on("requestfailed", failed);
+  } else {
+    target.on("requestfinished", finished);
+    target.on("requestfailed", failed);
   }
 };
 

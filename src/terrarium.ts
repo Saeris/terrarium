@@ -10,6 +10,16 @@ import {
 import * as v from "valibot";
 import { control } from "./control";
 import { startCirrus } from "./engines/cirrus";
+import {
+  createEventLog,
+  observe,
+  reporter,
+  workerdLogs,
+  type EventLog,
+  type NewEvent,
+  type TerrariumEvent,
+  type Trace
+} from "./events";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import {
   DEFAULT_GROUP_HOST,
@@ -55,9 +65,11 @@ import { slingshot } from "./slingshot";
 import {
   accept,
   createJetstream,
+  SUBSCRIBE,
   type Jetstream,
   type JetstreamConnection
 } from "./jetstream";
+import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { createPlc } from "./plc";
 import { serve, type Listening } from "./serve";
@@ -202,6 +214,8 @@ interface Engine {
   authorization(account: StoredAccount): Promise<string>;
   /** Where it really runs: Terrarium's own traffic, which an interceptor in this process must let through. */
   readonly runtime: string;
+  /** What the event log calls it: `pds:alice`, `pds:reference`, `host:groups`. */
+  readonly component: string;
   dispose(): Promise<void>;
 }
 
@@ -354,6 +368,14 @@ export interface Terrarium {
   readonly local?: { readonly plc: string; readonly jetstream: string };
   /** Jetstream itself, for subscribing in-process and for switching its faults on and off. */
   readonly jetstream: Jetstream;
+  /**
+   * The sandbox's event log: every request it routes, each component starting, stopping and what it prints, the PLC directory's operations, each host's firehose and what Jetstream did with it, one compact event each. Drop a mark in to read what happened after it:
+   *
+   *     terrarium.events.mark("signs in");
+   *     // …
+   *     await terrarium.events.list({ since: "signs in", failed: true });
+   */
+  readonly events: EventLog;
   /** Whether a request to this URL is Terrarium's to answer. What an interceptor asks before handing a request over. */
   owns(url: string | URL): boolean;
   /** Whether a request is Terrarium's own traffic, to the processes behind its PDSes, which an interceptor in the same process must let through untouched. Mock Service Worker's lifecycle events still report it, so a test counting its app's requests leaves these out. */
@@ -367,8 +389,11 @@ export interface Terrarium {
     host: string,
     handler: (request: Request) => Promise<Response>
   ): () => void;
-  /** Any request to any service in the sandbox, routed by its host. Anything else is refused, never sent to the network. */
-  fetch(request: Request): Promise<Response>;
+  /** Any request to any service in the sandbox, routed by its host. Anything else is refused, never sent to the network. `from` names what sent it, in the event log. */
+  fetch(
+    request: Request,
+    options?: { readonly from?: string | undefined }
+  ): Promise<Response>;
   /** A WebSocket to Jetstream without a socket, for clients that take a `connect` function. */
   connect(url: string): SocketLike;
   accounts(): readonly Account[];
@@ -481,6 +506,9 @@ const readState = async (file: string): Promise<State> => {
 const sessionSchema = v.object({ accessJwt: v.string() });
 const createdSchema = v.object({ did: v.string() });
 
+/** What the event log calls the reference PDS. */
+const REFERENCE_COMPONENT = "pds:reference";
+
 /** The reference PDS as an engine: one process for every account on it. Writes are made as the account, signed in with its password, since the reference PDS has no bearer token of its own for that. */
 const referenceEngine = async (
   ...options: Parameters<typeof startReference>
@@ -489,6 +517,7 @@ const referenceEngine = async (
 
   return {
     ...engine,
+    component: REFERENCE_COMPONENT,
     async authorization(account) {
       const response = await engine.fetch(
         new Request(
@@ -553,7 +582,16 @@ export const createTerrarium = async ({
     await mkdir(dir, { recursive: true });
   }
 
-  const plc = await createPlc(dir ? { file: join(dir, "plc.json") } : {});
+  const events = createEventLog(dir && join(dir, "events.jsonl"));
+  /** Record an event in the sandbox's log. */
+  const note = (event: NewEvent): TerrariumEvent => events.record(event);
+
+  note({ kind: "lifecycle", from: "terrarium", data: { state: "starting" } });
+
+  const plc = await createPlc({
+    ...(dir && { file: join(dir, "plc.json") }),
+    record: note
+  });
   const state: State = stateFile
     ? await readState(stateFile)
     : { version: VERSION, accounts: [] };
@@ -569,7 +607,7 @@ export const createTerrarium = async ({
   let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
-  const jetstream = createJetstream(dir && join(dir, "jetstream.jsonl"));
+  const jetstream = createJetstream(dir && join(dir, "jetstream.jsonl"), note);
   const local = listen
     ? {
         plc: `http://${host}:${String(ports.plc)}`,
@@ -604,7 +642,7 @@ export const createTerrarium = async ({
     socket.addEventListener("message", ({ data }) => {
       // An ArrayBuffer from workerd, a Buffer from `ws`.
       if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
-        jetstream.ingest(new Uint8Array(data));
+        jetstream.ingest(new Uint8Array(data), engine.component);
       }
     });
     socket.addEventListener("close", () => {
@@ -621,9 +659,15 @@ export const createTerrarium = async ({
       await follow(engine, endpoint);
     } catch (error) {
       if (!disposed) {
-        console.error(
-          `Terrarium lost ${endpoint}'s firehose and couldn't reconnect (${error instanceof Error ? error.message : String(error)}), so Jetstream no longer carries its accounts' events.`
-        );
+        const message = `Terrarium lost ${endpoint}'s firehose and couldn't reconnect (${error instanceof Error ? error.message : String(error)}), so Jetstream no longer carries its accounts' events.`;
+
+        note({
+          kind: "lifecycle",
+          from: engine.component,
+          failed: true,
+          data: { state: "lost", message }
+        });
+        console.error(message);
       }
     }
   };
@@ -729,35 +773,51 @@ export const createTerrarium = async ({
     );
   });
 
-  const route = async (request: Request): Promise<Response> => {
+  /** Hand a request to the service at its host, saying in `trace` which one that was. */
+  const dispatch = async (
+    request: Request,
+    trace: Trace
+  ): Promise<Response> => {
     const url = new URL(request.url);
 
     if (
       url.hostname === PLC_HOST ||
       (local !== undefined && url.origin === local.plc)
     ) {
+      trace.to = "plc";
+
       return plc.fetch(request);
     }
 
     if (isJetstream(url)) {
+      trace.to = "jetstream";
+
       return new Response("Jetstream speaks WebSocket.", { status: 426 });
     }
 
     if (APPVIEW_HOSTS.has(url.hostname)) {
+      trace.to = "appview";
+
       return bluesky(request);
     }
 
     if (SLINGSHOT_HOSTS.has(url.hostname)) {
+      trace.to = "slingshot";
+
       return microcosm(request);
     }
 
     if (url.hostname === CDN_HOST) {
+      trace.to = "cdn";
+
       return images(request);
     }
 
     const engine = engines.get(url.host);
 
     if (engine) {
+      trace.to = engine.component;
+
       return engine.fetch(request);
     }
 
@@ -767,18 +827,29 @@ export const createTerrarium = async ({
     );
 
     if (handledBy) {
+      trace.to = `host:${handledBy.name}`;
+
       return handledBy.engine.fetch(request);
     }
 
     const app = mounted.get(url.host);
 
     if (app) {
+      const consoleOf = [...groupHosts.values()].find(
+        ({ names }) => names.console === url.host
+      );
+
+      trace.to = consoleOf ? `console:${consoleOf.name}` : `app:${url.host}`;
+
       return app(request);
     }
 
     const handled = byHandle(url.hostname);
 
     if (handled && isWellKnownDid(url)) {
+      trace.to = "identity";
+      trace.lookup = { name: url.hostname, did: handled.did };
+
       return new Response(handled.did, {
         headers: { "content-type": "text/plain" }
       });
@@ -787,19 +858,33 @@ export const createTerrarium = async ({
     const doh = dohHandle(url);
 
     if (doh !== undefined) {
-      return dohAnswer(`_atproto.${doh}`, didOfHandle(doh));
+      const did = didOfHandle(doh);
+
+      trace.to = "identity";
+      trace.lookup = { name: `_atproto.${doh}`, did: did ?? null };
+
+      return dohAnswer(`_atproto.${doh}`, did);
     }
 
     const authority = dohLexicon(url);
 
     if (authority !== undefined) {
-      return dohAnswer(`_lexicon.${authority}`, lexiconPublisher(authority));
+      const did = lexiconPublisher(authority);
+
+      trace.to = "identity";
+      trace.lookup = { name: `_lexicon.${authority}`, did: did ?? null };
+
+      return dohAnswer(`_lexicon.${authority}`, did);
     }
 
     return new Response(`Terrarium has no service at ${url.origin}.`, {
       status: 502
     });
   };
+
+  /** Route a request, and record it in the event log as from `from`. */
+  const route = async (request: Request, from?: string): Promise<Response> =>
+    observe(events, request, from, async (trace) => dispatch(request, trace));
 
   /** Publish a `#atproto_kem` key for an account made before spaces, as `pds spaces kem --publish` does for a Cirrus: an update to its DID document, so it keeps its DID. */
   const publishKemKey = async (account: CirrusAccount): Promise<string> => {
@@ -886,22 +971,31 @@ export const createTerrarium = async ({
 
     const { port, ...secrets } = state.reference;
     // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts the reference PDS only once it exists.
-    const api = await serve(control(terrarium), {
+    const api = await serve(control(terrarium, { from: REFERENCE_COMPONENT }), {
       host: "127.0.0.1",
       port: await freePort()
     });
+    const report = reporter(events, REFERENCE_COMPONENT);
+
+    report({ kind: "lifecycle", data: { state: "starting" } });
+
     const engine = await referenceEngine({
       secrets,
       // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
       host: listen ? host : DEFAULT_HOST,
       port,
       control: api.url,
-      dir: dir === undefined ? undefined : resolve(dir, "reference")
+      dir: dir === undefined ? undefined : resolve(dir, "reference"),
+      report
     }).catch(async (error: unknown) => {
       await api.close();
       throw error;
     });
 
+    report({
+      kind: "lifecycle",
+      data: { state: "ready", url: engine.runtime }
+    });
     engines.set(REFERENCE_HOST, engine);
     await follow(engine, `https://${REFERENCE_HOST}`);
 
@@ -934,6 +1028,11 @@ export const createTerrarium = async ({
       await save();
     }
 
+    const component = `pds:${account.name}`;
+    const report = reporter(events, component);
+
+    report({ kind: "lifecycle", data: { state: "starting" } });
+
     const cirrus = await startCirrus({
       account: {
         did: account.did,
@@ -944,11 +1043,19 @@ export const createTerrarium = async ({
         kemKey: account.kemKey
       },
       ...(dir && { persist: resolve(dir, "pds", account.name) }),
-      outbound: route,
+      outbound: async (request) => route(request, component),
+      output: workerdLogs(report),
       ...(listen && { listen: { host, port: account.port } })
     });
+
+    report({
+      kind: "lifecycle",
+      data: { state: "ready", url: localOf(account) ?? cirrus.runtime }
+    });
+
     const engine: Engine = {
       ...cirrus,
+      component,
       // Cirrus takes a bearer token for writes outside OAuth, which nothing outside this process holds.
       // oxlint-disable-next-line unicorn/no-useless-promise-resolve-reject -- `promise-function-async` wants `async` here and `require-await` then wants a promise returned: the token is already at hand.
       authorization: async () => Promise.resolve(`Bearer ${cirrus.authToken}`)
@@ -1004,6 +1111,22 @@ export const createTerrarium = async ({
         : undefined;
 
       if (!connection) {
+        // Only Jetstream takes a socket: one to a PDS's own firehose at its address, say, fails here, which the app under test may not say.
+        note({
+          kind: "request",
+          to: isJetstream(target) ? "jetstream" : "none",
+          failed: true,
+          data: {
+            method: "GET",
+            url: `${target.origin}${target.pathname}`,
+            ms: 0,
+            error: {
+              message: isJetstream(target)
+                ? `Jetstream subscribes at ${SUBSCRIBE} or ${SUBSCRIBE_EVENTS}.`
+                : "Only Jetstream takes a WebSocket in the sandbox."
+            }
+          }
+        });
         closed = true;
         socket.onerror?.();
         socket.onclose?.({ code: 1006, reason: "" });
@@ -1079,6 +1202,10 @@ export const createTerrarium = async ({
       );
     }
 
+    const component = `host:${name}`;
+
+    note({ kind: "lifecycle", from: component, data: { state: "starting" } });
+
     // oxlint-disable-next-line eslint/no-use-before-define -- the group host's proxy answers from the sandbox, which starts it only once it exists.
     const started = await startGroupHost(terrarium, {
       ...config,
@@ -1093,6 +1220,7 @@ export const createTerrarium = async ({
     });
     const engine: Engine = {
       runtime: started.runtimes[0] ?? "",
+      component,
       fetch: async (request) => started.fetch(request),
       upgrade: async (url) => started.upgrade(url),
       dispose: async () => started.dispose(),
@@ -1106,15 +1234,25 @@ export const createTerrarium = async ({
       names,
       engine: started,
       client: {
-        fetch: async (request) => route(request),
+        fetch: async (request) => route(request, "terrarium"),
         host: `https://${names.host}`,
         did: `did:web:${names.host}`
       }
     });
     engines.set(names.host, engine);
+    note({
+      kind: "lifecycle",
+      from: component,
+      data: { state: "ready", url: engine.runtime }
+    });
 
     if (started.console) {
       mounted.set(names.console, started.console);
+      note({
+        kind: "lifecycle",
+        from: `console:${name}`,
+        data: { state: "ready", url: started.runtimes[1] ?? "" }
+      });
     }
 
     await follow(engine, `https://${names.host}`);
@@ -1143,6 +1281,7 @@ export const createTerrarium = async ({
     jetstreamUrl: JETSTREAM_URL,
     ...(local && { local }),
     jetstream,
+    events,
     owns,
     internal: (url) =>
       [
@@ -1164,7 +1303,7 @@ export const createTerrarium = async ({
         }
       };
     },
-    fetch: route,
+    fetch: async (request, options) => route(request, options?.from),
     connect,
     accounts: () => stored.map(publicView),
     account(name) {
@@ -1509,11 +1648,29 @@ export const createTerrarium = async ({
     },
     async dispose() {
       disposed = true;
+      note({
+        kind: "lifecycle",
+        from: "terrarium",
+        data: { state: "stopping" }
+      });
       await Promise.all(
-        [...engines.values()].map(async (engine) => engine.dispose())
+        [...engines.values()].map(async (engine) => {
+          await engine.dispose();
+          note({
+            kind: "lifecycle",
+            from: engine.component,
+            data: { state: "stopped" }
+          });
+        })
       );
       engines.clear();
       await (await reference?.catch(() => undefined))?.api.close();
+      note({
+        kind: "lifecycle",
+        from: "terrarium",
+        data: { state: "stopped" }
+      });
+      events.flush();
     }
   };
 
@@ -1533,6 +1690,8 @@ export const createTerrarium = async ({
       throw error;
     }
   }
+
+  note({ kind: "lifecycle", from: "terrarium", data: { state: "ready" } });
 
   return terrarium;
 };

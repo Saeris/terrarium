@@ -15,6 +15,7 @@ import {
   printHelp,
   printVersion,
   schema,
+  toggle,
   version
 } from "@bomb.sh/router";
 import { intro, log, outro, spinner } from "@clack/prompts";
@@ -69,6 +70,28 @@ const config = option(
   ),
   schema(v.optional(v.string()))
 );
+
+const since = option(
+  name("since"),
+  description("Only events after this one: its seq, or a mark's label"),
+  schema(v.optional(v.string()))
+);
+
+const until = option(
+  name("until"),
+  description("Only events before this one: its seq, or a mark's label"),
+  schema(v.optional(v.string()))
+);
+
+const component = option(
+  name("component"),
+  description(
+    'Only events from or to this component, such as pds:alice, or "pds" for every PDS'
+  ),
+  schema(v.optional(v.string()))
+);
+
+const json = toggle(name("json"), description("Print JSON, for machines"));
 
 const app = command(
   name("terrarium"),
@@ -289,8 +312,74 @@ const app = command(
     ),
     url
   ),
+  command(
+    name("events"),
+    description(
+      "The sandbox's event log, one line an event, the latest 50: requests between its services and where they went, each component starting and what it prints, PLC operations, firehose events and what Jetstream did with them, and marks"
+    ),
+    since,
+    until,
+    option(
+      name("kind"),
+      description(
+        "Only these kinds, comma-separated: request, lifecycle, output, plc, firehose, jetstream, mark"
+      ),
+      schema(v.optional(v.string()))
+    ),
+    component,
+    toggle(name("failed"), description("Only what went wrong")),
+    option(
+      name("limit"),
+      description("At most this many, the latest (default 50)"),
+      schema(v.optional(v.number()))
+    ),
+    json,
+    url,
+    command(
+      name("summary"),
+      description(
+        "How many events of each kind, how many requests failed or left the sandbox, the marks, and the latest failures"
+      ),
+      since,
+      until,
+      component,
+      json,
+      url
+    ),
+    command(
+      name("show"),
+      description(
+        "One event in full, as JSON: with its headers, secrets taken out, and the start of a refusal's body"
+      ),
+      argument(name("seq"), schema(v.string())),
+      url
+    ),
+    command(
+      name("mark"),
+      description(
+        "Drop a labelled mark into the log, to read what happens after it with --since"
+      ),
+      argument(name("label"), schema(v.string())),
+      url
+    )
+  ),
   command(name("health"), description("Check the sandbox is up"), url)
 );
+
+/** An event query as the control API takes it. */
+const eventQuery = (
+  filters: Readonly<Record<string, string | number | boolean | undefined>>
+): string => {
+  const query = new URLSearchParams();
+
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined && value !== false) {
+      query.set(key, String(value));
+    }
+  }
+
+  return query.size > 0 ? `?${query.toString()}` : "";
+};
 
 const call = async (
   base: string,
@@ -578,6 +667,38 @@ if (!result.ok) {
         console.error(error instanceof Error ? error.message : String(error));
         process.exitCode = 1;
       }
+      break;
+    }
+    case "/events": {
+      const { url: base, json: asJson, ...filters } = result.model;
+
+      await call(
+        base,
+        `/events${eventQuery({ ...filters, format: asJson ? undefined : "text" })}`
+      );
+      break;
+    }
+    case "/events/summary": {
+      const { url: base, json: asJson, ...filters } = result.model;
+
+      await call(
+        base,
+        `/events/summary${eventQuery({ ...filters, format: asJson ? undefined : "text" })}`
+      );
+      break;
+    }
+    case "/events/show": {
+      await call(
+        result.model.url,
+        `/events/${encodeURIComponent(result.model.seq)}`
+      );
+      break;
+    }
+    case "/events/mark": {
+      await call(result.model.url, "/events/marks", {
+        method: "POST",
+        body: JSON.stringify({ label: result.model.label })
+      });
       break;
     }
     case "/health": {

@@ -1,5 +1,11 @@
 import * as v from "valibot";
 import type { Apps } from "./apps";
+import {
+  EVENT_KINDS,
+  formatEvent,
+  formatSummary,
+  type EventQuery
+} from "./events";
 import type { Proxy } from "./proxy";
 import type { Account, Terrarium } from "./terrarium";
 
@@ -19,6 +25,10 @@ import type { Account, Terrarium } from "./terrarium";
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
  * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
  * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
+ * - `GET /events?since&until&kind&component&failed&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
+ * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, and the latest failures.
+ * - `GET /events/:seq`: one event in full, with its headers and the start of a refusal's body.
+ * - `POST /events/marks` `{ label }`: a mark, to read since.
  * - `GET /health`
  */
 
@@ -26,6 +36,8 @@ import type { Account, Terrarium } from "./terrarium";
 export interface ControlOptions {
   readonly apps?: Apps;
   readonly proxy?: Pick<Proxy, "url" | "spki" | "ca">;
+  /** Who the requests forwarded to `/_proxy` come from, in the event log: `preload` when left out, as any preloaded process's do. */
+  readonly from?: string;
 }
 
 const newAccountSchema = v.object({
@@ -183,6 +195,81 @@ const groups = async (
   return json(group);
 };
 
+const markSchema = v.object({ label: v.pipe(v.string(), v.minLength(1)) });
+
+const kindsSchema = v.array(v.picklist(EVENT_KINDS));
+
+/** A bound of an event query: a seq, or a mark's label. */
+const bound = (value: string | null): number | string | undefined =>
+  value === null ? undefined : /^\d+$/u.test(value) ? Number(value) : value;
+
+/** An event query from a query string: `since` and `until` as a seq or a mark's label, `kind` as a list or repeated, `component`, `failed`, `limit`. */
+const eventQueryOf = (params: URLSearchParams): EventQuery => {
+  const kinds = params
+    .getAll("kind")
+    .flatMap((kind) => kind.split(","))
+    .filter(Boolean);
+  const failed = params.get("failed");
+  const limit = params.get("limit");
+
+  return {
+    since: bound(params.get("since")),
+    until: bound(params.get("until")),
+    ...(kinds.length > 0 && { kinds: v.parse(kindsSchema, kinds) }),
+    component: params.get("component") ?? undefined,
+    failed: failed !== null && failed !== "false" && failed !== "0",
+    ...(limit !== null && {
+      limit: v.parse(
+        v.pipe(v.string(), v.toNumber(), v.integer(), v.minValue(1)),
+        limit
+      )
+    })
+  };
+};
+
+const text = (body: string): Response =>
+  new Response(body, {
+    headers: { "content-type": "text/plain; charset=utf-8" }
+  });
+
+/** The event log: a filtered list, a summary, one event in full, and marks. With `format=text`, a list or summary comes as one line an event, for reading rather than parsing. */
+const events = async (
+  terrarium: Terrarium,
+  request: Request,
+  sub: string | undefined
+): Promise<Response> => {
+  const { searchParams } = new URL(request.url);
+  const asText = searchParams.get("format") === "text";
+
+  if (sub === "marks" && request.method === "POST") {
+    const { label } = v.parse(markSchema, await request.json());
+
+    return json(terrarium.events.mark(label), 201);
+  }
+
+  if (sub === "summary") {
+    const summary = await terrarium.events.summary(eventQueryOf(searchParams));
+
+    return asText ? text(formatSummary(summary)) : json(summary);
+  }
+
+  if (sub !== undefined && sub !== "") {
+    const event = /^\d+$/u.test(sub)
+      ? await terrarium.events.get(Number(sub))
+      : undefined;
+
+    return event ? json(event) : problem(`There's no event ${sub}.`, 404);
+  }
+
+  const listed = await terrarium.events.list(eventQueryOf(searchParams));
+
+  return asText
+    ? text(
+        listed.length > 0 ? listed.map(formatEvent).join("\n") : "No events."
+      )
+    : json(listed);
+};
+
 /** The header carrying the address a forwarded request was really for. */
 export const PROXY_URL_HEADER = "x-terrarium-url";
 
@@ -194,7 +281,8 @@ export const PROXY_UNOWNED_HEADER = "x-terrarium-unowned";
  */
 const proxy = async (
   terrarium: Terrarium,
-  request: Request
+  request: Request,
+  from: string
 ): Promise<Response> => {
   const target = request.headers.get(PROXY_URL_HEADER);
 
@@ -225,7 +313,8 @@ const proxy = async (
       headers,
       redirect: "manual",
       ...(body !== undefined && { body })
-    })
+    }),
+    { from }
   );
 };
 
@@ -246,7 +335,10 @@ const reachableBy = (request: Request): ((address: string) => string) => {
 };
 
 export const control =
-  (terrarium: Terrarium, { apps, proxy: browsers }: ControlOptions = {}) =>
+  (
+    terrarium: Terrarium,
+    { apps, proxy: browsers, from = "preload" }: ControlOptions = {}
+  ) =>
   async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     const [, area, name, sub] = pathname.split("/");
@@ -280,7 +372,11 @@ export const control =
       }
 
       if (area === "_proxy") {
-        return await proxy(terrarium, request);
+        return await proxy(terrarium, request, from);
+      }
+
+      if (area === "events") {
+        return await events(terrarium, request, name);
       }
 
       if (area === "proxy" && browsers) {
