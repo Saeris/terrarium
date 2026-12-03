@@ -557,7 +557,7 @@ export const outputLines = (
   };
 };
 
-/** What Miniflare hands a Worker's `console` output and `workerd`'s own messages to: each one reported, and still printed as Miniflare prints them. */
+/** What Miniflare hands a Worker's `console` output and `workerd`'s own messages to: each one reported, and still printed as Miniflare prints them, through `console`, so whatever manages this process's console (a test runner, which keeps a passing run quiet) still does. Written straight to the process's streams they went round it, and every Worker's warnings landed in every test run's output. */
 export const workerdLogs =
   (report: Reporter) =>
   ({ level, message }: { level: string; message: string }): void => {
@@ -571,11 +571,11 @@ export const workerdLogs =
 
     // As Miniflare prints them when no one else takes them: errors and warnings in red.
     if (level === "error" || level === "warn") {
-      process.stderr.write(
-        `${styleText("red", message, { stream: process.stderr })}\n`
-      );
+      // oxlint-disable-next-line eslint/no-console -- the Worker's own console, passed on to this process's as Miniflare passes it.
+      console.error(styleText("red", message, { stream: process.stderr }));
     } else {
-      process.stdout.write(`${message}\n`);
+      // oxlint-disable-next-line eslint/no-console -- likewise.
+      console.log(message);
     }
   };
 
