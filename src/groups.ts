@@ -51,6 +51,10 @@ const createdSchema = v.object({ did: v.string(), members: v.string() });
 const joinedSchema = v.object({ status: v.picklist(["admitted", "pending"]) });
 const groupAuthSchema = v.object({ accessJwt: v.string() });
 const resourceSchema = v.object({ resource: v.string() });
+const requestsSchema = v.object({
+  cursor: v.optional(v.string()),
+  requests: v.array(v.object({ member: v.string() }))
+});
 
 const refused = async (what: string, response: Response): Promise<Error> =>
   new Error(`${what}: ${String(response.status)} ${await response.text()}`);
@@ -359,6 +363,54 @@ export const requestJoin = async (
   return v.parse(joinedSchema, await asked.json()).status;
 };
 
+/** Whether `member` is waiting to join `group`, among the requests the host's `listJoinRequests` lists for `asker`. */
+const isWaiting = async (
+  client: GroupHostClient,
+  asker: Person,
+  group: string,
+  member: string
+): Promise<boolean> => {
+  const lxm = "org.atgrp.listJoinRequests";
+  let cursor: string | undefined;
+
+  do {
+    const url = new URL(`${client.host}/xrpc/${lxm}`);
+
+    url.searchParams.set("group", group);
+    url.searchParams.set("limit", "100");
+
+    if (cursor !== undefined) {
+      url.searchParams.set("cursor", cursor);
+    }
+
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each page follows the cursor the one before gave.
+    const token = await serviceAuth(client, asker, lxm);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
+    const listed = await client.fetch(
+      new Request(url, { headers: { authorization: `Bearer ${token}` } })
+    );
+
+    if (!listed.ok) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- the refusal ends the loop.
+      throw await refused(
+        `The group host didn't list ${asker.handle} the requests to join ${group}`,
+        listed
+      );
+    }
+
+    // oxlint-disable-next-line eslint/no-await-in-loop -- the page just fetched.
+    const page = v.parse(requestsSchema, await listed.json());
+
+    if (page.requests.some((request) => request.member === member)) {
+      return true;
+    }
+
+    ({ cursor } = page);
+  } while (cursor !== undefined);
+
+  return false;
+};
+
 /**
  * Give `member` their `roles` in `group`, as `admitter` writes them as the group: admitting them if they're waiting to join, or changing the roles of a member. `member` is always among them, as the host requires.
  */
@@ -369,33 +421,23 @@ export const admit = async (
   member: string,
   roles: readonly string[]
 ): Promise<void> => {
-  const write = async (action: "create" | "update"): Promise<void> => {
-    await writeAsGroup(client, admitter, group, membersSpace(group), [
-      {
-        action,
-        collection: "org.atgrp.membership",
-        rkey: member,
-        value: {
-          $type: "org.atgrp.membership",
-          roles: [...new Set(["member", ...roles])],
-          createdAt: new Date().toISOString()
-        }
+  // Writing a requester's membership approves their request; anyone not waiting is a member already, whose membership is there to change. Asked first, since what a host answers a membership made over one that's there is its own: Atmosphere Groups names no error for it.
+  const action = (await isWaiting(client, admitter, group, member))
+    ? "create"
+    : "update";
+
+  await writeAsGroup(client, admitter, group, membersSpace(group), [
+    {
+      action,
+      collection: "org.atgrp.membership",
+      rkey: member,
+      value: {
+        $type: "org.atgrp.membership",
+        roles: [...new Set(["member", ...roles])],
+        createdAt: new Date().toISOString()
       }
-    ]);
-  };
-
-  try {
-    await write("create");
-  } catch (error) {
-    // Someone not waiting to join is a member already, whose membership the host makes us change instead.
-    if (
-      !(error instanceof Error && error.message.includes("JoinRequestNotFound"))
-    ) {
-      throw error;
     }
-
-    await write("update");
-  }
+  ]);
 };
 
 /**

@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { admit, requestJoin, type GroupHostClient } from "../groups";
 import {
   createTerrarium,
+  type Account,
   type GroupHostConfig,
   type Terrarium
 } from "../terrarium";
@@ -107,6 +109,61 @@ describe("a group host that's a Worker", () => {
       ask(terrarium, "https://groups.terrarium.test/count")
     ).resolves.toBe("2");
   }, 120_000);
+});
+
+/**
+ * `admit` approves someone waiting by making their membership, and changes a member's roles by updating it, and the host refuses whichever is wrong. In an open group, asking to join is being let in, so a member given roles as a group is made is a member already. Atmosphere Groups names no error for a membership made over one that's there: Bluesky's reference host answers its own `JoinRequestNotFound`, and another host the error any repo gives. Telling the two apart by a refusal works on one host alone.
+ */
+describe("admitting someone on a group host", () => {
+  let terrarium: Terrarium;
+  let client: GroupHostClient;
+  let alice: Account;
+  let bob: Account;
+
+  /** Bob's roles in `group`, as the host holds them. */
+  const rolesOf = async (group: string): Promise<unknown> =>
+    JSON.parse(
+      await ask(
+        terrarium,
+        `https://groups.terrarium.test/roles?${new URLSearchParams({ group, member: bob.did }).toString()}`
+      )
+    );
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium({ groupHost: { worker } });
+    client = {
+      fetch: async (request) => terrarium.fetch(request),
+      host: "https://groups.terrarium.test",
+      did: "did:web:groups.terrarium.test"
+    };
+    alice = await terrarium.createAccount({ name: "alice" });
+    bob = await terrarium.createAccount({ name: "bob" });
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  });
+
+  it.each([
+    { refusing: "as Bluesky's reference host does", host: "reference" },
+    { refusing: "as any repo does", host: "generic" }
+  ])(
+    "gives roles to a member and to someone waiting, on a host refusing $refusing",
+    async ({ host }) => {
+      // The fixture's groups are made up from their DIDs: `open` in one lets anyone in, `-reference` at its end refuses as the reference host does.
+      const open = `did:example:open-${host}`;
+      const approval = `did:example:approval-${host}`;
+
+      await expect(requestJoin(client, bob, open)).resolves.toBe("admitted");
+      await expect(requestJoin(client, bob, approval)).resolves.toBe("pending");
+
+      await admit(client, alice, open, bob.did, ["poster"]);
+      await admit(client, alice, approval, bob.did, ["poster"]);
+
+      await expect(rolesOf(open)).resolves.toEqual(["member", "poster"]);
+      await expect(rolesOf(approval)).resolves.toEqual(["member", "poster"]);
+    }
+  );
 });
 
 /** A process standing where a group host that's a command would, or its console, saying what it was given (`fixtures/group-host/process.js`). */

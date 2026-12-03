@@ -545,6 +545,33 @@ for (const host of KINDS) {
           expect(rolesOf(carol)).toEqual(["member"]);
         });
 
+        // In an open group, asking to join is being let in, so each member's roles change a membership that's already there, which a host refuses to make again in words of its own.
+        it("makes an open group with its members' roles, though asking to join has let them in already", async () => {
+          const band = await terrarium.createGroup({
+            name: "band",
+            founder: "alice",
+            joinPolicy: "open",
+            roles: [
+              {
+                id: "poster",
+                permissions: ["repo:com.example.post"],
+                canAssign: []
+              }
+            ],
+            members: { bob: ["poster"] }
+          });
+          const listed = await asPerson<{
+            members: { actor: { did: string }; roles: { role: string }[] }[];
+          }>(bob, "org.atgrp.internal.listMembers", { group: band.did });
+
+          expect(
+            listed.members
+              .find(({ actor }) => actor.did === bob.did)
+              ?.roles.map(({ role }) => role)
+              .toSorted()
+          ).toEqual(["member", "poster"]);
+        });
+
         // A membership is two records: the group's, and the member's own confirmation in their own repo, which only their app can write. An admin who admits someone writes the first alone, so an app under test that writes the second once someone's in has to find it missing.
         it("admits a member with the group's side of their membership alone, leaving their own side for their app to write", async () => {
           const circle = await terrarium.createGroup({
