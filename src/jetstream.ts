@@ -16,7 +16,7 @@ import { SUBSCRIBE_EVENTS, subscribeEvents } from "./jetstream-v2";
 /**
  * Jetstream: every PDS's firehose turned into JSON events, filtered by DID and collection, with a microsecond cursor to resume from. The same events and query parameters as Bluesky's Jetstream, so a client written against it works here unchanged: its `/subscribe`, and its v2 stream (`./jetstream-v2`).
  *
- * There's no relay in between: each PDS's `subscribeRepos` feeds it directly. What a relay can do to a client (fall behind, or stop carrying an account altogether) is something to switch on (`pause`, `ignore`), not something that happens by accident.
+ * There's no relay in between: each PDS's `subscribeRepos` feeds it directly, and it decides which host speaks for an account as a relay does, so an account that moves is carried from its new host and not its old one. What else a relay can do to a client (fall behind, or stop carrying an account altogether) is something to switch on (`pause`, `ignore`), not something that happens by accident.
  */
 
 export interface CommitEvent {
@@ -74,9 +74,19 @@ export interface Filter {
   readonly seq?: number | undefined;
 }
 
+/** Where an account is, as its DID document says now: its PDS's host (`alice.terrarium.test`) and its handle. Nothing for a DID that can't be resolved here, whose events every host speaks for. */
+export type Resolve = (did: string) =>
+  | {
+      readonly host?: string | undefined;
+      readonly handle?: string | undefined;
+    }
+  | undefined;
+
 export interface Jetstream {
-  /** One `subscribeRepos` frame from a PDS, or another host, named `from` in the event log. */
-  ingest(frame: Uint8Array, from?: string): void;
+  /**
+   * One `subscribeRepos` frame from a PDS, or another host, named `from` in the event log, which is at `host` (`alice.terrarium.test`). Given a host and a `resolve`, an account's events are carried as a relay carries them (indigo's `cmd/relay`): `#commit` and `#account` only from the host on file for the account, or from one its DID document, read again, names as its PDS, which is then on file; the rest are rejected. `#identity` from any host, but with its handle only from the host on file and only when the DID document names that handle.
+   */
+  ingest(frame: Uint8Array, from?: string, host?: string): void;
   /** Events matching the filter, each with its seq: the replay first, then as they happen. Returns how to stop. */
   subscribe(
     filter: Filter,
@@ -242,11 +252,12 @@ const reopen = (file: string): { since: number; kept: Logged[] } => {
 const OPS_SHOWN = 10;
 
 /**
- * A Jetstream, kept in memory. With a `file`, everything it keeps is written there as it happens and read back when it starts again, as Bluesky's keeps its history through a restart of its own: a client resuming from a cursor, or reading from a while back, gets what happened before. With `record`, each frame a host sends and what became of it go in the sandbox's event log, as do its faults switching and its subscribers coming and going.
+ * A Jetstream, kept in memory. With a `file`, everything it keeps is written there as it happens and read back when it starts again, as Bluesky's keeps its history through a restart of its own: a client resuming from a cursor, or reading from a while back, gets what happened before. With `record`, each frame a host sends and what became of it go in the sandbox's event log, as do its faults switching and its subscribers coming and going. With `resolve`, an account's events are carried only from the host that speaks for it, as a relay decides that (`ingest`).
  */
 export const createJetstream = (
   file?: string,
-  record?: (event: NewEvent) => void
+  record?: (event: NewEvent) => void,
+  resolve?: Resolve
 ): Jetstream => {
   const reopened = file === undefined ? undefined : reopen(file);
   const events: Logged[] = reopened?.kept ?? [];
@@ -335,13 +346,49 @@ export const createJetstream = (
     }
   };
 
-  /** Tell the event log what a host's frame said, and what became of it: delivered, or held back while paused, when it's carried. */
+  /** Each account's host, as a relay keeps it: the one it takes the account's events from. */
+  const hostOf = new Map<string, string>();
+
+  /**
+   * Why `host` doesn't speak for `did`, or nothing when it does, as Bluesky's relay decides (indigo's `EnsureAccountHost`): the host on file does, without looking again; any other only if the DID document, read again, names it as the PDS, which puts that host on file. Every host speaks for a DID that can't be resolved here, and for every DID when there's no `resolve` or no host.
+   */
+  const notFrom = (
+    did: string,
+    host: string | undefined
+  ): string | undefined => {
+    if (!resolve || host === undefined || hostOf.get(did) === host) {
+      return undefined;
+    }
+
+    const named = resolve(did);
+
+    if (named === undefined) {
+      return undefined;
+    }
+
+    if (named.host !== host) {
+      return named.host === undefined
+        ? `${did} has no DID document naming a PDS`
+        : `${did}'s DID document names ${named.host}, not ${host}`;
+    }
+
+    hostOf.set(did, host);
+
+    return undefined;
+  };
+
+  /** Whether an event about `did` from `host` is carried (`true`), ignored for a DID switched off (`false`), or rejected for coming from a host that doesn't speak for it (why). */
+  const judge = (did: string, host: string | undefined): boolean | string =>
+    !ignored.has(did) && (notFrom(did, host) ?? true);
+
+  /** Tell the event log what a host's frame said, and what became of it: delivered, or held back while paused, when it's carried; and why, when it was rejected or carried without its handle. */
   const heard = (
     from: string | undefined,
     type: string,
     body: unknown,
-    carried: boolean | "skipped",
-    commit?: v.InferOutput<typeof commitSchema>
+    carried: boolean | "skipped" | "rejected",
+    commit?: v.InferOutput<typeof commitSchema>,
+    reason?: string
   ): void => {
     if (!record) {
       return;
@@ -367,58 +414,103 @@ export const createJetstream = (
         ...(ops && { ops: ops.slice(0, OPS_SHOWN) }),
         ...(ops && ops.length > OPS_SHOWN && { more: ops.length - OPS_SHOWN }),
         jetstream:
-          carried === "skipped"
-            ? "skipped"
+          carried === "skipped" || carried === "rejected"
+            ? carried
             : carried
               ? paused
                 ? "held"
                 : "delivered"
-              : "ignored"
+              : "ignored",
+        ...(reason !== undefined && { reason })
       }
     });
   };
 
   return {
-    ingest(frame, from) {
+    ingest(frame, from, host) {
       const decoded = frameOf(frame);
       const type = decoded?.type ?? "unreadable";
 
       if (decoded?.type === "#commit") {
         const commit = v.safeParse(commitSchema, decoded.body);
-        const carried = commit.success && !ignored.has(commit.output.repo);
+
+        if (!commit.success) {
+          heard(from, type, decoded.body, "skipped");
+
+          return;
+        }
+
+        const verdict = judge(commit.output.repo, host);
 
         heard(
           from,
           type,
           decoded.body,
-          commit.success ? carried : "skipped",
-          commit.success ? commit.output : undefined
+          typeof verdict === "string" ? "rejected" : verdict,
+          commit.output,
+          typeof verdict === "string" ? verdict : undefined
         );
 
-        if (carried) {
+        if (verdict === true) {
           commits(commit.output);
         }
       } else if (decoded?.type === "#identity") {
         const identity = v.safeParse(identitySchema, decoded.body);
-        const carried = identity.success && !ignored.has(identity.output.did);
 
-        heard(from, type, decoded.body, identity.success ? carried : "skipped");
+        if (!identity.success || ignored.has(identity.output.did)) {
+          heard(from, type, decoded.body, identity.success ? false : "skipped");
 
-        if (carried) {
-          publish({
-            did: identity.output.did,
-            time_us: now(),
-            kind: "identity",
-            identity: identity.output
-          });
+          return;
         }
+
+        // A relay passes on any host's `#identity`, with its handle only from the host that speaks for the account, and only when the DID document names that handle (indigo's `processIdentityEvent`).
+        const { handle, ...rest } = identity.output;
+        const elsewhere = notFrom(rest.did, host);
+        const named = resolve?.(rest.did);
+        const unnamed =
+          handle === undefined ||
+          named === undefined ||
+          named.handle === handle.toLowerCase()
+            ? undefined
+            : `${rest.did}'s DID document doesn't name ${handle}`;
+        const leftOut =
+          handle === undefined ? undefined : (elsewhere ?? unnamed);
+
+        heard(
+          from,
+          type,
+          decoded.body,
+          true,
+          undefined,
+          leftOut === undefined ? undefined : `handle left out: ${leftOut}`
+        );
+        publish({
+          did: rest.did,
+          time_us: now(),
+          kind: "identity",
+          identity: leftOut === undefined ? identity.output : rest
+        });
       } else if (decoded?.type === "#account") {
         const account = v.safeParse(accountSchema, decoded.body);
-        const carried = account.success && !ignored.has(account.output.did);
 
-        heard(from, type, decoded.body, account.success ? carried : "skipped");
+        if (!account.success) {
+          heard(from, type, decoded.body, "skipped");
 
-        if (carried) {
+          return;
+        }
+
+        const verdict = judge(account.output.did, host);
+
+        heard(
+          from,
+          type,
+          decoded.body,
+          typeof verdict === "string" ? "rejected" : verdict,
+          undefined,
+          typeof verdict === "string" ? verdict : undefined
+        );
+
+        if (verdict === true) {
           publish({
             did: account.output.did,
             time_us: now(),

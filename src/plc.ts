@@ -33,6 +33,17 @@ export interface Plc {
   fetch(request: Request): Promise<Response>;
 }
 
+/** A directory in this process, which the sandbox can read without a request. */
+export interface LocalPlc extends Plc {
+  /** What a DID's document says now, read without a request, as `GET /<did>` would serve it: its handle (its first `at://` alias, lowercased) and its PDS's URL. Undefined for a DID the directory doesn't hold, or one tombstoned. */
+  current(did: string): PlcIdentity | undefined;
+}
+
+export interface PlcIdentity {
+  readonly handle?: string | undefined;
+  readonly pds?: string | undefined;
+}
+
 export interface PlcOptions {
   /** A JSON file to keep the operation logs in. In memory when left out. */
   readonly file?: string;
@@ -267,7 +278,7 @@ const documentOf = (
 export const createPlc = async ({
   file,
   record
-}: PlcOptions = {}): Promise<Plc> => {
+}: PlcOptions = {}): Promise<LocalPlc> => {
   const logs = new Map<string, Log>(
     file
       ? Object.entries(
@@ -598,6 +609,23 @@ export const createPlc = async ({
       response.headers.set("access-control-allow-origin", "*");
 
       return response;
+    },
+    current(did) {
+      const last = logs.get(did)?.findLast((entry) => !entry.nullified);
+
+      if (!last || last.operation.type === "plc_tombstone") {
+        return undefined;
+      }
+
+      const { alsoKnownAs, services } = normalizeOp(last.operation);
+
+      return {
+        handle: alsoKnownAs
+          .find((alias) => alias.startsWith("at://"))
+          ?.slice("at://".length)
+          .toLowerCase(),
+        pds: services["atproto_pds"]?.endpoint
+      };
     }
   };
 };

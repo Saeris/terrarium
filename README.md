@@ -257,6 +257,8 @@ Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstrea
 
 Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes`, and `#sync` events.
 
+There's no relay between the hosts and Jetstream, but Jetstream takes an account's events only from the host that speaks for it, as Bluesky's relay does: the host its DID document names as its PDS. So when an account or group moves to another host, its events come from the new host once the directory names it, and the old host's, such as its deactivating the account it no longer holds, are rejected. Any host's `#identity` is carried, with its handle only from that host. The [event log](#the-event-log) says why a frame was rejected.
+
 It can also misbehave on purpose, as a real relay does, so you can test what your app does about it:
 
 ```bash
@@ -439,7 +441,7 @@ const crew = await terrarium.createGroup({
 });
 ```
 
-`createGroup` makes a group on the host its `host` names, the first when left out, and the group's `endpoint` is that host's URL. `joinGroup`, `admit` and `confirmMembership` go to the host a group was made on, and `signInAsGroup` approves on the console of the host its `endpoint` names. `serviceAuth` and `writeAsGroup` call whichever host they're given: `{ fetch: terrarium.fetch, host: crew.endpoint, did: "did:web:guilds.terrarium.test" }`. `terrarium.groupHost` is the first host's URL. A group that moves is the hosts' business: Terrarium still lists it on the host it was made on, so reach the host it moved to through `serviceAuth` and `writeAsGroup`.
+`createGroup` makes a group on the host its `host` names, the first when left out. Where a group is after that is its DID document's to say, as on the network: its `endpoint` and `handle` are the PDS and handle the document names now, so a group moved to another host by the standard migration flow is listed there, under its new handle, by `group` and `groups`. `joinGroup`, `admit` and `confirmMembership` go to the host its `endpoint` names, and `signInAsGroup` approves on that host's console. `serviceAuth` and `writeAsGroup` call whichever host they're given: `{ fetch: terrarium.fetch, host: crew.endpoint, did: "did:web:guilds.terrarium.test" }`. `terrarium.groupHost` is the first host's URL. A group's handle resolves as its host answers for it, at the handle's `/.well-known/atproto-did` and in its `_atproto` lookups alike, including a group an app made on a host directly; Terrarium's own list (`groups()`, and the helpers that take a group's name) has only the groups `createGroup` made.
 
 ### On a LAN
 

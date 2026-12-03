@@ -14,7 +14,13 @@ export {
   type EventSummary,
   type TerrariumEvent
 } from "./events";
-export { createPlc, type Plc, type PlcOptions } from "./plc";
+export {
+  createPlc,
+  type LocalPlc,
+  type Plc,
+  type PlcIdentity,
+  type PlcOptions
+} from "./plc";
 export {
   DEFAULT_CONTROL_PORT,
   startServer,
@@ -58,7 +64,8 @@ export {
   type Filter,
   type IdentityEvent,
   type Jetstream,
-  type JetstreamEvent
+  type JetstreamEvent,
+  type Resolve
 } from "./jetstream";
 export {
   DOH_HOSTS,
