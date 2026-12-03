@@ -16,6 +16,13 @@
 
 
 
+
+## 0.12.1
+<sub>2026-12-03</sub>
+
+- [#47](https://github.com/Saeris/terrarium/pull/47)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  The proxy for browsers ends a connection it decrypts when that connection's TLS fails, as any HTTPS server does, so the browser sends its request again on another. It made each decrypted connection by hand, and such a connection never hears of a TLS error once its handshake is done: the connection stayed open, the HTTP server inside answered once more and then never again, and the browser waited on its next request until it gave up. The error needn't be the connection's own. OpenSSL keeps errors per thread, and when the sandbox is inside a Vite dev server, Mock Service Worker, which carries the app's `fetch` to the sandbox there, makes up a TLS session that `fetch` offers back on its next connection to the same host; OpenSSL can't read it, and the connection that next reads takes the error as its own, often a browser's. In a Vite dev server with a command group host (Bluesky's Rust host) it stopped an app's pages partway through loading in most runs of 0.12.0, with nothing failed in the event log; the group host's own proxy, which is the same proxy, could stall its requests the same way.
+
 ## 0.12.0
 <sub>2026-12-03</sub>
 
