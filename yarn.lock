@@ -593,6 +593,18 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@atproto/common-web@npm:^0.5.10":
+  version: 0.5.21
+  resolution: "@atproto/common-web@npm:0.5.21"
+  dependencies:
+    "@atproto/lex-data": "npm:^0.1.11"
+    "@atproto/lex-json": "npm:^0.1.11"
+    "@atproto/syntax": "npm:^0.8.0"
+    zod: "npm:^3.23.8"
+  checksum: 10/384e2832914f11d0b48456fd9b32cbf82788be35adecc67fff6d87313926c48811df4d1465f3c9f10e749416b469ff7a33c4edb9012d4487ed3eec5b87a333a1
+  languageName: node
+  linkType: hard
+
 "@atproto/common@npm:0.0.0-spaces-alpha-20261124235736":
   version: 0.0.0-spaces-alpha-20261124235736
   resolution: "@atproto/common@npm:0.0.0-spaces-alpha-20261124235736"
@@ -615,6 +627,19 @@ __metadata:
     pino: "npm:^8.6.1"
     zod: "npm:^3.14.2"
   checksum: 10/18b5494821031f9280e2f78bea6593c779895326a111210d7b4466fd3145f545bccb4f281c5aecad1153737d7da00e1ada12c07e8a220c84931859017b752786
+  languageName: node
+  linkType: hard
+
+"@atproto/common@npm:0.8.1":
+  version: 0.8.1
+  resolution: "@atproto/common@npm:0.8.1"
+  dependencies:
+    "@atproto/common-web": "npm:^0.5.10"
+    "@atproto/lex-cbor": "npm:^0.1.6"
+    "@atproto/lex-data": "npm:^0.1.7"
+    multiformats: "npm:^13.0.0"
+    pino: "npm:^10.3.1"
+  checksum: 10/24d0f91c957e78050e6875fbc1c697ac724695d7bcbd7fdc8fc536cd3c6a594ed970e168cebb478f7fc26e7723a6a0c2882bbb4c8fe04afa8a0c70673722bcdc
   languageName: node
   linkType: hard
 
@@ -652,6 +677,17 @@ __metadata:
     one-webcrypto: "npm:^1.0.3"
     uint8arrays: "npm:3.0.0"
   checksum: 10/7e07af69936685d1277c4f41b73abca2f81662d2ddbcb29830decbfbf7559238411501efebd0ae0c463eddc4ba59b95778dff79ba83a58eb1d964f025b93aa5f
+  languageName: node
+  linkType: hard
+
+"@atproto/crypto@npm:0.5.4":
+  version: 0.5.4
+  resolution: "@atproto/crypto@npm:0.5.4"
+  dependencies:
+    "@noble/curves": "npm:^1.7.0"
+    "@noble/hashes": "npm:^1.6.1"
+    uint8arrays: "npm:^5.0.0"
+  checksum: 10/756c6ae231eacdfa95ca60ede7cb83f78bff0da0a64967e34a90e89ec34a5c2b1602373669d9bfce72b150ba902626be7154d0b893dfb05291c93468bcaae9a1
   languageName: node
   linkType: hard
 
@@ -855,6 +891,16 @@ __metadata:
     "@atproto/lex-data": "npm:^0.0.15"
     tslib: "npm:^2.8.1"
   checksum: 10/8081ebad93213c8cedf6c43b9f87e05b366f67f2ba29b5600e4faebfbbdf9f97d7c9e5409de8a0f2e2d464f5d7606b154146650bc3a4c994a4c9372448316746
+  languageName: node
+  linkType: hard
+
+"@atproto/lex-json@npm:^0.1.11":
+  version: 0.1.11
+  resolution: "@atproto/lex-json@npm:0.1.11"
+  dependencies:
+    "@atproto/lex-data": "npm:^0.1.11"
+    tslib: "npm:^2.8.1"
+  checksum: 10/10c21a1d6ff09eb7a1250a411f5f34cc0f2e5544d65d81f72f9cb1e36b67eecc177d8f6b51673557d9c436e824968afece5f24bb18b9f5fdae144313f8498230
   languageName: node
   linkType: hard
 
@@ -1182,6 +1228,16 @@ __metadata:
   dependencies:
     tslib: "npm:^2.8.1"
   checksum: 10/b479a0ee68106666a7001e03ff4099330faa2b39585a8806037b49d7c658c3003f3d768f4827917080d02378eab35d1e0110c1fb16c9564dac64f6faf9d368a0
+  languageName: node
+  linkType: hard
+
+"@atproto/syntax@npm:^0.8.0":
+  version: 0.8.0
+  resolution: "@atproto/syntax@npm:0.8.0"
+  dependencies:
+    iso-datestring-validator: "npm:^2.2.2"
+    tslib: "npm:^2.8.1"
+  checksum: 10/df1ca2440468ed078a896dbbed9a7b73c0cbab8e86b5e6120e882dd06051951c5743f5752e76b985dd6a66804c485d142299e304706b98a963c5c6aa967d69ca
   languageName: node
   linkType: hard
 
@@ -1762,6 +1818,20 @@ __metadata:
   dependencies:
     "@jridgewell/trace-mapping": "npm:0.3.9"
   checksum: 10/b6e38a1712fab242c86a241c229cf562195aad985d0564bd352ac404be583029e89e93028ffd2c251d2c407ecac5fb0cbdca94a2d5c10f29ac806ede0508b3ff
+  languageName: node
+  linkType: hard
+
+"@did-plc/lib@npm:1.0.0":
+  version: 1.0.0
+  resolution: "@did-plc/lib@npm:1.0.0"
+  dependencies:
+    "@atproto/common": "npm:0.8.1"
+    "@atproto/crypto": "npm:0.5.4"
+    "@ipld/dag-cbor": "npm:^9.0.0"
+    multiformats: "npm:^13.0.0"
+    uint8arrays: "npm:^5.0.0"
+    zod: "npm:^3.23.8"
+  checksum: 10/3ea0e4892ef3919d44ea05e1ffb7925187908a67a5f27b185eadd403590e7d5cdbae5a2092ae5c92b30a66b80ebae22f83def51219e2de4090bc1ad5a158198b
   languageName: node
   linkType: hard
 
@@ -2687,6 +2757,16 @@ __metadata:
     cborg: "npm:^1.6.0"
     multiformats: "npm:^9.5.4"
   checksum: 10/6f0684a0dd1c195ef648b39b5b2df749e80696d2fbeae5d35177b446236e05275391dda380f76b669e8ff6d5739deca8a5657682464fc35ccf054c14817b3d1b
+  languageName: node
+  linkType: hard
+
+"@ipld/dag-cbor@npm:^9.0.0":
+  version: 9.2.7
+  resolution: "@ipld/dag-cbor@npm:9.2.7"
+  dependencies:
+    cborg: "npm:^5.0.1"
+    multiformats: "npm:^13.1.0"
+  checksum: 10/07fe9f067cd44da973ec2babcbbaca32e80d1cecc834b303eeb169e1123da14991da3140e37c21cae1089deb0c42cf42215dcab5db593ccdceee3864f401f8d7
   languageName: node
   linkType: hard
 
@@ -4442,6 +4522,7 @@ __metadata:
     "@atproto/pds": "npm:0.0.0-spaces-alpha-20261124235736"
     "@bomb.sh/router": "npm:0.8.0"
     "@clack/prompts": "npm:1.9.0"
+    "@did-plc/lib": "npm:1.0.0"
     "@getcirrus/pds": "npm:0.20.1"
     "@getcirrus/space-conformance": "npm:0.1.0"
     "@saeris/configs": "npm:^1.7.0"
@@ -5489,6 +5570,15 @@ __metadata:
   bin:
     cborg: lib/bin.js
   checksum: 10/25cfbe5f8034a1f982e1c4d5e1ca7d18183f08f58793c3087160afc0ef385a4f0a5cf3bc26e5976c28ccfbbbe5d914a30c6dc7e0cf9e39f6c4e3056669d036a0
+  languageName: node
+  linkType: hard
+
+"cborg@npm:^5.0.1":
+  version: 5.1.11
+  resolution: "cborg@npm:5.1.11"
+  bin:
+    cborg: lib/bin.js
+  checksum: 10/5e2965ffca3c62a4869d113d06ecc9f61c233a34e030ac64e2e9ba5f63d84e24a1930c8ad4a39f6b530e33d267b4c1c2214d83a790abd30929eaf0bd0b900a7d
   languageName: node
   linkType: hard
 
@@ -7162,7 +7252,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"multiformats@npm:^13.0.0":
+"multiformats@npm:^13.0.0, multiformats@npm:^13.1.0":
   version: 13.4.2
   resolution: "multiformats@npm:13.4.2"
   checksum: 10/b7185ea58d452445350780f9f09bc869d55d74310d66b0fb2cd8c84aa37f31693e556cb801ffc82c14b04bd87691066d549e85400a15a2ed9f6dfc22431d4c5b
