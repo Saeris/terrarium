@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { launchOptions, route, signIn } from "../playwright";
 import { startServer, type Server } from "../server";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+import { sandboxPorts } from "./ports";
 
 /**
  * Most of what an ATProto app does happens in a browser: it resolves identities, reads PDSes, sends people to their PDS to sign in, and follows Jetstream, all at real addresses. Behind `route`, a Playwright page does all of that against the sandbox without being told, and can navigate to an account's PDS as an OAuth redirect would.
@@ -596,10 +597,7 @@ describe("terrarium inside a Playwright browser", () => {
       let remote: Browser;
 
       beforeAll(async () => {
-        server = await startServer({
-          port: 26_860,
-          ports: { plc: 26_862, jetstream: 26_864, pds: 26_870, proxy: 26_866 }
-        });
+        server = await startServer(await sandboxPorts());
         const carol = await server.terrarium.createAccount({ name: "carol" });
 
         oauthApp(

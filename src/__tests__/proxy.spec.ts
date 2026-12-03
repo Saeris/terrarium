@@ -104,7 +104,7 @@ describe("closing the proxy for browsers", () => {
   it("doesn't wait for a browser to close the tunnels it still has open", async () => {
     const proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
-      port: 26_700,
+      port: 0,
       upgrade: () => undefined
     });
     const quiet = await elsewhere(() => undefined);
@@ -135,7 +135,7 @@ describe("closing the proxy for browsers", () => {
   it("doesn't wait on a tunnel whose far end hung up, once the browser has said its last and gone", async () => {
     const proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
-      port: 26_701,
+      port: 0,
       upgrade: () => undefined
     });
     const hangsUp = await elsewhere((socket) => {
@@ -175,7 +175,7 @@ describe("a proxy for a server that must stay in the sandbox", () => {
   it("refuses, rather than tunnels, a server's connection to anywhere the sandbox doesn't own, and still answers what it does own", async () => {
     const proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
-      port: 26_702,
+      port: 0,
       upgrade: () => undefined,
       unowned: "refuse"
     });
@@ -225,7 +225,7 @@ describe("a proxy for a server that must stay in the sandbox", () => {
   it("still answers a request sent on a connection it decrypts while the sandbox was busy past Node's keep-alive timeout", async () => {
     const proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
-      port: 26_703,
+      port: 0,
       upgrade: () => undefined,
       unowned: "refuse"
     });

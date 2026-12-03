@@ -22,6 +22,7 @@ import {
   type EngineName,
   type Terrarium
 } from "../terrarium";
+import { sandboxPorts } from "./ports";
 
 /**
  * A space type is declared in a lexicon its domain publishes, and a PDS looks the declaration up when an app asks for that type: for the title its consent screen shows, and for the collections it grants a scope that names none. The reference PDS won't grant a scope naming a type at all without it. So an app built on spaces can only ask for its real scopes in the sandbox if the sandbox publishes its lexicons as the network does: a `_lexicon` TXT record naming a DID, and the lexicon in that DID's repo.
@@ -248,10 +249,7 @@ describe("publishing lexicons from the command line", () => {
     }
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-lexicons-"));
-    server = await startServer({
-      port: 26_500,
-      ports: { plc: 26_510, jetstream: 26_520, pds: 26_600 }
-    });
+    server = await startServer(await sandboxPorts());
     await server.terrarium.createAccount({ name: "rooms" });
     await mkdir(join(dir, "dev", "terrarium", "test"), { recursive: true });
     await writeFile(

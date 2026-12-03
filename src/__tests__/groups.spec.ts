@@ -26,6 +26,7 @@ import {
   type Terrarium
 } from "../terrarium";
 import type { GroupHostWorker } from "../engines/group-host-worker";
+import { freePorts, sandboxPorts } from "./ports";
 
 /**
  * Atmosphere Groups: a group is an account of its own on a group host, which is its PDS, the authority for its spaces, and its OAuth server. An app built against the sandbox has to find a group as it would on the network (its handle, its DID document naming the host, its declaration), see people join it, and sign in as it. Every test here runs against each kind of host Terrarium starts, as written against the host's network API alone, and only where one is given: a command, such as Bluesky's reference host, a Rust server the caller builds (README, "Atmosphere Groups"), and a Worker, from its built bundle and bindings. The console is the reference's, for either:
@@ -74,14 +75,14 @@ const KINDS: readonly HostKind[] = [
   }
 ];
 
-/** Ports in WSL's range for the host, and in Terrarium's own for its console and a command's proxy, which run here. */
+/** The host at a port from `freePorts`, with a command's proxy at the next and the console at the one after. */
 const groupHostOf =
   ({ host = { command: [] } }: HostKind) =>
   (port: number): GroupHostConfig => ({
     ...("command" in host
-      ? { command: host.command, proxyPort: port - 31_100 + 25_200 }
+      ? { command: host.command, proxyPort: port + 1 }
       : host),
-    ...(CONSOLE && { console: CONSOLE, consolePort: port - 31_100 + 25_000 }),
+    ...(CONSOLE && { console: CONSOLE, consolePort: port + 2 }),
     port
   });
 
@@ -191,9 +192,12 @@ for (const host of KINDS) {
         let terrarium: Terrarium;
         let alice: Account;
         let club: Group;
+        /** The host's port. */
+        let port: number;
 
         beforeAll(async () => {
-          terrarium = await createTerrarium({ groupHost: groupHost(31_100) });
+          port = await freePorts();
+          terrarium = await createTerrarium({ groupHost: groupHost(port) });
           alice = await terrarium.createAccount({ name: "alice" });
           club = await terrarium.createGroup({
             name: "club",
@@ -284,7 +288,7 @@ for (const host of KINDS) {
         it.runIf(host.kind === "command")(
           "sends the host's requests through a proxy on the port it was given",
           async () => {
-            const socket = connect({ host: PROXY_ADDRESS, port: 25_200 });
+            const socket = connect({ host: PROXY_ADDRESS, port: port + 1 });
 
             try {
               const answer = await new Promise<string>((resolve, reject) => {
@@ -309,7 +313,9 @@ for (const host of KINDS) {
         it.runIf(host.kind === "worker")(
           "answers on this machine at the port it was given",
           async () => {
-            const health = await fetch("http://127.0.0.1:31100/xrpc/_health");
+            const health = await fetch(
+              `http://127.0.0.1:${String(port)}/xrpc/_health`
+            );
 
             expect(health.status).toBe(200);
           }
@@ -475,7 +481,9 @@ for (const host of KINDS) {
         };
 
         beforeAll(async () => {
-          terrarium = await createTerrarium({ groupHost: groupHost(31_110) });
+          terrarium = await createTerrarium({
+            groupHost: groupHost(await freePorts())
+          });
           alice = await terrarium.createAccount({ name: "alice" });
           bob = await terrarium.createAccount({ name: "bob" });
           carol = await terrarium.createAccount({ name: "carol" });
@@ -638,7 +646,9 @@ for (const host of KINDS) {
           let tokens: Tokens = {};
 
           beforeAll(async () => {
-            terrarium = await createTerrarium({ groupHost: groupHost(31_130) });
+            terrarium = await createTerrarium({
+              groupHost: groupHost(await freePorts())
+            });
             await terrarium.createAccount({ name: "alice" });
             await terrarium.createAccount({
               name: "lexicons",
@@ -850,7 +860,9 @@ for (const host of KINDS) {
           const clients: Partial<Record<EngineName, OAuthClient>> = {};
 
           beforeAll(async () => {
-            terrarium = await createTerrarium({ groupHost: groupHost(31_140) });
+            terrarium = await createTerrarium({
+              groupHost: groupHost(await freePorts())
+            });
             await terrarium.createAccount({ name: "alice" });
             club = await terrarium.createGroup({
               name: "club",
@@ -960,14 +972,8 @@ for (const host of KINDS) {
 
         beforeAll(async () => {
           server = await startServer({
-            port: 25_080,
-            ports: {
-              plc: 25_082,
-              jetstream: 25_084,
-              pds: 25_090,
-              proxy: 25_086
-            },
-            groupHost: groupHost(31_150)
+            ...(await sandboxPorts()),
+            groupHost: groupHost(await freePorts())
           });
         }, 180_000);
 
@@ -1025,9 +1031,10 @@ for (const host of KINDS) {
         });
 
         it("keeps its groups, at the host, in the PLC directory and on Jetstream alike, so the next group and the next write still work", async () => {
+          const port = await freePorts();
           const first = await createTerrarium({
             dir,
-            groupHost: groupHost(31_120)
+            groupHost: groupHost(port)
           });
           const club = await (async (): Promise<Group> => {
             try {
@@ -1045,7 +1052,7 @@ for (const host of KINDS) {
           })();
           const again = await createTerrarium({
             dir,
-            groupHost: groupHost(31_120)
+            groupHost: groupHost(port)
           });
 
           try {
@@ -1099,8 +1106,8 @@ for (const host of KINDS) {
         beforeAll(async () => {
           terrarium = await createTerrarium({
             groupHost: [
-              groupHost(31_160),
-              { ...groupHost(31_170), name: "guilds" }
+              groupHost(await freePorts()),
+              { ...groupHost(await freePorts()), name: "guilds" }
             ]
           });
           await terrarium.createAccount({ name: "alice" });
@@ -1251,13 +1258,13 @@ describe.skipIf(COMMAND === undefined || WORKER === undefined)(
             kind: "command",
             host: COMMAND && { command: COMMAND },
             skipped: ""
-          })(31_210),
+          })(await freePorts()),
           {
             ...groupHostOf({
               kind: "worker",
               host: WORKER && { worker: WORKER },
               skipped: ""
-            })(31_220),
+            })(await freePorts()),
             name: "guilds"
           }
         ]

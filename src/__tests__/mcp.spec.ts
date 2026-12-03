@@ -8,6 +8,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
+import { freePorts, sandboxPorts } from "./ports";
 
 /**
  * `terrarium mcp` is how a coding agent finds out why something failed in the sandbox, and drives it, without writing code or reading logs. What matters is what a model sees: tools it can tell apart and allow by their annotations, answers short enough to read whole, a refusal findable from a summary and explained by one event in full, a plain way forward when no sandbox is running, and never a secret, since tool output lands in transcripts. So every test here talks to the built CLI over stdio, as an agent's client launches it, against a real sandbox.
@@ -99,11 +100,7 @@ describe("terrarium mcp", () => {
     }
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-mcp-"));
-    server = await startServer({
-      dir,
-      port: 28_000,
-      ports: { plc: 28_010, jetstream: 28_020, pds: 28_100 }
-    });
+    server = await startServer({ dir, ...(await sandboxPorts()) });
     await server.terrarium.createAccount({ name: "alice" });
     bob = await server.terrarium.createAccount({ name: "bob" });
     client = await connect(server.url);
@@ -326,10 +323,12 @@ describe("terrarium mcp", () => {
 });
 
 describe("terrarium mcp without a sandbox", () => {
-  const nowhere = "http://127.0.0.1:28999";
+  /** A port nothing listens on. */
+  let nowhere: string;
   let client: Client;
 
   beforeAll(async () => {
+    nowhere = `http://127.0.0.1:${String(await freePorts())}`;
     client = await connect(nowhere);
   });
 

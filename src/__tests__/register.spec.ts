@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
+import { sandboxPorts } from "./ports";
 
 /**
  * An app's dev server is its own process, out of reach of anything a test sets up in its own. Preloaded with `@saeris/terrarium/register`, that process reaches a running sandbox at the network's own addresses, as code under Mock Service Worker does, without one line of its configuration changing.
@@ -174,10 +175,7 @@ describe("terrarium in another process", () => {
     }
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-register-"));
-    server = await startServer({
-      port: 25_800,
-      ports: { plc: 25_820, jetstream: 25_840, pds: 26_000 }
-    });
+    server = await startServer(await sandboxPorts());
     alice = await server.terrarium.createAccount({ name: "alice" });
     site = await server.terrarium.createAccount({
       name: "site",

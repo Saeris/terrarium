@@ -8,6 +8,7 @@ import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { REFERENCE_HOST } from "../engines/reference";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+import { sandboxPorts } from "./ports";
 
 /**
  * The reference PDS is what bsky.social runs, so an account on it behaves exactly as one there would, and two implementations of spaces can be tested against each other. It has to be a real member of the sandbox: its accounts resolve like any other, are seeded the same way, reach Jetstream, and it reaches everything else in the sandbox at the network's addresses, as it would on the network.
@@ -170,12 +171,14 @@ describe("an account on the reference PDS", () => {
 describe("the reference PDS's own port", () => {
   let terrarium: Terrarium;
   let carol: Account;
+  /** The first of the sandbox's PDS ports. */
+  let pds: number;
 
   beforeAll(async () => {
-    terrarium = await createTerrarium({
-      listen: true,
-      ports: { plc: 26_310, jetstream: 26_320, pds: 26_400 }
-    });
+    const { ports } = await sandboxPorts();
+
+    ({ pds } = ports);
+    terrarium = await createTerrarium({ listen: true, ports });
     carol = await terrarium.createAccount({
       name: "carol",
       engine: "reference"
@@ -216,8 +219,8 @@ describe("the reference PDS's own port", () => {
     const dave = await terrarium.createAccount({ name: "dave" });
 
     expect([carol.local, dave.local]).toEqual([
-      "http://127.0.0.1:26400",
-      "http://127.0.0.1:26401"
+      `http://127.0.0.1:${String(pds)}`,
+      `http://127.0.0.1:${String(pds + 1)}`
     ]);
   }, 60_000);
 });

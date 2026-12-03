@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startServer, type Server } from "../server";
+import { sandboxPorts } from "./ports";
 
 /**
  * A failing test should arrive with its own evidence: whoever reads the failure, often an agent paying for every line, shouldn't have to know the event log exists, query it, and work out which events were that test's. So each failing test's report must carry what went wrong in the sandbox during that test and not the test before it, a passing test must add nothing, tests that overlapped must say their events can't be told apart rather than pass each other's off as their own, and nothing secret may be printed. Only a real Vitest run shows what its reporters print, so the fixture suite runs in one of its own.
@@ -190,10 +191,7 @@ describe("a failing Vitest test's evidence", () => {
         );
       }
 
-      server = await startServer({
-        port: 27_900,
-        ports: { plc: 27_910, jetstream: 27_920, pds: 27_950, proxy: 27_906 }
-      });
+      server = await startServer(await sandboxPorts());
       // As `terrarium run "vp test"` runs a suite: preloaded, and told where the sandbox is.
       run = await runFixture(secret, {
         TERRARIUM_URL: server.url,

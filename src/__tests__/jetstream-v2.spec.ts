@@ -14,6 +14,7 @@ import {
   type SocketLike,
   type Terrarium
 } from "../terrarium";
+import { sandboxPorts } from "./ports";
 
 /**
  * Bluesky's Jetstream has a second stream, `network.bsky.jetstream.subscribeEvents`, which `@bsky/jetstream` reads. An app moving to it has to find the sandbox speaking it as Bluesky's does: the lexicon's frames, a `seq` to resume from inclusively, its filters, and its refusals, which are what tell a client its cursor is too old or its query is v1's. Every way into the sandbox has to carry it, as each carries `/subscribe`.
@@ -459,10 +460,7 @@ describe("jetstream's v2 stream", () => {
   });
 
   it("is at Bluesky's address for a process pointed at a running sandbox, refusals and all", async () => {
-    const server = await startServer({
-      port: 27_700,
-      ports: { plc: 27_710, jetstream: 27_720, pds: 27_800 }
-    });
+    const server = await startServer(await sandboxPorts());
     const interception = await intercept({
       control: server.url,
       unowned: "network"
