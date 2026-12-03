@@ -1,5 +1,0 @@
----
-"@saeris/terrarium": minor
----
-
-The sandbox's PLC directory takes and refuses operations as `plc.directory` does today, and answers its reads the same way, checked against plc.directory's own rules (`@did-plc/lib` 1.0.0) by sending both the same operations. It now refuses a legacy `create` operation, a field it doesn't know, and an update whose `If-Match` isn't the DID's latest (412), which `@did-plc/lib`'s client sends; and it takes an update that leaves no rotation keys, or repeats one, which a higher-priority key can still undo within 72 hours. Two updates racing on one DID no longer lose one: the second is refused (409). A DID that isn't a well-formed `did:plc` is a 400, a tombstoned one's document is "not available", the document is `application/did+ld+json` with an `ETag` and names the context of each kind of key it holds (an `#atproto_kem` key's too), and refusals give plc.directory's reasons. `/export` pages through every operation, after a time or a `seq`, so the group host's console can find people by handle.
