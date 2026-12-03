@@ -266,35 +266,40 @@ describe("publishing lexicons from the command line", () => {
     await rm(dir, { recursive: true, force: true });
   }, PROCESS_HOOK_MS);
 
-  it("publishes every lexicon in a directory, through the control API", async () => {
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      CLI,
-      "lexicons",
-      "rooms",
-      dir,
-      "--url",
-      server.url
-    ]);
-    const rooms = server.terrarium.account("rooms");
+  it(
+    "publishes every lexicon in a directory, through the control API",
+    async () => {
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        CLI,
+        "lexicons",
+        "rooms",
+        dir,
+        "--url",
+        server.url
+      ]);
+      const rooms = server.terrarium.account("rooms");
 
-    expect(JSON.parse(stdout)).toEqual([
-      {
-        uri: `at://${rooms?.did ?? ""}/com.atproto.lexicon.schema/${ROOM}`,
-        cid: expect.any(String)
-      }
-    ]);
-    await expect(
-      (
-        await server.terrarium.fetch(
-          new Request(
-            "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT"
+      expect(JSON.parse(stdout)).toEqual([
+        {
+          uri: `at://${rooms?.did ?? ""}/com.atproto.lexicon.schema/${ROOM}`,
+          cid: expect.any(String)
+        }
+      ]);
+      await expect(
+        (
+          await server.terrarium.fetch(
+            new Request(
+              "https://mozilla.cloudflare-dns.com/dns-query?name=_lexicon.test.terrarium.dev&type=TXT"
+            )
           )
-        )
-      ).json()
-    ).resolves.toMatchObject({
-      Answer: [{ data: `"did=${rooms?.did ?? ""}"` }]
-    });
-  });
+        ).json()
+      ).resolves.toMatchObject({
+        Answer: [{ data: `"did=${rooms?.did ?? ""}"` }]
+      });
+      // It runs the CLI, a process of its own: up to six seconds to start with two suites running, past a test's default five.
+    },
+    PROCESS_HOOK_MS
+  );
 
   it("refuses what isn't a lexicon, saying why", async () => {
     const refused = await fetch(`${server.url}/accounts/rooms/lexicons`, {
