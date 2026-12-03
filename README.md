@@ -572,6 +572,7 @@ yarn bumpy add       # create a bump file for your PR
 
 - [Cirrus](https://github.com/ascorbic/cirrus) by Matt Kane, the PDS every account runs on.
 - [atcute](https://github.com/mary-ext/atcute) by Mary, for `did:plc` operations and keys.
+- [did-method-plc](https://github.com/did-method-plc/did-method-plc), `plc.directory`'s own code: the sandbox's directory is checked against its rules, and holds operations to its server's limits, ported from it.
 - [Atmosphere in a Box](https://tangled.org/kandake.africa/atmosphereinabox/), whose lessons about running the Atmosphere locally shaped this one.
 - [tinbase](https://github.com/tinbase/tinbase), for the shape: one process, real implementations, an in-process mode for tests.
 

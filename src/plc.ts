@@ -90,7 +90,7 @@ const isIncoming = (body: unknown): body is v.InferOutput<typeof incoming> =>
     (!Array.isArray(body.verificationMethods) &&
       !Array.isArray(body.services)));
 
-/** The rest of what plc.directory's server holds an operation to before its rules see it (its `constraints.ts`), in its words, typos and all. */
+/** The rest of what plc.directory's server holds an operation to before its rules see it, in its words, typos and all: ported from `packages/server/src/constraints.ts` of did-method-plc (github.com/did-method-plc/did-method-plc, MIT or Apache-2.0) at commit 9137bfe. */
 const unfit = (op: OperationOrTombstone): string | undefined => {
   if (op.type === "plc_tombstone") {
     return undefined;
