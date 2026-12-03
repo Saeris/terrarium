@@ -1,5 +1,5 @@
 /* oxlint-disable eslint/no-undef, import/no-default-export, import/no-anonymous-default-export -- a Worker's globals (fetch, URL, Response, WebSocketPair), which this linter's environment doesn't declare, and its handler, which is its module's default export */
-// A Worker that stands where a group host would and says what it was given: the address it was asked at, its settings, variables and secret, a count its Durable Object keeps, a DID document from its PLC directory, and what the network answered it. And as much of a host's joining and admitting as `admit` needs, for groups it makes up from their DIDs. Given the `Firehose` Durable Object, the frames a test has it send on its firehose, as a group moving between hosts would have it send them.
+// A Worker that stands where a group host would and says what it was given: the address it was asked at, its settings, variables and secret, a count its Durable Object keeps, a DID document from its PLC directory, and what the network answered it. And as much of a host's joining and admitting as `admit` needs, for groups it makes up from their DIDs. Given the `Firehose` Durable Object, as much of a group moving between hosts as the sandbox sees: groups a test hands it to hold, their handles, their blobs, and the frames a test has it send on its firehose.
 
 /** Each group's members' roles and its waiting requests, by `<group> <member>`. */
 const memberships = new Map();
@@ -44,6 +44,9 @@ const writeMembership = (group, { $type, rkey, value }) => {
 
   return undefined;
 };
+
+/** The groups it holds, by handle, as a test hands them to it: the DIDs are made, and moved, by the test, with operations it signs. */
+const held = new Map();
 
 /** Its firehose, given this Durable Object: every socket open on it, sent whatever frame a test asks it to send, as the host would send it. */
 export class Firehose {
@@ -134,6 +137,45 @@ export default {
 
     if (path === "/.well-known/oauth-protected-resource") {
       return Response.json({ resource: env.PUBLIC_URL });
+    }
+
+    // A group to hold under a handle, or with no DID, to let go of.
+    if (path === "/hold") {
+      const { handle, did } = await request.json();
+
+      if (did) {
+        held.set(handle, did);
+      } else {
+        held.delete(handle);
+      }
+
+      return new Response(null, { status: 204 });
+    }
+
+    if (path === "/org.atgrp.internal.createGroup") {
+      const { handle } = await request.json();
+      const did = held.get(handle);
+
+      return did
+        ? Response.json({
+            did,
+            members: `at:space/${did}/org.atgrp.members/self`
+          })
+        : refuse("InvalidRequest", `no group is held at ${handle}`);
+    }
+
+    // A handle it holds, asked at the handle's own address.
+    if (path === "/.well-known/atproto-did") {
+      const did = held.get(url.hostname);
+
+      return did
+        ? new Response(did, { headers: { "content-type": "text/plain" } })
+        : new Response("Not found", { status: 404 });
+    }
+
+    // A blob, which says which host it came from.
+    if (path === "/com.atproto.sync.getBlob") {
+      return new Response(`${env.PUBLIC_URL} ${url.searchParams.get("cid")}`);
     }
 
     if (path === "/org.atgrp.requestJoin") {
