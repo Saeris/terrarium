@@ -32,10 +32,13 @@ if (process.platform === "win32") {
 
       return {
         ...loaded,
-        source: source.replace(
-          "import path from 'node:path';",
-          `import path from '${WINDOWS_PATH}';`
-        )
+        source: source
+          .replace(
+            "import path from 'node:path';",
+            `import path from '${WINDOWS_PATH}';`
+          )
+          // At the spaces beta (0.6.1, not the alpha) the actor store fsyncs the directory an account's new #atproto_kem key file lands in, so the entry survives a crash, and Windows refuses to fsync a directory (EPERM), which fails createAccount. A sandbox's state needn't survive a power cut, so it's left out; the key file itself is still synced.
+          .replace("await dirHandle.sync();", "")
       };
     }
   });
@@ -44,7 +47,7 @@ if (process.platform === "win32") {
 const { PDS, envToCfg, envToSecrets, readEnv } =
   await import("@atproto/pds").catch((error: unknown) => {
     throw new Error(
-      `The reference PDS isn't installed: add @atproto/pds at the spaces alpha Terrarium supports (${String(error)}).`,
+      `The reference PDS isn't installed: add @atproto/pds at the spaces beta Terrarium supports, ^0.6.1 (${String(error)}).`,
       { cause: error }
     );
   });

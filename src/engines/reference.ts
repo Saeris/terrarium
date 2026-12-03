@@ -15,7 +15,7 @@ import { outputLines, type Reporter } from "../events";
 /**
  * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs.
  *
- * It runs on Node with SQLite, in a process of its own preloaded with `@saeris/terrarium/register`: that keeps its requests, and the interception that catches them, out of the process the sandbox is in. Optional: install `@atproto/pds` at the spaces alpha to use it.
+ * It runs on Node with SQLite, in a process of its own preloaded with `@saeris/terrarium/register`: that keeps its requests, and the interception that catches them, out of the process the sandbox is in. Optional: install `@atproto/pds` (`^0.6.1`, the spaces beta) to use it.
  */
 
 /** Where every account on the reference PDS lives. */
@@ -24,8 +24,8 @@ export const REFERENCE_HOST = "reference.terrarium.test";
 /** The domain its accounts' handles are under, as bsky.social's are under `.bsky.social`: it answers for these itself, and looks every other handle up as anyone would. */
 export const REFERENCE_HANDLE_DOMAIN = "reference.test";
 
-/** The alpha of `@atproto/pds` this engine is written against, the same spaces alpha as Cirrus 0.20's. */
-export const REFERENCE_VERSION = "0.0.0-spaces-alpha-20261124235736";
+/** The release of `@atproto/pds` this engine is written against, at the same spaces beta (`@atproto/space` 0.1.0) as Cirrus 0.20.2's. */
+export const REFERENCE_VERSION = "0.6.1";
 
 const find = (name: string): string => {
   const found = [`../../dist/${name}`, `./${name}`, `../${name}`]
