@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
 import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * An app's dev server is its own process, out of reach of anything a test sets up in its own. Preloaded with `@saeris/terrarium/register`, that process reaches a running sandbox at the network's own addresses, as code under Mock Service Worker does, without one line of its configuration changing.
@@ -197,12 +198,12 @@ describe("terrarium in another process", () => {
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
     await writeFile(join(dir, "dns.mjs"), DNS);
     await writeFile(join(dir, "metadata.mjs"), METADATA);
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await server.close();
     await rm(dir, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("reads the sandbox and follows its Jetstream from an unmodified app", async () => {
     const child = spawn(

@@ -14,6 +14,7 @@ import {
 } from "../events";
 import { outbound } from "../miniflare";
 import { createTerrarium, type Terrarium } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * The event log is how a person or an agent finds out why something in the sandbox went wrong, from one place, in few lines. A refusal between two services that the service in the middle swallowed has to be findable with one query and show its cause; nothing secret may ever land in it, since it's read by agents and pasted into issues; and reading it must never change what the services see, or it hides the very thing it's for.
@@ -512,7 +513,7 @@ describe("the event log of a sandbox with hosts", () => {
 
   afterAll(async () => {
     await terrarium?.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   // What a component printed, and when it started, were each somewhere else, or nowhere: in the log, each says which component it was.
   it("records each component starting, and what it prints, tagged with it", async () => {

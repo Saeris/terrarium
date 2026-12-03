@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { REFERENCE_HOST } from "../engines/reference";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * The reference PDS is what bsky.social runs, so an account on it behaves exactly as one there would, and two implementations of spaces can be tested against each other. It has to be a real member of the sandbox: its accounts resolve like any other, are seeded the same way, reach Jetstream, and it reaches everything else in the sandbox at the network's addresses, as it would on the network.
@@ -47,7 +48,7 @@ describe("an account on the reference PDS", () => {
 
   afterAll(async () => {
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("is a did:plc on the reference PDS's host, which it shares, as bsky.social's accounts share theirs", async () => {
     const carol = await terrarium.createAccount({
@@ -187,7 +188,7 @@ describe("the reference PDS's own port", () => {
 
   afterAll(async () => {
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("is on the sandbox's host, and no other address this machine has", async () => {
     const { port } = new URL(carol.local ?? "");

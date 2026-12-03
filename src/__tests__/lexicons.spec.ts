@@ -23,6 +23,7 @@ import {
   type Terrarium
 } from "../terrarium";
 import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * A space type is declared in a lexicon its domain publishes, and a PDS looks the declaration up when an app asks for that type: for the title its consent screen shows, and for the collections it grants a scope that names none. The reference PDS won't grant a scope naming a type at all without it. So an app built on spaces can only ask for its real scopes in the sandbox if the sandbox publishes its lexicons as the network does: a `_lexicon` TXT record naming a DID, and the lexicon in that DID's repo.
@@ -112,7 +113,7 @@ describe("lexicons published in the sandbox", () => {
   afterAll(async () => {
     await browser.close();
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("publishes a lexicon typed by a library's interface, with no cast", async () => {
     const hall: LibraryLexicon = {
@@ -258,12 +259,12 @@ describe("publishing lexicons from the command line", () => {
     );
     // Not a lexicon, and not read as one.
     await writeFile(join(dir, "README.md"), "# Lexicons");
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await server.close();
     await rm(dir, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("publishes every lexicon in a directory, through the control API", async () => {
     const { stdout } = await promisify(execFile)(process.execPath, [

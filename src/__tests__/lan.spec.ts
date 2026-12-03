@@ -21,6 +21,7 @@ import { chromeFlags } from "../browser";
 import { startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
 import { sandboxPorts, type SandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * A hackathon on a LAN: one machine runs the sandbox, and everyone else develops against it from their own laptops. Their browsers reach PDS sign-in pages through the sandbox's proxy, trusting only the authority Terrarium made; their apps' dev servers reach the sandbox by its LAN address; and their apps, running on their own laptops, are put inside the sandbox so every PDS can reach them, as OAuth sign-ins, managing apps and syncers need.
@@ -206,7 +207,7 @@ describe.skipIf(lanAddress === undefined)("the sandbox on a LAN", () => {
     });
     await server.close();
     await rm(dir, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("lets a browser reach an account's PDS through its proxy, trusting only the authority it made", async () => {
     const described = await viaProxy(

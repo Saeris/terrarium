@@ -8,6 +8,7 @@ import {
   type CirrusEngine
 } from "../engines/cirrus";
 import { newKemKey, newKey } from "../keys";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Cirrus is the PDS businesses run on in production, so Terrarium runs the same code rather than an imitation. These check the three things everything else builds on: it answers XRPC, it streams its firehose, and an account survives a restart with the same identity.
@@ -81,14 +82,14 @@ describe("cirrus inside Terrarium", () => {
         `Cirrus answered ${String(warmed.status)} as it started.`
       );
     }
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     // What Cirrus tried to reach, all of it caught by the outbound handler: worth reading while the box is young.
     console.info("Cirrus outbound requests:", outbound);
     await pds.dispose();
     await rm(persist, { recursive: true, force: true });
-  });
+  }, PROCESS_HOOK_MS);
 
   it("writes and reads records over XRPC, as the account", async () => {
     const { uri } = await write("hello from the terrarium");

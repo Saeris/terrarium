@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { run } from "../run";
 import { startServer, type Server } from "../server";
 import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * `terrarium run` is how an app's dev server or test runner gets the sandbox without a second shell: the command is told where the sandbox is and preloaded to reach it at the network's own addresses. A sandbox started for the command must not outlive it, and one already running must not be taken down by it.
@@ -97,11 +98,11 @@ describe("terrarium run", () => {
       await server.terrarium.seed("alice", [
         { collection: NOTE, record: { text: "already here" } }
       ]);
-    }, 60_000);
+    }, PROCESS_HOOK_MS);
 
     afterAll(async () => {
       await server.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("uses it, and leaves it running for whatever else uses it", async () => {
       const out = join(dir, "running.json");

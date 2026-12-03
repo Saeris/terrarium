@@ -12,6 +12,7 @@ import {
   type EngineName,
   type Terrarium
 } from "../index";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * What a hackathon team builds on: a space hosted on one PDS, with members whose own PDSes are other implementations. A member writes to it from their PDS, the host learns of the write, and an app syncing the space reads it from the member's PDS with the credential the host issued. Each PDS passing the conformance suite on its own doesn't show the two talk to each other; this does, both ways round.
@@ -116,7 +117,7 @@ describe.each<[EngineName, EngineName]>([
 
   afterAll(async () => {
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("takes a member's write from their own PDS, which a syncer reads there with the host's credential", async () => {
     const created = await call(owner, "com.atproto.space.createSpace", {

@@ -15,6 +15,7 @@ import { launchOptions, route, signIn } from "../playwright";
 import { startServer, type Server } from "../server";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Most of what an ATProto app does happens in a browser: it resolves identities, reads PDSes, sends people to their PDS to sign in, and follows Jetstream, all at real addresses. Behind `route`, a Playwright page does all of that against the sandbox without being told, and can navigate to an account's PDS as an OAuth redirect would.
@@ -125,12 +126,12 @@ describe("terrarium inside a Playwright browser", () => {
     browser = await chromium.launch();
     context = await browser.newContext();
     await route(context, terrarium);
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await browser.close();
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("follows a redirect from an app to a PDS, as a sign-in does, keeping the app's cookie", async () => {
     terrarium.mount("app.example.internal", async (request) =>
@@ -607,12 +608,12 @@ describe("terrarium inside a Playwright browser", () => {
           server.terrarium
         );
         remote = await chromium.launch(await launchOptions(server.url));
-      }, 60_000);
+      }, PROCESS_HOOK_MS);
 
       afterAll(async () => {
         await remote.close();
         await server.close();
-      });
+      }, PROCESS_HOOK_MS);
 
       it("signs an account in through a browser launched on its proxy, as the control API gives the account", async () => {
         const carol = (await (

@@ -9,6 +9,7 @@ import {
   type SocketLike,
   type Terrarium
 } from "../terrarium";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Apps follow changes through Jetstream, so the sandbox's has to say what Bluesky's says: the same events, filtered the same way, resumable from a cursor. And it has to be able to misbehave on purpose, because a relay that falls behind or stops carrying an account is what broke Taproom's boards in production.
@@ -77,11 +78,11 @@ describe("the sandbox's Jetstream", () => {
     terrarium = await createTerrarium();
     alice = await terrarium.createAccount({ name: "alice" });
     bob = await terrarium.createAccount({ name: "bob" });
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await terrarium.dispose();
-  });
+  }, PROCESS_HOOK_MS);
 
   it("delivers a write as Jetstream's commit event, record and all", async () => {
     const socket = await subscribe(`wantedDids=${alice.did}`);

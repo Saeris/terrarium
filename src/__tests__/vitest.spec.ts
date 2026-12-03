@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startServer, type Server } from "../server";
 import { sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * A failing test should arrive with its own evidence: whoever reads the failure, often an agent paying for every line, shouldn't have to know the event log exists, query it, and work out which events were that test's. So each failing test's report must carry what went wrong in the sandbox during that test and not the test before it, a passing test must add nothing, tests that overlapped must say their events can't be told apart rather than pass each other's off as their own, and nothing secret may be printed. Only a real Vitest run shows what its reporters print, so the fixture suite runs in one of its own.
@@ -201,7 +202,7 @@ describe("a failing Vitest test's evidence", () => {
 
     afterAll(async () => {
       await server?.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("shows the refusal from the failing test's own window, and says the sandbox may hold other processes' events too", () => {
       const evidence =

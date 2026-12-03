@@ -8,6 +8,7 @@ import { isRunning, startServer, type Server } from "../server";
 import type { Account } from "../terrarium";
 import { terrarium } from "../vite";
 import { freePorts, sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * The Vite plugin is where an app says what sandbox it needs. `vite dev` must bring it up with the accounts and records named, reachable from the dev server's own process at the network's addresses, as the app's server code will look for them. The records are written every time, so the config stays what's there. A restart (an edited config) must not take the sandbox down under the new server, a sandbox someone else started must outlive the dev server, and Vitest's own server is left alone, since tests make their own sandboxes. The CLI reads the same options from the config file.
@@ -102,11 +103,11 @@ describe("the Vite plugin", () => {
           }
         }
       });
-    }, 60_000);
+    }, PROCESS_HOOK_MS);
 
     afterAll(async () => {
       await server.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("brings the sandbox up with the config's accounts and records, at the addresses the dev server's code looks them up by", async () => {
       const venue = await accountAt(url, "venue");
@@ -173,11 +174,11 @@ describe("the Vite plugin", () => {
 
       ({ port } = ports);
       running = await startServer(ports);
-    }, 60_000);
+    }, PROCESS_HOOK_MS);
 
     afterAll(async () => {
       await running.close();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("gives it the config's accounts, and leaves it running for whatever else uses it", async () => {
       const server = await develop(root, {
@@ -264,11 +265,11 @@ describe("the config's accounts", () => {
     server = await startServer(await sandboxPorts());
     // Made here, not by the tests' first `provision`: starting her PDS can take seconds on a loaded machine, and isn't what they check.
     await server.terrarium.createAccount({ name: "alice" });
-  }, 60_000);
+  }, PROCESS_HOOK_MS);
 
   afterAll(async () => {
     await server.close();
-  });
+  }, PROCESS_HOOK_MS);
 
   const notes = async (): Promise<string[]> => {
     const alice = server.terrarium.account("alice");

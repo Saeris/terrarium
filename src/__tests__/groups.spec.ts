@@ -27,6 +27,7 @@ import {
 } from "../terrarium";
 import type { GroupHostWorker } from "../engines/group-host-worker";
 import { freePorts, sandboxPorts } from "./ports";
+import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
  * Atmosphere Groups: a group is an account of its own on a group host, which is its PDS, the authority for its spaces, and its OAuth server. An app built against the sandbox has to find a group as it would on the network (its handle, its DID document naming the host, its declaration), see people join it, and sign in as it. Every test here runs against each kind of host Terrarium starts, as written against the host's network API alone, and only where one is given: a command, such as Bluesky's reference host, a Rust server the caller builds (README, "Atmosphere Groups"), and a Worker, from its built bundle and bindings. The console is the reference's, for either:
@@ -208,7 +209,7 @@ for (const host of KINDS) {
 
         afterAll(async () => {
           await terrarium?.dispose();
-        });
+        }, PROCESS_HOOK_MS);
 
         it("resolves its handle to its DID, by the handle's own host and by DNS, as any resolver asks", async () => {
           const wellKnown = await terrarium.fetch(
@@ -491,7 +492,7 @@ for (const host of KINDS) {
 
         afterAll(async () => {
           await terrarium?.dispose();
-        });
+        }, PROCESS_HOOK_MS);
 
         it("lets someone in at once under an open policy, so an app can show them as a member straight away", async () => {
           const open = await terrarium.createGroup({
@@ -681,7 +682,7 @@ for (const host of KINDS) {
           afterAll(async () => {
             await browser?.close();
             await terrarium?.dispose();
-          });
+          }, PROCESS_HOOK_MS);
 
           /** `member` signs an app (this suite's, unless another is given) in as the club, in a browser of their own: the app's session as the club. */
           const signInAsClub = async (
@@ -891,7 +892,7 @@ for (const host of KINDS) {
           afterAll(async () => {
             await browser?.close();
             await terrarium?.dispose();
-          });
+          }, PROCESS_HOOK_MS);
 
           it.each(["cirrus", "reference"] as const)(
             "takes the groups permission set on %s, asks to join through the member's PDS, and writes their confirmation into the group's members space",
@@ -979,7 +980,7 @@ for (const host of KINDS) {
 
         afterAll(async () => {
           await server?.close();
-        });
+        }, PROCESS_HOOK_MS);
 
         it("makes a config's groups once, with their members, and leaves them be when the dev server starts again", async () => {
           const accounts = { alice: {}, bob: {} };
@@ -1127,7 +1128,7 @@ for (const host of KINDS) {
 
         afterAll(async () => {
           await terrarium?.dispose();
-        });
+        }, PROCESS_HOOK_MS);
 
         // An app finds a group's host from its DID document, and its handle from that host: a group made on one but named for the other would be found nowhere.
         it("makes each group on the host it's asked for, under that host's domain, with a DID document naming that host", async () => {
@@ -1275,7 +1276,7 @@ describe.skipIf(COMMAND === undefined || WORKER === undefined)(
 
     afterAll(async () => {
       await terrarium?.dispose();
-    });
+    }, PROCESS_HOOK_MS);
 
     it("makes a group on each, and lets a member into both", async () => {
       const groups = [
