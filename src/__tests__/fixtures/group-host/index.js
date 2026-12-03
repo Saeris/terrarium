@@ -1,5 +1,5 @@
 /* oxlint-disable eslint/no-undef, import/no-default-export, import/no-anonymous-default-export -- a Worker's globals (fetch, URL, Response, WebSocketPair), which this linter's environment doesn't declare, and its handler, which is its module's default export */
-// A Worker that stands where a group host would and says what it was given: the address it was asked at, its settings and its secret, a count its Durable Object keeps, a DID document from its PLC directory, and what the network answered it. And as much of a host's joining and admitting as `admit` needs, for groups it makes up from their DIDs.
+// A Worker that stands where a group host would and says what it was given: the address it was asked at, its settings, variables and secret, a count its Durable Object keeps, a DID document from its PLC directory, and what the network answered it. And as much of a host's joining and admitting as `admit` needs, for groups it makes up from their DIDs.
 
 /** Each group's members' roles and its waiting requests, by `<group> <member>`. */
 const memberships = new Map();
@@ -82,6 +82,11 @@ export default {
       await env.FILES.put("kept", "a file");
 
       return new Response(await (await env.FILES.get("kept")).text());
+    }
+
+    // Any one of its variables, by name.
+    if (path === "/var") {
+      return Response.json(env[url.searchParams.get("name")] ?? null);
     }
 
     // A DID document, from the PLC directory it was told of.

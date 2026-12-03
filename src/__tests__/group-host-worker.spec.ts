@@ -112,6 +112,54 @@ describe("a group host that's a Worker", () => {
 });
 
 /**
+ * A host's own settings, such as who may found groups or who runs it, are its deployment's to give, and what it does under them is what a test of it checks. Where it is and what it reaches stay Terrarium's: changed, it would name itself and its groups where the sandbox doesn't send anyone.
+ */
+describe("a group host that's a Worker, given variables of its own", () => {
+  let terrarium: Terrarium;
+
+  const variable = async (name: string): Promise<unknown> =>
+    JSON.parse(
+      await ask(terrarium, `https://groups.terrarium.test/var?name=${name}`)
+    );
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  });
+
+  it("has them, over the sandbox's choices for it", async () => {
+    terrarium = await createTerrarium({
+      groupHost: {
+        worker: {
+          ...worker,
+          vars: { GROUP_FOUNDERS: "did:plc:founder", OPERATORS: "did:plc:op" }
+        }
+      }
+    });
+
+    await expect(variable("GROUP_FOUNDERS")).resolves.toBe("did:plc:founder");
+    await expect(variable("OPERATORS")).resolves.toBe("did:plc:op");
+    // Terrarium's other settings are still there.
+    await expect(variable("PUBLIC_URL")).resolves.toBe(
+      "https://groups.terrarium.test"
+    );
+  }, 120_000);
+
+  it.each([
+    { name: "PUBLIC_URL", what: "where Terrarium puts it" },
+    { name: "PLC_URL", what: "the PLC directory it reaches" },
+    { name: "KEY", what: "one of its secrets" }
+  ])("won't start with one naming $what", async ({ name }) => {
+    await expect(
+      createTerrarium({
+        groupHost: {
+          worker: { ...worker, vars: { [name]: "https://elsewhere.example" } }
+        }
+      })
+    ).rejects.toThrow(`A Worker group host's \`vars\` can't set ${name}`);
+  });
+});
+
+/**
  * `admit` approves someone waiting by making their membership, and changes a member's roles by updating it, and the host refuses whichever is wrong. In an open group, asking to join is being let in, so a member given roles as a group is made is a member already. Atmosphere Groups names no error for a membership made over one that's there: Bluesky's reference host answers its own `JoinRequestNotFound`, and another host the error any repo gives. Telling the two apart by a refusal works on one host alone.
  */
 describe("admitting someone on a group host", () => {

@@ -224,6 +224,14 @@ const settings = ({
   ACTOR_SEARCH: "plc"
 });
 
+/** The settings that say where Terrarium puts the host and what it reaches, which a Worker's own `vars` can't change: changed, the host would name itself, its groups' handles or its console where the sandbox doesn't answer, or keep its groups' DIDs in another PLC directory. The others are choices for a sandbox, which they can. */
+const ADDRESSES: ReadonlySet<string> = new Set([
+  "PUBLIC_URL",
+  "PLC_URL",
+  "HANDLE_DOMAIN",
+  "CONSOLE_URL"
+]);
+
 /** A host that's a process: started with Terrarium's settings in its environment and a proxy of its own into the sandbox, and stopped by closing its input. */
 const startCommandHost = async (
   terrarium: Terrarium,
@@ -361,6 +369,16 @@ export const startGroupHost = async (
 
   const names = groupHostNames(name);
   const vars = settings(names);
+  const taken = Object.keys(worker?.vars ?? {}).filter(
+    (key) => ADDRESSES.has(key) || (worker?.secrets ?? []).includes(key)
+  );
+
+  if (taken.length > 0) {
+    throw new Error(
+      `A Worker group host's \`vars\` can't set ${taken.join(", ")}: Terrarium sets where the host is and what it reaches, and makes its secrets.`
+    );
+  }
+
   const host =
     worker === undefined
       ? await startCommandHost(terrarium, command ?? [], vars, {
