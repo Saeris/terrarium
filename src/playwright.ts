@@ -363,8 +363,21 @@ export const launchOptions = async (
   return { args: chromeFlags(proxy, spki) };
 };
 
+/** The box a PDS's consent page makes a person tick before it grants the broadest permissions, since the spaces beta: on Cirrus, any `space:` scope with `authority=*`, and `identity:*`; on the reference PDS, `space:*?authority=*`. Both word it "I understand this app can …". */
+const ACKNOWLEDGEMENT = /^I understand this app can/u;
+
+/** Tick each acknowledgement the page asks for, as the person approving the app would. */
+const acknowledge = async (page: Page): Promise<void> => {
+  for (const box of await page
+    .getByRole("checkbox", { name: ACKNOWLEDGEMENT })
+    .all()) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one page, one box after another, as a person ticks them.
+    await box.check();
+  }
+};
+
 /**
- * Sign an account in on its PDS's own page, as a person would, once the app under test has sent the page there: on Cirrus, the password, then Allow; on the reference PDS, the password and Sign in, then Authorize. Resolves when the PDS has sent the page back to the app. The account is as the sandbox gives it, in this process or from its control API's `GET /accounts/:name`. When the PDS won't let it through, it throws with what the page says, rather than leaving a test to time out on a page that never moves.
+ * Sign an account in on its PDS's own page, as a person would, once the app under test has sent the page there: on Cirrus, the password, then Allow; on the reference PDS, the password and Sign in, then Authorize. Where the page makes the person acknowledge a broad grant first, it ticks that too: it approves whatever the app asks, so a test that means to check the warning reads the page before calling this. Resolves when the PDS has sent the page back to the app. The account is as the sandbox gives it, in this process or from its control API's `GET /accounts/:name`. When the PDS won't let it through, it throws with what the page says, rather than leaving a test to time out on a page that never moves.
  *
  *     await page.getByRole("button", { name: "Sign in" }).click();
  *     await signIn(page, alice);
@@ -443,6 +456,7 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
       }
     }
 
+    await acknowledge(page);
     await authorize.click();
 
     if ((await next(alert)) !== undefined) {
@@ -465,6 +479,7 @@ export const signIn = async (page: Page, account: Account): Promise<void> => {
   }
 
   await page.getByPlaceholder("Password").fill(account.password);
+  await acknowledge(page);
 
   await allow.click();
 
