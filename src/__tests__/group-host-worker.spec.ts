@@ -391,6 +391,123 @@ describe("several group hosts in one sandbox", () => {
   }, 120_000);
 });
 
+/**
+ * A deployment's proxy sends a group host the reference host's paths (`/xrpc/`, `/oauth/`, `/.well-known/`, `/img/`) and its console everything else at the host's address. A host with routes of its own beyond those has its deployment's proxy send them to it too, and says which in `paths`: sent to the console instead, an app could neither use such a route nor learn that a host lacks it, since the host's own 404 never arrived either. Two hosts, a Worker and a command, each with a console and a list of its own.
+ */
+describe("a group host's own paths, beside its console", () => {
+  const groupHost: GroupHostConfig[] = [
+    { worker, console: PROCESS, paths: ["/experimental/"] },
+    { name: "guilds", command: PROCESS, console: PROCESS, paths: ["/admin"] }
+  ];
+  let terrarium: Terrarium;
+
+  /** What a request at `url` gets: the host's own answer, or a redirect to the console. */
+  const asked = async (
+    url: string
+  ): Promise<{ status: number; location: string | null; body: string }> => {
+    const response = await terrarium.fetch(new Request(url));
+
+    return {
+      status: response.status,
+      location: response.headers.get("location"),
+      body: await response.text()
+    };
+  };
+
+  beforeAll(async () => {
+    terrarium = await createTerrarium({ groupHost });
+  }, 120_000);
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+  }, PROCESS_HOOK_MS);
+
+  it("sends a path under one of its prefixes to the host, which answers it, or says it has no such route", async () => {
+    await expect(
+      asked(
+        "https://groups.terrarium.test/experimental/inboxes?group=did:example:club"
+      )
+    ).resolves.toEqual({
+      status: 200,
+      location: null,
+      body: JSON.stringify({ inboxes: "did:example:club" })
+    });
+    await expect(
+      asked("https://groups.terrarium.test/experimental/outboxes")
+    ).resolves.toEqual({ status: 404, location: null, body: "Not found" });
+  });
+
+  // A prefix given without its last slash is the same prefix: a host that's a command is sent it as a Worker is.
+  it("does the same for a host that's a command", async () => {
+    const { status, body } = await asked(
+      "https://guilds.terrarium.test/admin/stats"
+    );
+
+    expect(status).toBe(200);
+    expect(JSON.parse(body)).toMatchObject({
+      host: "guilds.terrarium.test",
+      publicUrl: "https://guilds.terrarium.test"
+    });
+  });
+
+  // The console's pages, which apps link to at the host's address, are still the console's.
+  it("still sends any other path at the host's address to its console", async () => {
+    await expect(asked("https://groups.terrarium.test/new")).resolves.toEqual({
+      status: 307,
+      location: "https://groups.internal/new",
+      body: ""
+    });
+  });
+
+  // A prefix is whole path segments, as the reference host's are: `/experimentally` is a console page a deployment's proxy wouldn't send the host.
+  it("sends a path that only starts with the same letters to the console", async () => {
+    await expect(
+      asked("https://groups.terrarium.test/experimentally")
+    ).resolves.toMatchObject({
+      status: 307,
+      location: "https://groups.internal/experimentally"
+    });
+    await expect(
+      asked("https://guilds.terrarium.test/administrator")
+    ).resolves.toMatchObject({
+      status: 307,
+      location: "https://guilds.internal/administrator"
+    });
+  });
+
+  // Each host is its own deployment: one's routes aren't another's.
+  it("keeps each host's list its own", async () => {
+    await expect(
+      asked("https://groups.terrarium.test/admin/stats")
+    ).resolves.toMatchObject({
+      status: 307,
+      location: "https://groups.internal/admin/stats"
+    });
+    await expect(
+      asked("https://guilds.terrarium.test/experimental/inboxes")
+    ).resolves.toMatchObject({
+      status: 307,
+      location: "https://guilds.internal/experimental/inboxes"
+    });
+  });
+
+  // A prefix that isn't a path would never match, silently; `/` would send the host every one of its console's pages.
+  it.each([
+    { path: "experimental/", why: "isn't an absolute path" },
+    {
+      path: "https://groups.terrarium.test/experimental/",
+      why: "isn't an absolute path"
+    },
+    { path: "/", why: "would send the host every page of its console" }
+  ])("won't start with $path, which $why", async ({ path, why }) => {
+    await expect(
+      createTerrarium({ groupHost: { worker, paths: [path] } })
+    ).rejects.toThrow(
+      `A group host's \`paths\` can't include ${path}: it ${why}`
+    );
+  });
+});
+
 const isRunning = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
