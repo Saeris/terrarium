@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   defs,
@@ -21,6 +21,7 @@ import {
   type TerrariumEvent,
   type Trace
 } from "./events";
+import { replaceFile } from "./files";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import {
   DEFAULT_GROUP_HOST,
@@ -709,8 +710,7 @@ export const createTerrarium = async ({
       return;
     }
 
-    await writeFile(`${stateFile}.tmp`, JSON.stringify(state, null, 2));
-    await rename(`${stateFile}.tmp`, stateFile);
+    await replaceFile(stateFile, () => JSON.stringify(state, null, 2));
   };
 
   const byHandle = (handle: string): StoredAccount | undefined =>
