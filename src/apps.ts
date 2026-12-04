@@ -1,8 +1,9 @@
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { Readable, type Duplex } from "node:stream";
 import * as v from "valibot";
+import { replaceFile } from "./files";
 import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -212,15 +213,13 @@ export const createApps = async (
       return;
     }
 
-    await writeFile(
-      `${file}.tmp`,
+    await replaceFile(file, () =>
       JSON.stringify(
         [...mounted.values()].map(({ app }) => app),
         null,
         2
       )
     );
-    await rename(`${file}.tmp`, file);
   };
 
   const put = (app: App): void => {

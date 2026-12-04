@@ -296,3 +296,34 @@ describe("the sandbox", () => {
     );
   }, 60_000);
 });
+
+describe("a sandbox kept in a directory", () => {
+  let dir: string;
+  let terrarium: Terrarium | undefined;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-"));
+  });
+
+  afterAll(async () => {
+    await terrarium?.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }, PROCESS_HOOK_MS);
+
+  // A test suite's setup makes its accounts at once, and each one saves the sandbox's state as it's made: if two of those saves get in each other's way, the setup fails before any test runs, or a restart loses an account whose DID the PLC directory still has.
+  it("keeps every account made at once, through a restart", async () => {
+    const names = ["ana", "ben", "cal", "dee", "eli", "fay", "gus", "hana"];
+
+    terrarium = await createTerrarium({ dir });
+    await Promise.all(
+      names.map(async (name) => terrarium?.createAccount({ name }))
+    );
+    await terrarium.dispose();
+    terrarium = await createTerrarium({ dir });
+
+    expect(terrarium.accounts().map(({ name }) => name)).toEqual(
+      expect.arrayContaining(names)
+    );
+    expect(terrarium.accounts()).toHaveLength(names.length);
+  }, 120_000);
+});

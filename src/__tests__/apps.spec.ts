@@ -1,9 +1,12 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import {
   createServer,
   type IncomingHttpHeaders,
   type Server as HttpServer
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createApps, type Apps } from "../apps";
 import { createTerrarium, type Terrarium } from "../terrarium";
@@ -97,5 +100,58 @@ describe("an app put inside the sandbox", () => {
 
     await expect(answer.text()).resolves.toBe("signed in");
     expect(heard?.host).toBe("callback.internal");
+  });
+});
+
+describe("apps kept in a file", () => {
+  let dir: string;
+  let terrarium: Terrarium;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-apps-"));
+    terrarium = await createTerrarium();
+  });
+
+  afterAll(async () => {
+    await terrarium.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // A hackathon's teams put their apps in as they arrive, often at once, and each is saved as it's put in: two saves that get in each other's way fail one team's request, or leave a file that a restarted sandbox reads without some of them.
+  it("keeps every app put in at once, for a sandbox started again from the file", async () => {
+    const file = join(dir, "apps.json");
+    const apps = await createApps(terrarium, { file });
+    const hosts = Array.from(
+      { length: 20 },
+      (_, at) => `team${String(at)}.internal`
+    );
+
+    await Promise.all(
+      hosts.map(async (host) => apps.add({ host, url: "http://127.0.0.1:1" }))
+    );
+
+    const restarted = await createApps(terrarium, { file });
+
+    expect(
+      restarted
+        .list()
+        .map(({ host }) => host)
+        .toSorted()
+    ).toEqual(hosts.toSorted());
+  });
+
+  // An app the sandbox couldn't keep would be gone after a restart, so whoever put it in has to hear so, not only the first of them.
+  it("fails each request whose app couldn't be saved", async () => {
+    const file = join(dir, "unwritable");
+
+    await mkdir(file);
+
+    const apps = await createApps(terrarium, { file });
+    const added = await Promise.allSettled([
+      apps.add({ host: "one.internal", url: "http://127.0.0.1:1" }),
+      apps.add({ host: "two.internal", url: "http://127.0.0.1:1" })
+    ]);
+
+    expect(added.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
   });
 });
