@@ -4,7 +4,7 @@ import {
   generateKeyPairSync,
   randomBytes
 } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -21,6 +21,7 @@ import * as v from "valibot";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { Apps } from "./apps";
 import { observe } from "./events";
+import { replaceFile } from "./files";
 import { DOH_HOSTS, JETSTREAM_HOSTS, refuse, type Unowned } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -122,8 +123,7 @@ const loadAuthority = async (file: string | undefined): Promise<Authority> => {
   const authority = newAuthority();
 
   if (file !== undefined) {
-    await writeFile(`${file}.tmp`, JSON.stringify(authority, null, 2));
-    await rename(`${file}.tmp`, file);
+    await replaceFile(file, () => JSON.stringify(authority, null, 2));
   }
 
   return authority;

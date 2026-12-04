@@ -1,4 +1,4 @@
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import * as CBOR from "@atcute/cbor";
 import * as CID from "@atcute/cid";
 import { parseDidKey } from "@atcute/crypto";
@@ -17,6 +17,7 @@ import {
 } from "@atcute/did-plc";
 import * as v from "valibot";
 import type { NewEvent } from "./events";
+import { replaceFile } from "./files";
 
 /**
  * A PLC directory: the same API as `plc.directory`, checking operations the way it does (signatures, the chain of `prev`, the DID derived from the genesis operation, which rotation keys may sign and recover, its limits on an operation's size and fields, `If-Match`), and answering in its words, so an identity made here behaves like a real one. Only on this machine, so tests can mint as many as they like without leaving DIDs on the public directory.
@@ -293,33 +294,13 @@ export const createPlc = async ({
   const accepted = [...logs.values()]
     .flat()
     .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
-  let saving: Promise<void> | undefined;
-
-  const write = async (path: string): Promise<void> => {
-    await writeFile(`${path}.tmp`, JSON.stringify(Object.fromEntries(logs)));
-    await rename(`${path}.tmp`, path);
-  };
-
   /** Written whole and renamed into place, one save at a time, so a crash never leaves half a file. */
   const save = async (): Promise<void> => {
     if (!file) {
       return;
     }
 
-    // Another save clears `saving` when it finishes; waiting for each in turn is what keeps them one at a time.
-    // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- `saving` is changed by the save being waited on, which this rule can't see.
-    while (saving) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- saves must run one after another, never two writing the file at once.
-      await saving;
-    }
-
-    saving = write(file);
-
-    try {
-      await saving;
-    } finally {
-      saving = undefined;
-    }
+    await replaceFile(file, () => JSON.stringify(Object.fromEntries(logs)));
   };
 
   const submit = async (did: string, request: Request): Promise<Response> => {
