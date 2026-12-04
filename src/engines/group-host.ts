@@ -59,6 +59,8 @@ export interface GroupHostOptions {
   readonly worker?: GroupHostWorker | undefined;
   /** The command that starts its console (`node build` in the host's `web` directory, once built), which an app's sign-in as a group needs. Without it, groups work but apps can't sign in as one. */
   readonly console?: readonly string[] | undefined;
+  /** Path prefixes its deployment's proxy sends to the host, beside `HOST_PATHS`, rather than to its console: routes of its own, such as `/experimental/`. Each is whole path segments, with or without its last slash: `/experimental` takes `/experimental/inboxes`, and not `/experimentally`. */
+  readonly paths?: readonly string[] | undefined;
   /** The port the host listens on, where Terrarium reaches it at `127.0.0.1`. A free one when left out. */
   readonly port?: number | undefined;
   /** The port its console listens on, at `127.0.0.1`. A free one when left out. */
@@ -389,6 +391,7 @@ export const startGroupHost = async (
     command,
     worker,
     console: consoleCommand,
+    paths = [],
     port,
     consolePort,
     proxyPort,
@@ -400,6 +403,24 @@ export const startGroupHost = async (
       "A group host is a command or a Worker: give `groupHost` one of `command` and `worker`."
     );
   }
+
+  /** Its own paths, each ending in one slash, so a prefix is whole segments as `HOST_PATHS` are. */
+  const prefixes = paths.map((path) => {
+    const prefix = path.replace(/\/*$/u, "/");
+    const wrong = /^\/[^?#]*$/u.test(path)
+      ? prefix === "/"
+        ? "would send the host every page of its console"
+        : undefined
+      : "isn't an absolute path, such as /experimental/";
+
+    if (wrong !== undefined) {
+      throw new Error(
+        `A group host's \`paths\` can't include ${path}: it ${wrong}.`
+      );
+    }
+
+    return prefix;
+  });
 
   const names = groupHostNames(name);
   const vars = settings(names);
@@ -491,7 +512,12 @@ export const startGroupHost = async (
       const { hostname, pathname, search } = new URL(request.url);
 
       // A console page asked for at the host's address, where a deployment serves it: sent to the console's own, where its sign-in and session cookie are.
-      if (console && hostname === names.host && !HOST_PATHS.test(pathname)) {
+      if (
+        console &&
+        hostname === names.host &&
+        !HOST_PATHS.test(pathname) &&
+        !prefixes.some((prefix) => pathname.startsWith(prefix))
+      ) {
         return new Response(null, {
           status: 307,
           headers: {

@@ -266,6 +266,8 @@ interface GroupHostBase {
   readonly name?: string | undefined;
   /** The command that starts its console (`["node", "<group-host>/web/build"]`), where a member approves an app's sign-in as a group, at `https://groups.internal` (`https://<name>.internal`). Without it, apps can't sign in as a group. */
   readonly console?: readonly string[] | undefined;
+  /** Path prefixes of the host's own, such as `["/experimental/"]`, that its deployment's proxy sends it beside the reference host's `/xrpc/`, `/oauth/`, `/.well-known/` and `/img/`. With a console running, a request at the host's address for any other path is sent to the console, as a deployment's proxy sends it; with none, the host gets every path anyway. Each is an absolute path, matched by whole segments: `/experimental` takes `/experimental/inboxes`, not `/experimentally`. */
+  readonly paths?: readonly string[] | undefined;
   /** The port the host listens on, at `127.0.0.1`. A free one when left out. */
   readonly port?: number | undefined;
   /** The port its console listens on. A free one when left out. */

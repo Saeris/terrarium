@@ -131,6 +131,13 @@ export default {
       return fetch(`${env.PLC_URL}/${path.slice("/plc/".length)}`);
     }
 
+    // A route of its own beyond the reference host's paths, and the host's own 404 for any other under it.
+    if (path.startsWith("/experimental/")) {
+      return path === "/experimental/inboxes"
+        ? Response.json({ inboxes: url.searchParams.get("group") })
+        : new Response("Not found", { status: 404 });
+    }
+
     if (path === "/outside") {
       return new Response(String((await fetch("https://example.com/")).status));
     }
