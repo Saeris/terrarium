@@ -18,6 +18,15 @@
 
 
 
+
+## 0.14.0
+<sub>2026-12-04</sub>
+
+- [#51](https://github.com/Saeris/terrarium/pull/51)  *(minor)* Thanks [@Saeris](https://github.com/Saeris)!
+  A group host can name further paths of its own, as `paths`, so routes it has beyond the reference host's reach it at its address while its console runs. With a console, the sandbox stands in for the proxy a deployment puts in front of the two, and sent every request at the host's address to the console unless its path was under `/xrpc/`, `/oauth/`, `/.well-known/` or `/img/`: an app asking a host of its own for another route of its own got a redirect to the console, and couldn't even learn that a host lacks it, since the host's own 404 never arrived. `paths` lists the prefixes the host's own deployment's proxy sends it beside those four, such as `["/experimental/"]`, matched by whole segments as they are (`/experimental` takes `/experimental/inboxes`, not `/experimentally`), for a command and a Worker alike, each host with its own, in `createTerrarium`'s `groupHost` and the Vite plugin's, which `terrarium start` and `terrarium run` read. A prefix that isn't an absolute path, or that is `/`, which would take every console page, stops the sandbox from starting, saying which and why. Without a console nothing changes: the host is sent every path.
+- [#52](https://github.com/Saeris/terrarium/pull/52)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  A sandbox kept in a directory saves its state safely when things are made at once. Its state file and its apps file were each written to a `.tmp` beside it and renamed into place with nothing keeping two saves apart, so two accounts made at once, as a test suite's setup makes them, could save over each other: the second rename failed with `ENOENT` because the first had already moved the file, or on Windows with `EPERM`, and the account was refused although it had been made. Saves of one file now take turns, every save asked for while one is under way shares the next write, which writes the state as it is by then, so the file is always whole, ends with every change, and a burst of changes costs at most two writes. Each caller still hears if the write carrying its change failed. The PLC directory's file, whose saves already took turns but failed with any save before them that failed, without being written, and the proxy's certificate authority are saved the same way, and on Windows a rename refused for a moment because something outside Terrarium, such as a virus scanner, has the file just written open is tried again for a little over a second before it fails.
+
 ## 0.13.0
 <sub>2026-12-03</sub>
 
