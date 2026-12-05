@@ -1,4 +1,4 @@
-// A browser's connection through the proxy, decrypted at a host the sandbox answers (plc.directory unless it's given another, and a path there), in a process of its own as a browser is: its OpenSSL keeps errors apart from the sandbox's. It sends a request for each line on its input, and says `ready` once the connection is up, `answered` for each answer, and `closed` when the connection ends. A line saying `garble` sends bytes that aren't TLS on the connection instead, which the proxy can't decrypt. As Chromium does, a request on a connection that has already brought an answer, which ends before any of this one's answer arrives, is sent again on a new connection, and it says `resent`.
+// A browser's connection through the proxy, decrypted at a host the sandbox answers (plc.directory unless it's given another, and a path there), in a process of its own as a browser is: its OpenSSL keeps errors apart from the sandbox's. It sends a request for each line on its input, and says `ready` once the connection is up, `answered` for each answer, and `closed` when the connection ends. A line saying `garble` sends bytes that aren't TLS on the connection instead, which the proxy can't decrypt, and one saying `reset` resets it. As Chromium does, a request on a connection that has already brought an answer, which ends before any of this one's answer arrives, is sent again on a new connection, and it says `resent`.
 import { connect } from "node:net";
 import process from "node:process";
 import { createInterface } from "node:readline";
@@ -12,6 +12,8 @@ const { hostname, port } = new URL(proxy);
 let send = () => undefined;
 /** Send what isn't TLS on the connection open now. */
 let garble = () => undefined;
+/** Reset the connection open now, as a browser that gives up on a request does. */
+let reset = () => undefined;
 
 const open = (resending) => {
   const raw = connect({ host: hostname, port: Number(port) });
@@ -29,6 +31,9 @@ const open = (resending) => {
     };
     garble = () => {
       raw.write("not TLS\r\n");
+    };
+    reset = () => {
+      raw.resetAndDestroy();
     };
     decrypted.on("error", () => undefined);
     decrypted.on("data", (chunk) => {
@@ -68,6 +73,8 @@ open(false);
 createInterface({ input: process.stdin }).on("line", (line) => {
   if (line === "garble") {
     garble();
+  } else if (line === "reset") {
+    reset();
   } else {
     send();
   }
