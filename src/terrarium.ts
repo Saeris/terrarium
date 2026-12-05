@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import {
   defs,
@@ -75,6 +76,7 @@ import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { createPlc, type PlcIdentity } from "./plc";
 import { serve, type Listening } from "./serve";
+import { together } from "./together";
 
 /**
  * The sandbox: a PLC directory, one Cirrus PDS per account, and a Jetstream fed by their firehoses, answering at the addresses the network uses. `plc.directory` is its PLC directory, Bluesky's Jetstream hosts are its Jetstream, and each account's DID document names its PDS at `https://<name>.terrarium.test`. A client under test keeps its real configuration; an interceptor (`./msw`, `./playwright`, or Miniflare's outbound service) hands `fetch` whatever `owns` says is Terrarium's.
@@ -440,6 +442,51 @@ export interface Terrarium {
 /** The most writes one `applyWrites` takes. */
 const BATCH = 200;
 
+/**
+ * How many Cirrus PDSes start at once, in this process: half the machine's logical cores, at least two and at most four. Each is a `workerd` of its own, busy compiling Cirrus's bundle and opening its databases as it starts, while this process hashes its password and sets it up.
+ *
+ * Measured on a 16-thread Windows machine, starting the reference PDS and eight Cirrus accounts: the eight took 2.1 seconds four at a time, and no less eight or sixteen at a time, while the reference PDS starting beside them slowed from 4.4 seconds to 5.3 to 5.7. Two at a time took 2.9. A smaller machine gets fewer, so the rest of what runs on it, such as the app under test, isn't starved.
+ */
+const STARTING_AT_ONCE = Math.max(
+  2,
+  Math.min(4, Math.floor(availableParallelism() / 2))
+);
+
+/** Run what it's given no more than `limit` at a time; the rest wait for a turn. */
+const limited = (limit: number): (<T>(run: () => Promise<T>) => Promise<T>) => {
+  let running = 0;
+  const waiting: Array<() => void> = [];
+
+  return async (run) => {
+    if (running < limit) {
+      running += 1;
+    } else {
+      // Handed its turn by one that finishes, in the order they asked.
+      const turn = Promise.withResolvers<undefined>();
+
+      waiting.push(() => {
+        turn.resolve(undefined);
+      });
+      await turn.promise;
+    }
+
+    try {
+      return await run();
+    } finally {
+      const next = waiting.shift();
+
+      if (next) {
+        next();
+      } else {
+        running -= 1;
+      }
+    }
+  };
+};
+
+/** A Cirrus PDS's turn to start, shared by every sandbox in this process. */
+const startingCirrus = limited(STARTING_AT_ONCE);
+
 const appliedSchema = v.object({
   results: v.array(v.object({ uri: v.string(), cid: v.string() }))
 });
@@ -594,6 +641,21 @@ export const createTerrarium = async ({
   const events = createEventLog(dir && join(dir, "events.jsonl"));
   /** Record an event in the sandbox's log. */
   const note = (event: NewEvent): TerrariumEvent => events.record(event);
+  /** A component that didn't start, said in the event log and in the error, which names it: started beside others, it isn't simply the last to have said it was starting. */
+  const notStarted = (component: string, error: unknown): Error => {
+    const message = error instanceof Error ? error.message : String(error);
+
+    note({
+      kind: "lifecycle",
+      from: component,
+      failed: true,
+      data: { state: "stopped", message }
+    });
+
+    return new Error(`Terrarium couldn't start ${component}: ${message}`, {
+      cause: error
+    });
+  };
 
   note({ kind: "lifecycle", from: "terrarium", data: { state: "starting" } });
 
@@ -1065,7 +1127,7 @@ export const createTerrarium = async ({
       report
     }).catch(async (error: unknown) => {
       await api.close();
-      throw error;
+      throw notStarted(REFERENCE_COMPONENT, error);
     });
 
     report({
@@ -1106,22 +1168,27 @@ export const createTerrarium = async ({
 
     const component = `pds:${account.name}`;
     const report = reporter(events, component);
+    const { kemKey } = account;
 
-    report({ kind: "lifecycle", data: { state: "starting" } });
+    const cirrus = await startingCirrus(async () => {
+      report({ kind: "lifecycle", data: { state: "starting" } });
 
-    const cirrus = await startCirrus({
-      account: {
-        did: account.did,
-        handle: account.handle,
-        hostname: endpoint.host,
-        password: account.password,
-        signingKey: account.signingKey,
-        kemKey: account.kemKey
-      },
-      ...(dir && { persist: resolve(dir, "pds", account.name) }),
-      outbound: async (request) => route(request, component),
-      output: workerdLogs(report),
-      ...(listen && { listen: { host, port: account.port } })
+      return startCirrus({
+        account: {
+          did: account.did,
+          handle: account.handle,
+          hostname: endpoint.host,
+          password: account.password,
+          signingKey: account.signingKey,
+          kemKey
+        },
+        ...(dir && { persist: resolve(dir, "pds", account.name) }),
+        outbound: async (request) => route(request, component),
+        output: workerdLogs(report),
+        ...(listen && { listen: { host, port: account.port } })
+      });
+    }).catch((error: unknown) => {
+      throw notStarted(component, error);
     });
 
     report({
@@ -1283,20 +1350,38 @@ export const createTerrarium = async ({
     return found;
   };
 
+  /** The group hosts' names, checked before anything starts, since they start together: each its own, and none an account's or the reference PDS's, as each account's PDS is at `<name>.terrarium.test`, as the reference PDS is at `reference.terrarium.test`, and `atgrp`'s is made beside them. */
+  const groupHostNamesOf = (
+    configs: readonly GroupHostConfig[]
+  ): readonly string[] => {
+    const taken = new Set([
+      REFERENCE_HOST,
+      groupHostNames(ATGRP_ACCOUNT.name).host,
+      ...stored.map(({ endpoint }) => new URL(endpoint).host)
+    ]);
+
+    return configs.map((config) => {
+      const name = v.parse(nameSchema, config.name ?? DEFAULT_GROUP_HOST);
+      const { host: at } = groupHostNames(name);
+
+      if (taken.has(at)) {
+        throw new Error(
+          `There's already a host at ${at}: give each group host a \`name\` of its own, and none an account's.`
+        );
+      }
+
+      taken.add(at);
+
+      return name;
+    });
+  };
+
   /** A group host and its console, started with the sandbox. */
   const startGroupHostNamed = async (
-    config: GroupHostConfig
+    config: GroupHostConfig,
+    name: string
   ): Promise<void> => {
-    const name = v.parse(nameSchema, config.name ?? DEFAULT_GROUP_HOST);
     const names = groupHostNames(name);
-
-    // Its address would be another's: each account's PDS is at `<name>.terrarium.test`, as the reference PDS is at `reference.terrarium.test`.
-    if (engines.has(names.host) || names.host === REFERENCE_HOST) {
-      throw new Error(
-        `There's already a host at ${names.host}: give each group host a \`name\` of its own, and none an account's.`
-      );
-    }
-
     const component = `host:${name}`;
 
     note({ kind: "lifecycle", from: component, data: { state: "starting" } });
@@ -1312,6 +1397,8 @@ export const createTerrarium = async ({
             ? resolve(dir, "groups")
             : resolve(dir, "group-hosts", name)
       })
+    }).catch((error: unknown) => {
+      throw notStarted(component, error);
     });
     const engine: Engine = {
       runtime: started.runtimes[0] ?? "",
@@ -1353,20 +1440,12 @@ export const createTerrarium = async ({
     await follow(engine, `https://${names.host}`);
   };
 
-  /** The group hosts, started with the sandbox, one after another, and Atmosphere Groups' lexicons published from the account at `atgrp.org`, for members' PDSes to find when an app asks for one of its permission sets. */
-  const startGroups = async (
-    configs: readonly GroupHostConfig[]
+  /** Atmosphere Groups' lexicons, published from the account at `atgrp.org` for members' PDSes to find when an app asks for one of its permission sets: once its PDS has started (`started`), or once it's made, when it isn't there yet. They need that PDS and nothing else, not even the group hosts. */
+  const publishGroupLexicons = async (
+    started: Promise<void> | undefined
   ): Promise<void> => {
-    for (const config of configs) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- each name is checked against the hosts already started.
-      await startGroupHostNamed(config);
-    }
-
-    if (!stored.some(({ name }) => name === ATGRP_ACCOUNT.name)) {
-      // oxlint-disable-next-line eslint/no-use-before-define -- run once the sandbox exists, as it starts.
-      await terrarium.createAccount(ATGRP_ACCOUNT);
-    }
-
+    // oxlint-disable-next-line eslint/no-use-before-define -- run once the sandbox exists, as it starts.
+    await (started ?? terrarium.createAccount(ATGRP_ACCOUNT));
     // oxlint-disable-next-line eslint/no-use-before-define -- run once the sandbox exists, as it starts.
     await terrarium.publishLexicons(ATGRP_ACCOUNT.name, atgrpLexicons);
   };
@@ -1801,21 +1880,37 @@ export const createTerrarium = async ({
     }
   };
 
-  // One at a time: each is its own workerd.
-  for (const account of stored) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- each account's PDS is a workerd of its own, started one after another.
-    await start(account);
-  }
-
   const groupHostConfigs = groupHost === undefined ? [] : [groupHost].flat();
 
-  if (groupHostConfigs.length > 0) {
-    try {
-      await startGroups(groupHostConfigs);
-    } catch (error) {
-      await terrarium.dispose();
-      throw error;
+  // Everything at once, since none needs another to start: the PLC directory each needs is already up, and each PDS's port is in the state file. Atmosphere Groups' lexicons wait for `atgrp`'s PDS only. If one can't start, the rest finish starting and are stopped with the sandbox.
+  try {
+    const names = groupHostNamesOf(groupHostConfigs);
+    const starting = new Map(
+      stored.map((account) => [account.name, start(account)])
+    );
+
+    await together([
+      ...starting.values(),
+      ...groupHostConfigs.map(async (config, at) =>
+        startGroupHostNamed(config, names[at] ?? DEFAULT_GROUP_HOST)
+      ),
+      ...(groupHostConfigs.length > 0
+        ? [publishGroupLexicons(starting.get(ATGRP_ACCOUNT.name))]
+        : [])
+    ]);
+
+    // In the order they were given, whichever was ready first: the first is the one a group is made on when it names none, and `groupHost`.
+    for (const name of names) {
+      const running = groupHosts.get(name);
+
+      if (running) {
+        groupHosts.delete(name);
+        groupHosts.set(name, running);
+      }
     }
+  } catch (error) {
+    await terrarium.dispose();
+    throw error;
   }
 
   note({ kind: "lifecycle", from: "terrarium", data: { state: "ready" } });
