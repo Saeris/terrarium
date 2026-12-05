@@ -1,6 +1,12 @@
 import dns from "node:dns";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { Socket, type AddressInfo } from "node:net";
+import {
+  connect as tlsConnect,
+  createSecureContext,
+  createServer as createTlsServer,
+  TLSSocket
+} from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { intercept, type Interception } from "../intercept";
 
@@ -96,5 +102,161 @@ describe("an interception closed twice", () => {
         sandbox.close(resolve);
       });
     }
+  });
+});
+
+/** A TLS connection in this thread, its server and its client both here, so an OpenSSL error left on the thread is taken by one of them as its own, as the proxy for browsers' connections take one. Made before anything is left there, since making one clears what's there. With a key both know rather than a certificate, which TLS 1.2 allows. */
+const tlsConnection = async (): Promise<{
+  /** Whether it can say something and hear it back with neither end taking an error. */
+  talks: () => Promise<boolean>;
+  close: () => void;
+}> => {
+  const options = {
+    ciphers: "PSK-AES128-GCM-SHA256",
+    maxVersion: "TLSv1.2"
+  } as const;
+  const psk = Buffer.from("terrarium");
+  let failed = false;
+  const fail = (): void => {
+    failed = true;
+  };
+  const server = createTlsServer(
+    { ...options, pskCallback: () => psk },
+    (socket) => {
+      socket.on("error", fail);
+      socket.pipe(socket);
+    }
+  );
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+
+  const client = tlsConnect({
+    ...options,
+    host: "127.0.0.1",
+    port: (server.address() as AddressInfo).port,
+    pskCallback: () => ({ psk, identity: "terrarium" }),
+    checkServerIdentity: () => undefined
+  });
+
+  client.on("error", fail);
+  await new Promise((resolve) => {
+    client.once("secureConnect", resolve);
+  });
+
+  return {
+    talks: async () => {
+      client.write("hello");
+      await new Promise((resolve) => {
+        client.once("data", resolve);
+        client.once("close", resolve);
+      });
+      // Until the read that brought the echo in is over: an error it takes is told only then.
+      await new Promise(setImmediate);
+
+      return !failed && !client.destroyed;
+    },
+    close: () => {
+      client.destroy();
+      server.close();
+    }
+  };
+};
+
+/** Requests to the sandbox's PLC directory, all at once, each of them answered. */
+const requests = async (count: number): Promise<void> => {
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      const answer = await fetch("https://plc.directory/_health");
+
+      expect(answer.status).toBe(200);
+      await answer.text();
+    })
+  );
+};
+
+describe("a process whose fetch goes to the sandbox", () => {
+  let sandbox: Server;
+  let interception: Interception;
+  /** Connections made before the interception, which would otherwise intercept their clients too. */
+  let probe: Awaited<ReturnType<typeof tlsConnection>>;
+  let connection: Awaited<ReturnType<typeof tlsConnection>>;
+  /** Whether the sandbox keeps what it's forwarded waiting, and the answers it's keeping. */
+  let holding = false;
+  const held: (() => void)[] = [];
+
+  beforeAll(async () => {
+    probe = await tlsConnection();
+    connection = await tlsConnection();
+    // A sandbox that answers everything it's forwarded, or keeps it waiting when told to.
+    sandbox = createServer((_, outgoing) => {
+      const answer = (): void => {
+        outgoing.writeHead(200, { "content-type": "application/json" });
+        outgoing.end("{}");
+      };
+
+      if (holding) {
+        held.push(answer);
+      } else {
+        answer();
+      }
+    });
+    await new Promise<void>((resolve) => {
+      sandbox.listen(0, "127.0.0.1", resolve);
+    });
+    interception = await intercept({
+      control: `http://127.0.0.1:${String((sandbox.address() as AddressInfo).port)}`,
+      unowned: "refuse"
+    });
+  });
+
+  afterAll(async () => {
+    probe.close();
+    connection.close();
+    interception.close();
+    await new Promise((resolve) => {
+      sandbox.close(resolve);
+    });
+  });
+
+  // Mock Service Worker makes up a TLS session (the bytes `mocked session`) for each connection of `fetch` it answers, and `fetch` keeps it to offer back on its next connection to that host. Some Nodes leave OpenSSL's errors on the thread when given a session they can't read, there until that connection is answered, and a TLS connection in the thread that reads meanwhile takes them as its own: in a Vite dev server, that's the proxy for browsers, which ends the connection a browser's request came in on.
+  it("leaves nothing behind on this thread's OpenSSL for another TLS connection to take, however many requests it makes to one host", async ({
+    skip
+  }) => {
+    // Whether this Node leaves anything behind for a session it can't read: a connection takes it.
+    new TLSSocket(new Socket(), {
+      session: Buffer.from("mocked session")
+    }).destroy();
+
+    const leaks = !(await probe.talks());
+
+    // A session leaves more than one error, and a connection takes one: making a secure context clears the rest.
+    createSecureContext();
+
+    // At once, so `fetch` opens a connection for each and keeps a session for the host.
+    await requests(10);
+    // Twice as many, kept waiting at the sandbox: half go on the connections `fetch` has, and half on new ones, each offered the session it kept.
+    holding = true;
+
+    const waiting = requests(20);
+
+    try {
+      await expect.poll(() => held.length).toBe(20);
+      await expect(connection.talks()).resolves.toBe(true);
+    } finally {
+      holding = false;
+
+      for (const answer of held.splice(0)) {
+        answer();
+      }
+
+      await waiting;
+    }
+
+    skip(
+      !leaks,
+      "this Node leaves no OpenSSL error behind for a session it can't read"
+    );
   });
 });
