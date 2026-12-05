@@ -435,25 +435,13 @@ export const startGroupHost = async (
   }
 
   const component = `host:${name}`;
-  const host =
-    worker === undefined
-      ? await startCommandHost(terrarium, command ?? [], vars, {
-          port,
-          proxyPort,
-          dir,
-          component
-        })
-      : await startWorkerHost(terrarium, {
-          worker,
-          vars,
-          port,
-          dir,
-          component
-        });
-  const runtimes = [host.origin];
+  // Chosen now, so its console can start beside it, told where it will be.
+  const hostPort = port ?? (await freePort());
   const consoleReport = reporter(terrarium.events, `console:${name}`);
   let web: Started | undefined;
   let console: ((request: Request) => Promise<Response>) | undefined;
+  /** Where its console answers, once it does. */
+  let consoleOrigin: string | undefined;
   /** The console, signalled as its input closes: the reference's is SvelteKit's Node server, which stops on a signal and never reads its input, so waiting for it to hear its input close only ever delayed the signal. Not an engine of the sandbox's, so it says when it stops itself. */
   const stopConsole = async (): Promise<void> => {
     if (web === undefined) {
@@ -468,42 +456,77 @@ export const startGroupHost = async (
     });
   };
 
-  try {
-    if (consoleCommand !== undefined) {
-      const webPort = consolePort ?? (await freePort());
-      const started = start(
-        consoleCommand,
-        {
-          PORT: String(webPort),
-          HOST: "127.0.0.1",
-          GROUP_HOST: host.origin,
-          // Where it is, as each request Terrarium hands it says: its forms check that a post comes from there. SvelteKit's Node adapter 6 reads no ORIGIN at runtime, only these.
-          HOST_HEADER: "x-forwarded-host",
-          PROTOCOL_HEADER: "x-forwarded-proto",
-          // As much as the host takes in one upload, past the Node adapter's 512K.
-          BODY_SIZE_LIMIT: "64M"
-        },
-        [],
-        consoleReport
-      );
-
-      web = started;
-      started.child.stdout?.on("data", outputLines(consoleReport, "stdout"));
-
-      const origin = `http://127.0.0.1:${String(webPort)}`;
-
-      await answers(
-        "The group host's console",
-        `${origin}/_app/version.json`,
-        started
-      );
-      console = forwardTo(origin);
-      runtimes.push(origin);
+  /** Its console, started beside the host: it reaches the host only as each request comes, so it needs to know only where the host will be. */
+  const startConsole = async (): Promise<void> => {
+    if (consoleCommand === undefined) {
+      return;
     }
-  } catch (error) {
-    await Promise.all([stopConsole(), host.dispose()]);
-    throw error;
+
+    const webPort = consolePort ?? (await freePort());
+    const started = start(
+      consoleCommand,
+      {
+        PORT: String(webPort),
+        HOST: "127.0.0.1",
+        GROUP_HOST: `http://127.0.0.1:${String(hostPort)}`,
+        // Where it is, as each request Terrarium hands it says: its forms check that a post comes from there. SvelteKit's Node adapter 6 reads no ORIGIN at runtime, only these.
+        HOST_HEADER: "x-forwarded-host",
+        PROTOCOL_HEADER: "x-forwarded-proto",
+        // As much as the host takes in one upload, past the Node adapter's 512K.
+        BODY_SIZE_LIMIT: "64M"
+      },
+      [],
+      consoleReport
+    );
+
+    web = started;
+    started.child.stdout?.on("data", outputLines(consoleReport, "stdout"));
+
+    const origin = `http://127.0.0.1:${String(webPort)}`;
+
+    await answers(
+      "The group host's console",
+      `${origin}/_app/version.json`,
+      started
+    );
+    console = forwardTo(origin);
+    consoleOrigin = origin;
+  };
+  const [hosting, consoling] = await Promise.allSettled([
+    worker === undefined
+      ? startCommandHost(terrarium, command ?? [], vars, {
+          port: hostPort,
+          proxyPort,
+          dir,
+          component
+        })
+      : startWorkerHost(terrarium, {
+          worker,
+          vars,
+          port: hostPort,
+          dir,
+          component
+        }),
+    startConsole()
+  ]);
+
+  // Either one not started stops the other, and the host's failure is the one told, as the one the console needs.
+  if (hosting.status === "rejected") {
+    await stopConsole();
+    throw hosting.reason;
   }
+
+  const host = hosting.value;
+
+  if (consoling.status === "rejected") {
+    await Promise.all([stopConsole(), host.dispose()]);
+    throw consoling.reason;
+  }
+
+  const runtimes = [
+    host.origin,
+    ...(consoleOrigin === undefined ? [] : [consoleOrigin])
+  ];
 
   return {
     runtimes,

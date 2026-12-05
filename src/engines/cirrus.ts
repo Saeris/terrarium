@@ -127,7 +127,13 @@ export const startCirrus = async ({
     })
   );
 
-  const { origin: runtime } = await miniflare.ready;
+  // A workerd that never became ready is stopped, rather than left running beside whatever started with it.
+  const { origin: runtime } = await miniflare.ready.catch(
+    async (error: unknown) => {
+      await miniflare.dispose();
+      throw error;
+    }
+  );
 
   return {
     authToken,
