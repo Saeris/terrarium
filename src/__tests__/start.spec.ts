@@ -15,50 +15,61 @@ import { sandboxPorts, type SandboxPorts } from "./ports";
 /**
  * A sandbox starts its PDSes and group hosts together where nothing needs one before another. What it starts must still be what starting them one at a time made: each PDS on the port the configuration's order gives it, the accounts listed in that order, and each DID on its own PDS, whichever happens to be ready first. A later run, a restart from the state directory and a client outside the process all find them by those. And a component that can't start must say which it is, and take the others down with it.
  *
- * The order components become ready in is the test's, not the machine's: each start here waits at a gate until the test lets it through.
+ * The order components become ready in is the test's, not the machine's: each start here, once it has started for real, waits at a gate until the test lets it through.
  */
 
-const { gates, gate } = vi.hoisted(() => {
-  /** Components whose start waits for the test, by name: each says when it has got there, and finishes, or fails, when the test says. */
+const { gates, through } = vi.hoisted(() => {
+  /** Components whose start the test holds, by name: each says when its start began and when it has started, and is ready, or fails, only once the test says, then says it has passed. */
   const held = new Map<
     string,
-    { arrived: PromiseWithResolvers<void>; go: PromiseWithResolvers<void> }
+    {
+      began: PromiseWithResolvers<void>;
+      started: PromiseWithResolvers<void>;
+      go: PromiseWithResolvers<void>;
+      passed: PromiseWithResolvers<void>;
+    }
   >();
 
   return {
     gates: held,
-    /** Wait at a component's gate, if the test has put one there. */
-    gate: async (component: string): Promise<void> => {
+    /** Start a component for real and, if the test holds it, keep it at its gate once started. */
+    through: async <T extends { dispose(): Promise<void> }>(
+      component: string,
+      start: () => Promise<T>
+    ): Promise<T> => {
       const at = held.get(component);
 
-      if (at === undefined) {
-        return;
+      at?.began.resolve();
+
+      const engine = await start();
+
+      if (at !== undefined) {
+        at.started.resolve();
+
+        try {
+          await at.go.promise;
+        } catch (error) {
+          await engine.dispose();
+          throw error;
+        }
+
+        at.passed.resolve();
       }
 
-      at.arrived.resolve();
-      await at.go.promise;
+      return engine;
     }
   };
 });
 
-// Each PDS started for real, then held at its gate: ready only once the test lets it be, or failing then.
 vi.mock(import("../engines/cirrus"), async (original) => {
   const real = await original();
 
   return {
     ...real,
-    startCirrus: async (options: CirrusOptions) => {
-      const engine = await real.startCirrus(options);
-
-      try {
-        await gate(`pds:${options.account.hostname.split(".")[0] ?? ""}`);
-      } catch (error) {
-        await engine.dispose();
-        throw error;
-      }
-
-      return engine;
-    }
+    startCirrus: async (options: CirrusOptions) =>
+      through(`pds:${options.account.hostname.split(".")[0] ?? ""}`, async () =>
+        real.startCirrus(options)
+      )
   };
 });
 
@@ -69,18 +80,7 @@ vi.mock(import("../engines/reference"), async (original) => {
     ...real,
     startReference: async (
       ...options: Parameters<typeof real.startReference>
-    ) => {
-      const engine = await real.startReference(...options);
-
-      try {
-        await gate("pds:reference");
-      } catch (error) {
-        await engine.dispose();
-        throw error;
-      }
-
-      return engine;
-    }
+    ) => through("pds:reference", async () => real.startReference(...options))
   };
 });
 
@@ -91,18 +91,10 @@ vi.mock(import("../engines/group-host"), async (original) => {
     ...real,
     startGroupHost: async (
       ...options: Parameters<typeof real.startGroupHost>
-    ) => {
-      const engine = await real.startGroupHost(...options);
-
-      try {
-        await gate(`host:${options[1].name ?? ""}`);
-      } catch (error) {
-        await engine.dispose();
-        throw error;
-      }
-
-      return engine;
-    }
+    ) =>
+      through(`host:${options[1].name ?? ""}`, async () =>
+        real.startGroupHost(...options)
+      )
   };
 });
 
@@ -115,30 +107,32 @@ const openGates = (): void => {
   gates.clear();
 };
 
-/** Put a gate in front of each of these components' starts. */
+/** Hold each of these components at a gate once it has started. */
 const hold = (...components: readonly string[]): void => {
   openGates();
 
   for (const component of components) {
     gates.set(component, {
-      arrived: Promise.withResolvers(),
-      go: Promise.withResolvers()
+      began: Promise.withResolvers(),
+      started: Promise.withResolvers(),
+      go: Promise.withResolvers(),
+      passed: Promise.withResolvers()
     });
   }
 };
 
-/** How long to wait for every held component to reach its gate before saying one never started: only how long a failing test takes to say so. */
-const ARRIVAL_MS = 30_000;
+/** How long to wait for every held component's start to begin before saying one didn't: only how long a failing test takes to say so, since a start begins at once unless it waits for another. */
+const BEGIN_MS = 30_000;
 
-/** Until every held component has reached its gate: all of them starting at once, none waiting for another to be ready. */
-const allArrived = async (): Promise<void> => {
+/** Until every held component's start has begun: all of them starting at once, none waiting for another to be ready. Not until each has finished starting, which on a busy machine can take the reference PDS over a minute. */
+const allBegan = async (): Promise<void> => {
   const waiting = new Set(gates.keys());
   let timer: NodeJS.Timeout | undefined;
 
   await Promise.race([
     Promise.all(
-      [...gates].map(async ([component, { arrived }]) => {
-        await arrived.promise;
+      [...gates].map(async ([component, { began }]) => {
+        await began.promise;
         waiting.delete(component);
       })
     ),
@@ -146,26 +140,32 @@ const allArrived = async (): Promise<void> => {
       timer = setTimeout(() => {
         reject(
           new Error(
-            `${[...waiting].join(", ")} never started: each waited for another to be ready first.`
+            `${[...waiting].join(", ")} never began to start: each waited for another to be ready first.`
           )
         );
-      }, ARRIVAL_MS);
+      }, BEGIN_MS);
     })
   ]).finally(() => {
     clearTimeout(timer);
   });
 };
 
-/** Let the held components through one at a time, in this order: each in a task of its own, so the sandbox has heard one is ready before the next is. */
+/** Let the held components be ready one at a time, in this order: each once it has started and passed its gate, then a task later, so the sandbox has heard it's ready before the next is let through. */
 const release = async (order: readonly string[]): Promise<void> => {
   for (const component of order) {
-    gates.get(component)?.go.resolve();
-    // oxlint-disable-next-line eslint/no-await-in-loop -- one task each, so each is ready before the next is let through.
+    const at = gates.get(component);
+
+    at?.go.resolve();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each is ready before the next is let through.
+    await at?.passed.promise;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
     await new Promise((resolve) => {
       setImmediate(resolve);
     });
   }
 };
+/** How long a test that starts the reference PDS may take: its first start took up to 80 s on a saturated machine (README), and these start it twice. */
+const REFERENCE_MS = 180_000;
 
 /** The order components said they were ready in, since a mark. */
 const readyOrder = async (
@@ -260,63 +260,71 @@ describe("a sandbox whose PDSes start together", () => {
   }, PROCESS_HOOK_MS);
 
   // A port is how a client outside the process finds an account's PDS, and the state file keeps it: given by whichever started first, it would change from one run to the next, and so would the order `accounts()` lists them in.
-  it("gives each account the port its place in the configuration gives it, and lists them in that order, whichever is ready first", async () => {
-    server = await startServer({ dir, ...ports });
+  it(
+    "gives each account the port its place in the configuration gives it, and lists them in that order, whichever is ready first",
+    async () => {
+      server = await startServer({ dir, ...ports });
 
-    const { seq } = server.terrarium.events.mark("made");
+      const { seq } = server.terrarium.events.mark("made");
 
-    hold("pds:reference", "pds:alice", "pds:bob");
+      hold("pds:reference", "pds:alice", "pds:bob");
 
-    const provisioning = provision(server.url, {
-      rae: { engine: "reference" },
-      alice: { records: [PROFILE] },
-      bob: {}
-    });
+      const provisioning = provision(server.url, {
+        rae: { engine: "reference" },
+        alice: { records: [PROFILE] },
+        bob: {}
+      });
 
-    await allArrived();
-    await release(["pds:bob", "pds:alice", "pds:reference"]);
-    await provisioning;
+      await allBegan();
+      await release(["pds:bob", "pds:alice", "pds:reference"]);
+      await provisioning;
 
-    await expect(readyOrder(server.terrarium, seq)).resolves.toEqual([
-      "pds:bob",
-      "pds:alice",
-      "pds:reference"
-    ]);
-    expect(
-      server.terrarium.accounts().map(({ name, local: at }) => [name, at])
-    ).toEqual([
-      ["rae", local(0)],
-      ["alice", local(1)],
-      ["bob", local(2)]
-    ]);
-    await expectEachOnItsOwn(server.terrarium, server.terrarium.accounts());
-  }, 120_000);
+      await expect(readyOrder(server.terrarium, seq)).resolves.toEqual([
+        "pds:bob",
+        "pds:alice",
+        "pds:reference"
+      ]);
+      expect(
+        server.terrarium.accounts().map(({ name, local: at }) => [name, at])
+      ).toEqual([
+        ["rae", local(0)],
+        ["alice", local(1)],
+        ["bob", local(2)]
+      ]);
+      await expectEachOnItsOwn(server.terrarium, server.terrarium.accounts());
+    },
+    REFERENCE_MS
+  );
 
   // A sandbox's directory is its accounts: started again, all together, it has to be the same accounts at the same ports with the same records, or a test's fixtures and a client's saved session point at nothing.
-  it("comes back from its state directory with everything it had, whichever PDS is ready first", async () => {
-    const before = server?.terrarium.accounts();
+  it(
+    "comes back from its state directory with everything it had, whichever PDS is ready first",
+    async () => {
+      const before = server?.terrarium.accounts();
 
-    await server?.close();
-    server = undefined;
-    hold("pds:reference", "pds:alice", "pds:bob");
+      await server?.close();
+      server = undefined;
+      hold("pds:reference", "pds:alice", "pds:bob");
 
-    const starting = startServer({ dir, ...ports });
+      const starting = startServer({ dir, ...ports });
 
-    await allArrived();
-    await release(["pds:alice", "pds:bob", "pds:reference"]);
-    server = await starting;
+      await allBegan();
+      await release(["pds:alice", "pds:bob", "pds:reference"]);
+      server = await starting;
 
-    const alice = server.terrarium.account("alice");
-    const profile = await fetch(
-      `${alice?.local ?? ""}/xrpc/com.atproto.repo.getRecord?repo=${alice?.did ?? ""}&collection=${PROFILE.collection}&rkey=self`
-    );
+      const alice = server.terrarium.account("alice");
+      const profile = await fetch(
+        `${alice?.local ?? ""}/xrpc/com.atproto.repo.getRecord?repo=${alice?.did ?? ""}&collection=${PROFILE.collection}&rkey=self`
+      );
 
-    expect(server.terrarium.accounts()).toEqual(before);
-    await expectEachOnItsOwn(server.terrarium, server.terrarium.accounts());
-    await expect(profile.json()).resolves.toMatchObject({
-      value: PROFILE.record
-    });
-  }, 120_000);
+      expect(server.terrarium.accounts()).toEqual(before);
+      await expectEachOnItsOwn(server.terrarium, server.terrarium.accounts());
+      await expect(profile.json()).resolves.toMatchObject({
+        value: PROFILE.record
+      });
+    },
+    REFERENCE_MS
+  );
 });
 
 const worker = {
@@ -346,7 +354,7 @@ describe("a sandbox whose group hosts start together", () => {
       groupHost: [{ worker }, { name: "guilds", worker }]
     });
 
-    await allArrived();
+    await allBegan();
     await release(["host:guilds", "host:groups"]);
     server = await starting;
 
@@ -461,8 +469,10 @@ describe("a sandbox with a component that can't start", () => {
       failing: "pds:bob",
       groupHost: undefined,
       fail: async (): Promise<void> => {
-        await allArrived();
+        await allBegan();
         await release(["pds:alice"]);
+        // Once it's running, so there's a workerd to stop.
+        await gates.get("pds:bob")?.started.promise;
         gates.get("pds:bob")?.go.reject(new Error("bob's workerd fell over"));
       }
     },
@@ -470,7 +480,7 @@ describe("a sandbox with a component that can't start", () => {
       failing: "host:groups",
       groupHost: { worker: missingWorker },
       fail: async (): Promise<void> => {
-        await allArrived();
+        await allBegan();
         await release(["pds:alice", "pds:bob"]);
       }
     }
