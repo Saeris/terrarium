@@ -505,11 +505,11 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | Request                                                                                 | Does                                                        |
 | --------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | `GET /accounts`                                                                         | Every account                                               |
-| `POST /accounts` `{ name, handle?, password?, engine? }`                                | A new account, on its own Cirrus or the reference PDS       |
+| `POST /accounts` `{ name, handle?, password?, engine? }`, or a list, made at once       | A new account, on its own Cirrus or the reference PDS       |
 | `GET /accounts/:name`                                                                   | One account                                                 |
 | `POST /accounts/:name/records`                                                          | Seed records, as in a seed file                             |
 | `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]`                               | Publish lexicons from the account                           |
-| `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` | The group hosts' groups, and a new one                      |
+| `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` | The group hosts' groups, and a new one, or several at once  |
 | `GET /groups/:name`                                                                     | One group                                                   |
 | `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`                 | An account asks to join, then its founder lets it in        |
 | `POST /groups/:name/confirm` `{ account }`                                              | The account's side of its membership, as its app writes it  |
