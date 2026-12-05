@@ -2,9 +2,20 @@ import { spawn } from "node:child_process";
 import { connect, createServer, Socket, type Server } from "node:net";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { connect as tlsConnect, TLSSocket } from "node:tls";
+import {
+  connect as tlsConnect,
+  createSecureContext,
+  TLSSocket
+} from "node:tls";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it
+} from "vite-plus/test";
 import { WebSocket } from "ws";
 import { formatSummary } from "../events";
 import type { Unowned } from "../hosts";
@@ -472,6 +483,11 @@ describe("a browser's connection the proxy decrypts", () => {
 
   beforeAll(async () => {
     terrarium = await createTerrarium();
+  });
+
+  // A made-up session leaves more than one error, and a connection takes one: what's left would fail whatever OpenSSL does next in the next test, such as reading a key. Making a secure context clears it.
+  afterEach(() => {
+    createSecureContext();
   });
 
   afterAll(async () => {
