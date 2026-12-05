@@ -663,4 +663,44 @@ describe("a browser's connection the proxy decrypts", () => {
       await proxy.close();
     }
   }, 15_000);
+
+  // A browser cancels a request it no longer wants, such as a search typed past, by resetting its connection: that's the browser going, as when it navigates away, and a failure in the log would bury the one that matters.
+  it("records nothing when a browser resets its connection while its request is being answered", async () => {
+    let answered = 0;
+
+    terrarium.mount("typeahead.example.test", async () => {
+      await sleep(200);
+      answered += 1;
+
+      return new Response("no longer wanted");
+    });
+
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 0,
+      upgrade: () => undefined
+    });
+    const { next, say, close } = browserTo(
+      proxy,
+      "typeahead.example.test",
+      "/search"
+    );
+    const { seq: since } = terrarium.events.mark("typing past a search");
+
+    try {
+      await expect(next()).resolves.toBe("ready");
+      say();
+      await sleep(50);
+      say("reset");
+      await expect(next()).resolves.toBe("closed");
+      await expect.poll(() => answered).toBe(1);
+
+      await expect(
+        terrarium.events.list({ since, failed: true })
+      ).resolves.toEqual([]);
+    } finally {
+      close();
+      await proxy.close();
+    }
+  }, 15_000);
 });

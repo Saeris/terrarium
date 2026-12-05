@@ -267,7 +267,7 @@ export const startProxy = async (
   const decrypters = new Map<string, TlsServer>();
   /** The host each decrypted connection was opened to, since a request on it names only its path. */
   const targets = new WeakMap<object, string>();
-  /** The TLS error that ended each decrypted connection that ended in one. */
+  /** The OpenSSL error that ended each decrypted connection that ended in one. */
   const failures = new WeakMap<object, string>();
   const sockets = new WebSocketServer({ noServer: true });
   /** Every connection a browser has opened a tunnel on, which the servers stop counting as theirs once it's a tunnel, so closing ends them itself. Otherwise closing waits for the browser to close each one, and forever for a tunnel whose far end hung up: that one isn't read any more, so a browser that says anything more on it before it goes is never heard to go. */
@@ -288,7 +288,11 @@ export const startProxy = async (
 
     decrypter.on("secureConnection", (tls) => {
       tls.on("error", (error) => {
-        failures.set(tls, error.message.trim());
+        // OpenSSL's, which says what it was about. A browser resetting the connection is a browser going away, not a failure.
+        if ("library" in error) {
+          failures.set(tls, error.message.trim());
+        }
+
         tls.destroy();
       });
       targets.set(tls, target);
