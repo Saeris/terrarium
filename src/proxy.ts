@@ -267,6 +267,8 @@ export const startProxy = async (
   const decrypters = new Map<string, TlsServer>();
   /** The host each decrypted connection was opened to, since a request on it names only its path. */
   const targets = new WeakMap<object, string>();
+  /** The OpenSSL error that ended each decrypted connection that ended in one. */
+  const failures = new WeakMap<object, string>();
   const sockets = new WebSocketServer({ noServer: true });
   /** Every connection a browser has opened a tunnel on, which the servers stop counting as theirs once it's a tunnel, so closing ends them itself. Otherwise closing waits for the browser to close each one, and forever for a tunnel whose far end hung up: that one isn't read any more, so a browser that says anything more on it before it goes is never heard to go. */
   const tunnels = new Set<Socket>();
@@ -285,7 +287,12 @@ export const startProxy = async (
     });
 
     decrypter.on("secureConnection", (tls) => {
-      tls.on("error", () => {
+      tls.on("error", (error) => {
+        // OpenSSL's, which says what it was about. A browser resetting the connection is a browser going away, not a failure.
+        if ("library" in error) {
+          failures.set(tls, error.message.trim());
+        }
+
         tls.destroy();
       });
       targets.set(tls, target);
@@ -303,14 +310,63 @@ export const startProxy = async (
     DOH_HOSTS.has(hostname) ||
     terrarium.accounts().some(({ handle }) => handle === hostname);
 
+  /** A request whose connection a TLS error ended before its answer reached the browser, in the log with what became of it, since the browser may send it again: handed on to whatever answers it, once, or not handed on at all. */
+  const undelivered = (
+    request: Request,
+    handedOn: boolean,
+    failure: string
+  ): void => {
+    const { origin, pathname } = new URL(request.url);
+
+    terrarium.events.record({
+      kind: "request",
+      from,
+      failed: true,
+      data: {
+        method: request.method,
+        url: `${origin}${pathname}`,
+        ms: 0,
+        error: {
+          name: "ConnectionFailed",
+          message: handedOn
+            ? `The connection to the browser failed before the answer reached it, after the request was handed on (${failure}).`
+            : `The connection to the browser failed as the request came in, so it wasn't handed on, for the browser to send again (${failure}).`
+        }
+      }
+    });
+  };
+
   const answer = async (
     request: Request,
     outgoing: ServerResponse
   ): Promise<Response> => {
-    // In flight until its answer has been written to the browser's connection, or the connection has closed: an answer the sandbox gave that never reached the browser is otherwise one the log says was answered. A browser already gone while its request was read has nothing to be delivered.
-    if (!outgoing.destroyed) {
-      outgoing.once("close", terrarium.events.hold(request));
+    // Handed on only once the read that brought it in is done with the connection. A TLS error left on this thread by anything else in the process is taken by that read after the request is already out of it, and ends the connection; a browser sends the request again on another, so whatever answers it has to hear it from there, not from here as well.
+    await new Promise(setImmediate);
+
+    const { socket } = outgoing;
+
+    if (socket === null || socket.destroyed) {
+      const failure = socket === null ? undefined : failures.get(socket);
+
+      if (failure !== undefined) {
+        undelivered(request, false, failure);
+      }
+
+      throw new Error("The connection ended before its request was handed on.");
     }
+
+    // In flight until its answer has been written to the browser's connection, or the connection has closed: an answer the sandbox gave that never reached the browser is otherwise one the log says was answered.
+    const release = terrarium.events.hold(request);
+
+    outgoing.once("close", () => {
+      release();
+
+      const failure = failures.get(socket);
+
+      if (failure !== undefined && !outgoing.writableFinished) {
+        undelivered(request, true, failure);
+      }
+    });
 
     return terrarium.owns(request.url)
       ? terrarium.fetch(request, { from })

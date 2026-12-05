@@ -2,11 +2,23 @@ import { spawn } from "node:child_process";
 import { connect, createServer, Socket, type Server } from "node:net";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { connect as tlsConnect, TLSSocket } from "node:tls";
+import {
+  connect as tlsConnect,
+  createSecureContext,
+  TLSSocket
+} from "node:tls";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it
+} from "vite-plus/test";
 import { WebSocket } from "ws";
 import { formatSummary } from "../events";
+import type { Unowned } from "../hosts";
 import { startProxy, type Proxy } from "../proxy";
 import { createTerrarium, type Terrarium } from "../terrarium";
 
@@ -403,11 +415,81 @@ describe("an answer the proxy has yet to deliver", () => {
   }, 30_000);
 });
 
+/** A browser in a process of its own (`./fixtures/browser/connection.js`), with a connection through the proxy to `host`, asking for `path` there. */
+const browserTo = (proxy: Proxy, host?: string, path?: string) => {
+  const browser = spawn(
+    process.execPath,
+    [
+      fileURLToPath(
+        new URL("./fixtures/browser/connection.js", import.meta.url)
+      ),
+      proxy.url,
+      proxy.ca,
+      ...(host === undefined ? [] : [host]),
+      ...(path === undefined ? [] : [path])
+    ],
+    { stdio: ["pipe", "pipe", "inherit"] }
+  );
+  const said: string[] = [];
+  let heard = 0;
+
+  createInterface({ input: browser.stdout }).on("line", (line) => {
+    said.push(line);
+  });
+
+  /** What the browser says next, or `silent` when it's said nothing for two seconds. */
+  const next = async (): Promise<string> => {
+    for (let waited = 0; waited < 2000; waited += 20) {
+      const line = said[heard];
+
+      if (line !== undefined) {
+        heard += 1;
+
+        return line;
+      }
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- waiting for the browser to say something.
+      await sleep(20);
+    }
+
+    return "silent";
+  };
+
+  /** Send a request, or with `garble` what isn't TLS. */
+  const say = (line = ""): void => {
+    browser.stdin.write(`${line}\n`);
+  };
+
+  return {
+    next,
+    say,
+    /** Send a request, and hear what the browser says first. */
+    ask: async (): Promise<string> => {
+      say();
+
+      return next();
+    },
+    close: () => browser.kill()
+  };
+};
+
+/** An error left on this thread's OpenSSL, as Mock Service Worker's made-up session leaves one where Node leaks it, for the next TLS connection in the thread that reads to take as its own. */
+const strayTlsError = (): void => {
+  new TLSSocket(new Socket(), {
+    session: Buffer.from("mocked session")
+  }).destroy();
+};
+
 describe("a browser's connection the proxy decrypts", () => {
   let terrarium: Terrarium;
 
   beforeAll(async () => {
     terrarium = await createTerrarium();
+  });
+
+  // A made-up session leaves more than one error, and a connection takes one: what's left would fail whatever OpenSSL does next in the next test, such as reading a key. Making a secure context clears it.
+  afterEach(() => {
+    createSecureContext();
   });
 
   afterAll(async () => {
@@ -423,55 +505,13 @@ describe("a browser's connection the proxy decrypts", () => {
       port: 0,
       upgrade: () => undefined
     });
-    const browser = spawn(
-      process.execPath,
-      [
-        fileURLToPath(
-          new URL("./fixtures/browser/connection.js", import.meta.url)
-        ),
-        proxy.url,
-        proxy.ca
-      ],
-      { stdio: ["pipe", "pipe", "inherit"] }
-    );
-    const said: string[] = [];
-    let heard = 0;
-
-    createInterface({ input: browser.stdout }).on("line", (line) => {
-      said.push(line);
-    });
-
-    /** What the browser says next, or `silent` when it's said nothing for two seconds. */
-    const next = async (): Promise<string> => {
-      for (let waited = 0; waited < 2000; waited += 20) {
-        const line = said[heard];
-
-        if (line !== undefined) {
-          heard += 1;
-
-          return line;
-        }
-
-        // oxlint-disable-next-line eslint/no-await-in-loop -- waiting for the browser to say something.
-        await sleep(20);
-      }
-
-      return "silent";
-    };
-    const ask = async (): Promise<string> => {
-      browser.stdin.write("\n");
-
-      return next();
-    };
+    const { next, ask, close } = browserTo(proxy);
 
     try {
       await expect(next()).resolves.toBe("ready");
       await expect(ask()).resolves.toBe("answered");
 
-      // An error left on this thread's OpenSSL, as Mock Service Worker's made-up session leaves one.
-      new TLSSocket(new Socket(), {
-        session: Buffer.from("mocked session")
-      }).destroy();
+      strayTlsError();
 
       const outcomes: string[] = [];
 
@@ -492,7 +532,174 @@ describe("a browser's connection the proxy decrypts", () => {
         "this Node left no OpenSSL error behind for the connection to take"
       );
     } finally {
-      browser.kill();
+      close();
+      await proxy.close();
+    }
+  }, 15_000);
+
+  // Seen as an OAuth callback reaching an app twice when two end-to-end test files ran side by side: the app answered the first and spent the sign-in's single-use state, then refused the second with "this browser did not start that sign-in". The error is taken by the read that brings the request in, after the request is already on its way to the app, so the connection ends with the app answering a request whose answer can't be delivered. A browser sends a request again when a connection it has had an answer on ends before any of the next one's answer has come: the app has to hear it once, not once for each time the browser sends it. The group host's proxy is the same proxy, refusing what the sandbox doesn't own.
+  it.for<{ proxy: string; unowned: Unowned; host: string }>([
+    { proxy: "a browser's", unowned: "network", host: "once.example.test" },
+    { proxy: "the group host's", unowned: "refuse", host: "host.example.test" }
+  ])(
+    "never hands the app a request twice because the connection it came in on failed: $proxy proxy",
+    { timeout: 15_000 },
+    async ({ unowned, host }, { skip }) => {
+      let handled = 0;
+
+      // Answered once it has been to somewhere else and back, as a sign-in's callback answers once it has exchanged its code for tokens: by then the read that brought the request in is long done.
+      terrarium.mount(host, async () => {
+        handled += 1;
+        await sleep(50);
+
+        return new Response("signed in");
+      });
+
+      const proxy = await startProxy(terrarium, {
+        host: "127.0.0.1",
+        port: 0,
+        upgrade: () => undefined,
+        unowned
+      });
+      const { next, ask, close } = browserTo(proxy, host, "/callback");
+      const { seq: since } = terrarium.events.mark("signing in");
+
+      try {
+        await expect(next()).resolves.toBe("ready");
+        await expect(ask()).resolves.toBe("answered");
+
+        strayTlsError();
+
+        const outcomes = [await ask()];
+
+        while (!["answered", "silent"].includes(outcomes.at(-1) ?? "")) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- what the browser says, one thing after another, until it has its answer.
+          outcomes.push(await next());
+        }
+
+        // The browser had its answer, and the app heard each of its two requests once.
+        expect(outcomes.at(-1)).toBe("answered");
+        expect(handled).toBe(2);
+        // As in the test above: where this Node left no error behind, nothing failed for the proxy to be safe from.
+        skip(
+          !outcomes.includes("resent"),
+          "this Node left no OpenSSL error behind for the connection to take"
+        );
+        // And the log says what became of the request the failed connection brought in, without anyone having to look for it.
+        await expect(
+          terrarium.events.list({ since, failed: true })
+        ).resolves.toEqual([
+          expect.objectContaining({
+            data: expect.objectContaining({
+              method: "GET",
+              url: `https://${host}/callback`,
+              error: {
+                name: "ConnectionFailed",
+                message: expect.stringMatching(
+                  /^The connection to the browser failed as the request came in, so it wasn't handed on, for the browser to send again \(.*ASN1.*\)\.$/u
+                )
+              }
+            })
+          })
+        ]);
+      } finally {
+        close();
+        await proxy.close();
+      }
+    }
+  );
+
+  // The app has the request and will answer it, but the connection the answer would go back on has failed: nothing about that is the app's to report, so the proxy says it, or an answer the log calls given simply never arrives.
+  it("says in the log when a connection fails after its request was handed on, before the answer reached the browser", async () => {
+    let handled = 0;
+
+    terrarium.mount("slow-answer.example.test", async () => {
+      handled += 1;
+      await sleep(200);
+
+      return new Response("too late");
+    });
+
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 0,
+      upgrade: () => undefined
+    });
+    const { next, say, close } = browserTo(
+      proxy,
+      "slow-answer.example.test",
+      "/page"
+    );
+    const { seq: since } = terrarium.events.mark("answering slowly");
+
+    try {
+      await expect(next()).resolves.toBe("ready");
+      // The request, then, while the app is still answering it, what fails the connection.
+      say();
+      await expect.poll(() => handled).toBe(1);
+      say("garble");
+      await expect(next()).resolves.toBe("closed");
+
+      await expect
+        .poll(async () => terrarium.events.list({ since, failed: true }))
+        .toEqual([
+          expect.objectContaining({
+            from: "proxy",
+            data: expect.objectContaining({
+              method: "GET",
+              url: "https://slow-answer.example.test/page",
+              error: {
+                name: "ConnectionFailed",
+                message: expect.stringMatching(
+                  /^The connection to the browser failed before the answer reached it, after the request was handed on \(.+\)\.$/u
+                )
+              }
+            })
+          })
+        ]);
+      expect(handled).toBe(1);
+    } finally {
+      close();
+      await proxy.close();
+    }
+  }, 15_000);
+
+  // A browser cancels a request it no longer wants, such as a search typed past, by resetting its connection: that's the browser going, as when it navigates away, and a failure in the log would bury the one that matters.
+  it("records nothing when a browser resets its connection while its request is being answered", async () => {
+    let answered = 0;
+
+    terrarium.mount("typeahead.example.test", async () => {
+      await sleep(200);
+      answered += 1;
+
+      return new Response("no longer wanted");
+    });
+
+    const proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 0,
+      upgrade: () => undefined
+    });
+    const { next, say, close } = browserTo(
+      proxy,
+      "typeahead.example.test",
+      "/search"
+    );
+    const { seq: since } = terrarium.events.mark("typing past a search");
+
+    try {
+      await expect(next()).resolves.toBe("ready");
+      say();
+      await sleep(50);
+      say("reset");
+      await expect(next()).resolves.toBe("closed");
+      await expect.poll(() => answered).toBe(1);
+
+      await expect(
+        terrarium.events.list({ since, failed: true })
+      ).resolves.toEqual([]);
+    } finally {
+      close();
       await proxy.close();
     }
   }, 15_000);

@@ -3,6 +3,7 @@ import nodeHttp, { type ClientRequest, type RequestOptions } from "node:http";
 import nodeHttps from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
+import tls from "node:tls";
 import { callbackify } from "node:util";
 import { passthrough } from "msw";
 import { http } from "msw/http";
@@ -78,6 +79,21 @@ const isJetstreamUpgrade = (options: unknown): options is RequestOptions => {
     )
   );
 };
+
+/** The TLS session Mock Service Worker makes up for each connection it answers: what it ends with, alone or inside the wrapping Node gives the sessions it hands out. */
+const MADE_UP_SESSION = Buffer.from("mocked session");
+
+/** `tls.connect`'s arguments, without a session Mock Service Worker made up. `fetch` and `https`'s agents keep the session each connection to a host brings and offer it back on their next connection there, and OpenSSL can't read a made-up one: some Nodes leave its errors on the thread until that connection is answered, and any TLS connection in the thread that reads meanwhile, such as one the proxy for browsers decrypts, takes them as its own and fails. Without it, a connection is made exactly as it would be after OpenSSL had refused the session. */
+const withoutMadeUpSession = (args: unknown[]): unknown[] =>
+  args.map((arg) =>
+    typeof arg === "object" &&
+    arg !== null &&
+    "session" in arg &&
+    Buffer.isBuffer(arg.session) &&
+    arg.session.subarray(-MADE_UP_SESSION.length).equals(MADE_UP_SESSION)
+      ? { ...arg, session: undefined }
+      : arg
+  );
 
 /** A TXT lookup that failed, as `node:dns` reports one, so a resolver takes it as no such record. */
 const dnsError = (name: string, code: string, detail = ""): Error =>
@@ -380,6 +396,17 @@ export const intercept = async ({
       });
     }
 
+    /** This process's own TLS connections, which `fetch` and `https` make through `tls.connect`. */
+    const connecting = tls.connect;
+
+    Object.defineProperty(tls, "connect", {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: (...args: unknown[]): tls.TLSSocket =>
+        Reflect.apply(connecting, tls, withoutMadeUpSession(args))
+    });
+
     // So modules that imported them by name, as `@atproto/identity` does, get these too.
     syncBuiltinESMExports();
 
@@ -411,6 +438,12 @@ export const intercept = async ({
           });
         }
 
+        Object.defineProperty(tls, "connect", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: connecting
+        });
         syncBuiltinESMExports();
         Reflect.set(globalThis, ACTIVE, false);
       }
