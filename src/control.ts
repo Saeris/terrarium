@@ -8,16 +8,17 @@ import {
 } from "./events";
 import type { Proxy } from "./proxy";
 import type { Account, Terrarium } from "./terrarium";
+import { together } from "./together";
 
 /**
  * The control API: how the CLI, a test or an agent asks a running sandbox for accounts and fills them with records. Plain JSON over HTTP, so `curl` works as well as the CLI.
  *
  * - `GET /accounts`: every account, with its DID, handle, PDS URL and password.
- * - `POST /accounts` `{ name, handle?, password?, engine? }`: a new account, on its own Cirrus or on the reference PDS.
+ * - `POST /accounts` `{ name, handle?, password?, engine? }`: a new account, on its own Cirrus or on the reference PDS. Or a list of them, made at once, and listed and given ports in the order they're given, as one after another would be.
  * - `GET /accounts/:name`
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
  * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
- * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }`, `GET /groups/:name`: groups on the sandbox's group hosts.
+ * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` or a list of them, made at once and listed in the order given, `GET /groups/:name`: groups on the sandbox's group hosts.
  * - `POST /groups/:name/join` `{ account }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, and the group's founder lets it in.
  * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
@@ -62,6 +63,12 @@ const seedSchema = v.union([
   )
 ]);
 
+/** One account, or several to make at once. */
+const newAccountsSchema = v.union([
+  newAccountSchema,
+  v.array(newAccountSchema)
+]);
+
 const newGroupSchema = v.object({
   name: v.string(),
   founder: v.string(),
@@ -83,6 +90,9 @@ const newGroupSchema = v.object({
   members: v.optional(v.record(v.string(), v.array(v.string()))),
   host: v.optional(v.string())
 });
+
+/** One group, or several to make at once. */
+const newGroupsSchema = v.union([newGroupSchema, v.array(newGroupSchema)]);
 
 const memberSchema = v.object({
   account: v.string(),
@@ -155,14 +165,21 @@ const groups = async (
   action: string | undefined
 ): Promise<Response> => {
   if (name === undefined || name === "") {
-    return request.method === "POST"
-      ? json(
-          await terrarium.createGroup(
-            v.parse(newGroupSchema, await request.json())
-          ),
-          201
-        )
-      : json(terrarium.groups());
+    if (request.method !== "POST") {
+      return json(terrarium.groups());
+    }
+
+    const asked = v.parse(newGroupsSchema, await request.json());
+
+    // Each asked for in the order given, which is the order they're listed in, whichever is made first.
+    return json(
+      Array.isArray(asked)
+        ? await together(
+            asked.map(async (group) => terrarium.createGroup(group))
+          )
+        : await terrarium.createGroup(asked),
+      201
+    );
   }
 
   const group = terrarium.group(name);
@@ -410,16 +427,23 @@ export const control =
       }
 
       if (name === undefined || name === "") {
-        return request.method === "POST"
-          ? json(
-              shown(
-                await terrarium.createAccount(
-                  v.parse(newAccountSchema, await request.json())
+        if (request.method !== "POST") {
+          return json(terrarium.accounts().map(shown));
+        }
+
+        const asked = v.parse(newAccountsSchema, await request.json());
+
+        // Each asked for in the order given, which is the order they're listed in and given ports by, whichever is ready first.
+        return json(
+          Array.isArray(asked)
+            ? (
+                await together(
+                  asked.map(async (account) => terrarium.createAccount(account))
                 )
-              ),
-              201
-            )
-          : json(terrarium.accounts().map(shown));
+              ).map(shown)
+            : shown(await terrarium.createAccount(asked)),
+          201
+        );
       }
 
       const account = terrarium.account(name);

@@ -77,22 +77,58 @@ const call = async (
     })
   });
 
-/** One of the config's accounts on the sandbox at `url`: made if it's missing, then given its records and lexicons. */
-const provisionOne = async (
+/** The config's accounts, as the sandbox at `url` has them: each found, or made if it's missing. Those missing are made at once, asked for in the config's order, which is the order the sandbox lists them in and gives them ports by, as it would one after another. */
+const accountsOn = async (
   url: string,
-  name: string,
-  { records = [], lexicons = [], ...account }: AccountConfig
-): Promise<Account> => {
-  const found = await call(url, `/accounts/${name}`);
-  const made = found.ok
-    ? found
-    : await call(url, "/accounts", { name, ...account });
+  accounts: ReadonlyArray<readonly [string, AccountConfig]>
+): Promise<Account[]> => {
+  const found = await Promise.all(
+    accounts.map(async ([name]) => {
+      const response = await call(url, `/accounts/${name}`);
 
-  if (!made.ok) {
-    throw new Error(`Terrarium couldn't make ${name}: ${await made.text()}`);
+      return response.ok
+        ? v.parse(accountSchema, await response.json())
+        : undefined;
+    })
+  );
+  const missing = accounts.filter((_, at) => found[at] === undefined);
+  const made =
+    missing.length === 0
+      ? undefined
+      : await call(
+          url,
+          "/accounts",
+          missing.map(([name, { records: _, lexicons: __, ...account }]) => ({
+            name,
+            ...account
+          }))
+        );
+
+  if (made && !made.ok) {
+    throw new Error(
+      `Terrarium couldn't make ${missing.map(([name]) => name).join(", ")}: ${await made.text()}`
+    );
   }
 
-  const ready = v.parse(accountSchema, await made.json());
+  const madeNow = made
+    ? v.parse(v.array(accountSchema), await made.json())
+    : [];
+
+  return accounts.flatMap(([name], at) => {
+    const account =
+      found[at] ?? madeNow.find((candidate) => candidate.name === name);
+
+    return account === undefined ? [] : [account];
+  });
+};
+
+/** One of the config's accounts' records, written to its repo. */
+const writeRecords = async (
+  url: string,
+  ready: Account,
+  records: NonNullable<AccountConfig["records"]>
+): Promise<void> => {
+  const { name } = ready;
   const seed = typeof records === "function" ? await records(ready) : records;
   const unkeyed = seed.find(({ rkey }) => rkey === undefined);
 
@@ -111,7 +147,14 @@ const provisionOne = async (
       );
     }
   }
+};
 
+/** One of the config's accounts' lexicons, published from it. */
+const publishLexicons = async (
+  url: string,
+  name: string,
+  lexicons: readonly LexiconDocument[]
+): Promise<void> => {
   if (lexicons.length > 0) {
     const published = await call(url, `/accounts/${name}/lexicons`, lexicons);
 
@@ -121,25 +164,31 @@ const provisionOne = async (
       );
     }
   }
-
-  return ready;
 };
 
-/** One of the config's groups on the sandbox at `url`, made if it's missing. */
-const provisionGroup = async (
+/** The config's groups on the sandbox at `url`, those missing made at once, asked for in the config's order, which is the order the sandbox lists them in. */
+const makeGroups = async (
   url: string,
-  name: string,
-  group: GroupConfig
+  groups: ReadonlyArray<readonly [string, GroupConfig]>
 ): Promise<void> => {
-  if ((await call(url, `/groups/${name}`)).ok) {
+  const there = await Promise.all(
+    groups.map(async ([name]) => (await call(url, `/groups/${name}`)).ok)
+  );
+  const missing = groups.filter((_, at) => there[at] !== true);
+
+  if (missing.length === 0) {
     return;
   }
 
-  const made = await call(url, "/groups", { name, ...group });
+  const made = await call(
+    url,
+    "/groups",
+    missing.map(([name, group]) => ({ name, ...group }))
+  );
 
   if (!made.ok) {
     throw new Error(
-      `Terrarium couldn't make the group ${name}: ${await made.text()}`
+      `Terrarium couldn't make the group${missing.length > 1 ? "s" : ""} ${missing.map(([name]) => name).join(", ")}: ${await made.text()}`
     );
   }
 };
@@ -150,17 +199,23 @@ export const provision = async (
   accounts: TerrariumConfig["accounts"] = {},
   groups: TerrariumConfig["groups"] = {}
 ): Promise<Account[]> => {
-  const provisioned: Account[] = [];
+  const configs = Object.entries(accounts);
+  const provisioned = await accountsOn(url, configs);
 
-  for (const [name, account] of Object.entries(accounts)) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- one at a time, so each account gets the same PDS port every time the sandbox is made afresh.
-    provisioned.push(await provisionOne(url, name, account));
+  // Each into a repo of its own, so all at once.
+  await Promise.all(
+    provisioned.map(async (ready, at) =>
+      writeRecords(url, ready, configs[at]?.[1].records ?? [])
+    )
+  );
+
+  for (const [at, { name }] of provisioned.entries()) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- in the config's order, one after another: a domain's lexicons are one account's, and which account that is mustn't depend on which got there first.
+    await publishLexicons(url, name, configs[at]?.[1].lexicons ?? []);
   }
 
-  for (const [name, group] of Object.entries(groups)) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- each group's writes as its founder come one after another's.
-    await provisionGroup(url, name, group);
-  }
+  // Only once every account is there, since a group is made as its founder and joined by its members.
+  await makeGroups(url, Object.entries(groups));
 
   return provisioned;
 };
