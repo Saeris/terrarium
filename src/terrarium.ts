@@ -616,6 +616,21 @@ export const createTerrarium = async ({
   let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
+  /** Ports given to PDSes still starting, which nothing asked for meanwhile may be given too. */
+  const reserved = new Set<number>();
+  /** Accounts still being made, whose names and handles nothing asked for meanwhile may take too. */
+  const making: Array<{ readonly name: string; readonly handle: string }> = [];
+  /** When each account and group was asked for. */
+  const turns = new WeakMap<object, number>();
+  let asked = 0;
+  /** Put what was asked for into its list after everything asked for before it, whichever was made first: each list is in the order things were asked for, as it is when each is made after the one before. What the state file held was asked for before any of it. */
+  const inTurn = <T extends object>(list: T[], item: T, turn: number): void => {
+    turns.set(item, turn);
+
+    const later = list.findIndex((other) => (turns.get(other) ?? 0) > turn);
+
+    list.splice(later === -1 ? list.length : later, 0, item);
+  };
   /** Where a DID's document says it is now, as the sandbox's directory holds it: its PDS's host and its handle. Nothing for a DID that isn't a `did:plc`, which only its own host can say. */
   const identityOf = (
     did: string
@@ -985,14 +1000,15 @@ export const createTerrarium = async ({
     return kemKey;
   };
 
-  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, past the reference PDS's. */
+  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, or the last given to one still starting, past the reference PDS's. */
   const nextPdsPort = (): number => {
     let port =
       Math.max(
         ports.pds - 1,
         ...stored
           .filter((account) => account.engine !== "reference")
-          .map((account) => account.port)
+          .map((account) => account.port),
+        ...reserved
       ) + 1;
 
     while (port === state.reference?.port) {
@@ -1008,13 +1024,24 @@ export const createTerrarium = async ({
     api: Listening;
   }> => {
     if (!state.reference) {
-      state.reference = {
-        jwtSecret: randomBytes(32).toString("hex"),
-        adminPassword: randomBytes(16).toString("hex"),
-        rotationKey: await newKey(),
-        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports; otherwise on any, as Miniflare picks a Cirrus's.
-        port: listen ? nextPdsPort() : await freePort()
-      };
+      // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
+      const port = listen ? nextPdsPort() : await freePort();
+
+      if (listen) {
+        reserved.add(port);
+      }
+
+      try {
+        state.reference = {
+          jwtSecret: randomBytes(32).toString("hex"),
+          adminPassword: randomBytes(16).toString("hex"),
+          rotationKey: await newKey(),
+          port
+        };
+      } finally {
+        reserved.delete(port);
+      }
+
       await save();
     }
 
@@ -1385,9 +1412,17 @@ export const createTerrarium = async ({
       password = DEFAULT_PASSWORD,
       engine: on = "cirrus"
     }) {
+      // Where it's listed, and the port it's given, are this call's turn, whichever account asked for meanwhile is ready first.
+      asked += 1;
+
+      const turn = asked;
+
       v.parse(nameSchema, name);
 
-      if (stored.some((account) => account.name === name)) {
+      /** Every account there is or is being made, whose names and handles are taken. */
+      const taken = [...stored, ...making];
+
+      if (taken.some((account) => account.name === name)) {
         throw new Error(`There's already an account called ${name}.`);
       }
 
@@ -1396,7 +1431,7 @@ export const createTerrarium = async ({
         handle ??
           `${name}.${on === "reference" ? REFERENCE_HANDLE_DOMAIN : "test"}`
       );
-      const holder = byHandle(accountHandle);
+      const holder = taken.find((account) => account.handle === accountHandle);
 
       if (holder) {
         throw new Error(
@@ -1404,113 +1439,132 @@ export const createTerrarium = async ({
         );
       }
 
-      if (on === "reference") {
-        // The reference PDS checks a handle resolves to the account before it takes it, which only one under its own domain can before the account exists.
-        if (!accountHandle.endsWith(`.${REFERENCE_HANDLE_DOMAIN}`)) {
+      const claim = { name, handle: accountHandle };
+      /** Its PDS's port, once it's given one of its own. */
+      let port: number | undefined;
+
+      making.push(claim);
+
+      try {
+        if (on === "reference") {
+          // The reference PDS checks a handle resolves to the account before it takes it, which only one under its own domain can before the account exists.
+          if (!accountHandle.endsWith(`.${REFERENCE_HANDLE_DOMAIN}`)) {
+            throw new Error(
+              `An account on the reference PDS has a handle under .${REFERENCE_HANDLE_DOMAIN}, which that PDS vouches for itself: ${accountHandle} isn't one.`
+            );
+          }
+
+          const pds = await referencePds();
+          const created = await pds.fetch(
+            new Request(
+              `https://${REFERENCE_HOST}/xrpc/com.atproto.server.createAccount`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  handle: accountHandle,
+                  email: `${name}@${PDS_DOMAIN}`,
+                  password
+                })
+              }
+            )
+          );
+
+          if (!created.ok) {
+            throw new Error(
+              `The reference PDS refused ${name}: ${await created.text()}`
+            );
+          }
+
+          const account: StoredAccount = {
+            name,
+            did: v.parse(createdSchema, await created.json()).did,
+            handle: accountHandle,
+            endpoint: `https://${REFERENCE_HOST}`,
+            port: state.reference?.port ?? 0,
+            password,
+            engine: "reference"
+          };
+
+          inTurn(stored, account, turn);
+          await save();
+
+          return publicView(account);
+        }
+
+        if (groupHosts.has(name)) {
           throw new Error(
-            `An account on the reference PDS has a handle under .${REFERENCE_HANDLE_DOMAIN}, which that PDS vouches for itself: ${accountHandle} isn't one.`
+            `${name} is a group host's name, at https://${name}.${PDS_DOMAIN}, where the account's PDS would be.`
           );
         }
 
-        const pds = await referencePds();
-        const created = await pds.fetch(
-          new Request(
-            `https://${REFERENCE_HOST}/xrpc/com.atproto.server.createAccount`,
-            {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
-                handle: accountHandle,
-                email: `${name}@${PDS_DOMAIN}`,
-                password
-              })
+        // Taken before anything here waits, so an account asked for meanwhile is given the next.
+        port = nextPdsPort();
+        reserved.add(port);
+
+        const endpoint = `https://${name}.${PDS_DOMAIN}`;
+        const signingKey = await newKey();
+        const rotationKey = await newKey();
+        const kemKey = await newKemKey();
+        const genesis = await signOperation(
+          {
+            type: "plc_operation",
+            prev: null,
+            alsoKnownAs: [`at://${accountHandle}`],
+            rotationKeys: [
+              await (await keyFrom(rotationKey)).exportPublicKey("did")
+            ],
+            verificationMethods: {
+              atproto: await (await keyFrom(signingKey)).exportPublicKey("did"),
+              atproto_kem: await (
+                await kemKeyFrom(kemKey)
+              ).exportPublicKey("did")
+            },
+            services: {
+              atproto_pds: { type: "AtprotoPersonalDataServer", endpoint }
             }
-          )
+          },
+          await keyFrom(rotationKey)
+        );
+        const did = await deriveDidFromGenesisOp(genesis);
+        const registered = await plc.fetch(
+          new Request(`https://${PLC_HOST}/${did}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(genesis)
+          })
         );
 
-        if (!created.ok) {
+        if (!registered.ok) {
           throw new Error(
-            `The reference PDS refused ${name}: ${await created.text()}`
+            `The PLC directory refused ${did}: ${await registered.text()}`
           );
         }
 
         const account: StoredAccount = {
           name,
-          did: v.parse(createdSchema, await created.json()).did,
+          did,
           handle: accountHandle,
-          endpoint: `https://${REFERENCE_HOST}`,
-          port: state.reference?.port ?? 0,
+          endpoint,
+          port,
           password,
-          engine: "reference"
+          signingKey,
+          rotationKey,
+          kemKey
         };
 
-        stored.push(account);
+        await start(account);
+        inTurn(stored, account, turn);
         await save();
 
         return publicView(account);
+      } finally {
+        making.splice(making.indexOf(claim), 1);
+
+        if (port !== undefined) {
+          reserved.delete(port);
+        }
       }
-
-      if (groupHosts.has(name)) {
-        throw new Error(
-          `${name} is a group host's name, at https://${name}.${PDS_DOMAIN}, where the account's PDS would be.`
-        );
-      }
-
-      const port = nextPdsPort();
-      const endpoint = `https://${name}.${PDS_DOMAIN}`;
-      const signingKey = await newKey();
-      const rotationKey = await newKey();
-      const kemKey = await newKemKey();
-      const genesis = await signOperation(
-        {
-          type: "plc_operation",
-          prev: null,
-          alsoKnownAs: [`at://${accountHandle}`],
-          rotationKeys: [
-            await (await keyFrom(rotationKey)).exportPublicKey("did")
-          ],
-          verificationMethods: {
-            atproto: await (await keyFrom(signingKey)).exportPublicKey("did"),
-            atproto_kem: await (await kemKeyFrom(kemKey)).exportPublicKey("did")
-          },
-          services: {
-            atproto_pds: { type: "AtprotoPersonalDataServer", endpoint }
-          }
-        },
-        await keyFrom(rotationKey)
-      );
-      const did = await deriveDidFromGenesisOp(genesis);
-      const registered = await plc.fetch(
-        new Request(`https://${PLC_HOST}/${did}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(genesis)
-        })
-      );
-
-      if (!registered.ok) {
-        throw new Error(
-          `The PLC directory refused ${did}: ${await registered.text()}`
-        );
-      }
-
-      const account: StoredAccount = {
-        name,
-        did,
-        handle: accountHandle,
-        endpoint,
-        port,
-        password,
-        signingKey,
-        rotationKey,
-        kemKey
-      };
-
-      await start(account);
-      stored.push(account);
-      await save();
-
-      return publicView(account);
     },
     async seed(name, records) {
       const account = stored.find((candidate) => candidate.name === name);
@@ -1636,6 +1690,10 @@ export const createTerrarium = async ({
       members = {},
       host: hostName
     }) {
+      // Where it's listed is this call's turn, whichever group asked for meanwhile is made first.
+      asked += 1;
+
+      const turn = asked;
       const on = groupHostOf(hostName);
       v.parse(nameSchema, name);
 
@@ -1654,7 +1712,7 @@ export const createTerrarium = async ({
       const group = { name, did, handle, founder, host: on.name };
 
       // Kept as soon as the host has it, so the sandbox's state never lacks a group its PLC directory and host know.
-      storedGroups.push(group);
+      inTurn(storedGroups, group, turn);
       await save();
 
       // The founder's side of their membership, as the app they made it with writes it.
