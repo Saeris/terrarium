@@ -1,11 +1,13 @@
 import { createServer } from "node:http";
 import { buffer } from "node:stream/consumers";
 import { WebSocketServer, type WebSocket } from "ws";
+import { once } from "./lifetime";
 
 /** A `fetch` handler on a socket, for the parts of Terrarium that aren't already listening (the control API, the PLC directory, Jetstream). */
 
-export interface Listening {
+export interface Listening extends AsyncDisposable {
   readonly url: string;
+  /** Stop listening, and end every connection and WebSocket on it, as the end of an `await using` scope does. Closing again waits on the first. */
   close(): Promise<void>;
 }
 
@@ -67,19 +69,21 @@ export const serve = async (
     server.listen(port, host, resolve);
   });
 
-  return {
-    url: origin,
-    close: async () =>
+  const close = once(
+    async () =>
       new Promise<void>((resolve) => {
         // Open sockets would hold the server open forever.
         for (const socket of sockets?.clients ?? []) {
           socket.terminate();
         }
 
+        sockets?.close();
         server.closeAllConnections();
         server.close(() => {
           resolve();
         });
       })
-  };
+  );
+
+  return { url: origin, close, [Symbol.asyncDispose]: close };
 };
