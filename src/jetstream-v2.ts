@@ -14,6 +14,9 @@ import type {
 
 export const SUBSCRIBE_EVENTS = "/xrpc/network.bsky.jetstream.subscribeEvents";
 
+/** What a client of either stream is told as Jetstream closes under it, with 1001, a server going away. */
+export const STOPPED = "Jetstream has stopped.";
+
 const ID = "network.bsky.jetstream.subscribeEvents";
 const KINDS = new Set(["commit", "identity", "account", "sync"]);
 /** A cursor this large is a time in unix microseconds, not a seq. */
@@ -189,6 +192,9 @@ export const subscribeEvents = (
     asked.filter,
     (event, seq) => {
       client.send(frame(payloadOf(event, seq)));
+    },
+    () => {
+      client.close(1001, STOPPED);
     }
   );
   const close = (): void => {
