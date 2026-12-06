@@ -10,12 +10,11 @@ import * as CID from "@atcute/cid";
 import { isCidLink, type CidLink } from "@atcute/cid";
 import * as v from "valibot";
 import type { NewEvent } from "./events";
-import { JETSTREAM_HOSTS } from "./hosts";
-import { STOPPED, SUBSCRIBE_EVENTS, subscribeEvents } from "./jetstream-v2";
+import { STOPPED } from "./jetstream-v2";
 import { undoing } from "./lifetime";
 
 /**
- * Jetstream: every PDS's firehose turned into JSON events, filtered by DID and collection, with a microsecond cursor to resume from. The same events and query parameters as Bluesky's Jetstream, so a client written against it works here unchanged: its `/subscribe`, and its v2 stream (`./jetstream-v2`).
+ * Jetstream: every PDS's firehose turned into JSON events, filtered by DID and collection, with a microsecond cursor to resume from. The same events and query parameters as Bluesky's Jetstream, so a client written against it works here unchanged: its `/subscribe`, and its v2 stream (`./jetstream-v2`), each answered on a client's socket by `./jetstream-socket`.
  *
  * There's no relay in between: each PDS's `subscribeRepos` feeds it directly, and it decides which host speaks for an account as a relay does, so an account that moves is carried from its new host and not its old one. What else a relay can do to a client (fall behind, or stop carrying an account altogether) is something to switch on (`pause`, `ignore`), not something that happens by accident.
  */
@@ -126,17 +125,6 @@ const RETAIN = 10_000;
 
 /** How long before it started, in microseconds, a client can ask to replay from without being told it may have missed something. A client starting with a sandbox often asks for what happened a little before now, which is before a sandbox started moments ago; nothing can be missing then but the last events of a sandbox restarted within that minute without its file. A file keeps the time a minute before it was first started, through restarts, until it drops events: then nothing before the oldest it keeps is vouched for. Bluesky's Jetstream keeps far more than a minute, so it never says so of a time that recent. */
 const STARTING = 60 * 1_000_000;
-
-/** Jetstream's query string, as a filter. */
-export const filterFrom = (url: URL): Filter => {
-  const cursor = url.searchParams.get("cursor");
-
-  return {
-    wantedDids: url.searchParams.getAll("wantedDids"),
-    wantedCollections: url.searchParams.getAll("wantedCollections"),
-    ...(cursor !== null && { cursor: Number(cursor) })
-  };
-};
 
 const matches = (filter: Filter, event: JetstreamEvent): boolean =>
   (filter.kinds === undefined ||
@@ -664,79 +652,5 @@ export const createJetstream = (
     seqAt(time) {
       return events.find(({ event }) => event.time_us >= time)?.seq ?? next;
     }
-  };
-};
-
-/** Bluesky's Jetstream path, which Terrarium's `JetstreamEvent`s are the messages of. */
-export const SUBSCRIBE = "/subscribe";
-
-/** Every address a client subscribes at, on each of Bluesky's hosts and both streams, as one pattern: what Mock Service Worker's `ws.link` takes, since each link it makes listens on a channel it shares across the process and never lets go. */
-export const JETSTREAM_SOCKETS = new RegExp(
-  `^wss://(?:${[...JETSTREAM_HOSTS].join("|")})(?:${SUBSCRIBE}|${SUBSCRIBE_EVENTS})$`.replaceAll(
-    ".",
-    "\\."
-  ),
-  "u"
-);
-
-/** A client's end of a Jetstream socket, as each interceptor has it. */
-export interface JetstreamClient {
-  send(frame: string): void;
-  close(code: number, reason: string): void;
-}
-
-/** What an interceptor tells Jetstream about the client. */
-export interface JetstreamConnection {
-  /** The client sent a frame. */
-  receive(): void;
-  /** The client went. */
-  close(): void;
-}
-
-/**
- * A client opening a socket at `url`, answered in the protocol its path asks for: `/subscribe`, or v2's `/xrpc/network.bsky.jetstream.subscribeEvents`. Undefined for any other path, for the interceptor to refuse in its own way. Every interceptor goes through here, so they all speak both.
- */
-export const accept = (
-  jetstream: Jetstream,
-  url: URL,
-  client: JetstreamClient
-): JetstreamConnection | undefined => {
-  if (url.pathname !== SUBSCRIBE && url.pathname !== SUBSCRIBE_EVENTS) {
-    return undefined;
-  }
-
-  // An interceptor can outlive the sandbox: a client that comes after it has gone is told at once, as a stopped server's are.
-  if (jetstream.closed) {
-    client.close(1001, STOPPED);
-
-    return {
-      receive() {
-        // Already closed.
-      },
-      close() {
-        // Nothing was subscribed.
-      }
-    };
-  }
-
-  if (url.pathname === SUBSCRIBE_EVENTS) {
-    return subscribeEvents(jetstream, url, client);
-  }
-
-  const stop = jetstream.subscribe(
-    filterFrom(url),
-    (event) => {
-      client.send(JSON.stringify(event));
-    },
-    () => {
-      client.close(1001, STOPPED);
-    }
-  );
-
-  return {
-    receive() {
-      // v1's options_update isn't emulated: what a client sends is ignored.
-    },
-    close: stop
   };
 };

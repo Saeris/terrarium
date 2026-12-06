@@ -2,7 +2,7 @@ import { join } from "node:path";
 import type { WebSocket } from "ws";
 import { createApps, type Apps } from "./apps";
 import { control } from "./control";
-import { accept, SUBSCRIBE } from "./jetstream";
+import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { once } from "./lifetime";
 import { startProxy, type Proxy } from "./proxy";

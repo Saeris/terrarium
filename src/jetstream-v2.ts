@@ -1,10 +1,5 @@
-import type {
-  Filter,
-  Jetstream,
-  JetstreamClient,
-  JetstreamConnection,
-  JetstreamEvent
-} from "./jetstream";
+import type { Filter, Jetstream, JetstreamEvent } from "./jetstream";
+import type { JetstreamClient, JetstreamConnection } from "./jetstream-socket";
 
 /**
  * Jetstream's v2 stream, `network.bsky.jetstream.subscribeEvents`: the same events as `/subscribe`, in the lexicon's shape. Each frame is `{ $type: "message", payload }`, every event carries a `seq` to resume from, and the filters are `kinds`, `dids` and `collections`. It's server-push only.

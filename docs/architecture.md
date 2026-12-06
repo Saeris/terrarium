@@ -210,6 +210,8 @@ Atmosphere Groups ([spec](https://atmospheregroups.org/spec/)) build on spaces: 
 
 Terrarium answers at the network's own hostnames. Whatever the code under test sends to `plc.directory`, an account's PDS, Bluesky's Jetstream and the other addresses below is handed to the sandbox by an interceptor: Mock Service Worker in a test's own process (`src/msw.ts`), a preload in another Node process (`src/register.ts`, `src/intercept.ts`), Playwright routes in a browser (`src/playwright.ts`), Miniflare's outbound service for a Worker (`src/miniflare.ts`), or an HTTPS proxy with its own certificate authority for a browser on the LAN (`src/proxy.ts`). Inside, `terrarium.fetch` routes by hostname (`route` in `src/terrarium.ts`).
 
+Each interceptor loads only what it uses, since every test file that imports one pays for what it loads. A client's Jetstream socket is answered by `src/jetstream-socket.ts`, apart from Jetstream's firehose decoding in `src/jetstream.ts`, and the names of a group host and of the reference PDS are in `src/engines/group-host-names.ts` and `src/engines/reference-names.ts`, apart from the engines, so the Playwright helper loads 8 modules where it loaded 224, Miniflare, node-forge and the group host engine among them. `src/__tests__/imports.spec.ts` fails if the Playwright, Vitest or Mock Service Worker helper comes to load Miniflare, node-forge or `ws` again.
+
 ```mermaid
 flowchart LR
   subgraph under["Code under test"]

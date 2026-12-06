@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,18 +11,13 @@ import * as v from "valibot";
 import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
 import { once } from "../lifetime";
+import { REFERENCE_HANDLE_DOMAIN, REFERENCE_HOST } from "./reference-names";
 
 /**
  * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs.
  *
  * It runs on Node with SQLite, in a process of its own preloaded with `@saeris/terrarium/register`: that keeps its requests, and the interception that catches them, out of the process the sandbox is in. Optional: install `@atproto/pds` (`^0.6.1`, the spaces beta) to use it.
  */
-
-/** Where every account on the reference PDS lives. */
-export const REFERENCE_HOST = "reference.terrarium.test";
-
-/** The domain its accounts' handles are under, as bsky.social's are under `.bsky.social`: it answers for these itself, and looks every other handle up as anyone would. */
-export const REFERENCE_HANDLE_DOMAIN = "reference.test";
 
 /** The release of `@atproto/pds` this engine is written against, at the same spaces beta (`@atproto/space` 0.1.0) as Cirrus 0.20.2's. */
 export const REFERENCE_VERSION = "0.6.1";
@@ -79,51 +73,6 @@ export interface ReferenceEngine {
 
 /** How long the reference PDS has to say it's ready: over twice the 80 seconds its first start took on a saturated machine (the README's figures), nearly all of it Node loading `@atproto/pds`. Past it, the start has hung, and waiting longer only holds up whatever is waiting on the sandbox. */
 const READY_MS = 180_000;
-
-/** A port nothing is listening on right now, as the system gives one. */
-const probePort = async (): Promise<number> =>
-  new Promise((resolve, reject) => {
-    const probe = createServer();
-
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const address = probe.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-
-      probe.close(() => {
-        resolve(port);
-      });
-    });
-  });
-
-/** How long a port handed out is kept from being handed out again: long enough for whatever asked to have bound it, the slowest being the reference PDS. */
-const HELD_MS = 60_000;
-
-/**
- * Hands out ports nothing is listening on, never the same one twice within `HELD_MS`: a port is free from when it's found until whatever asked for it binds it, and a sandbox starts several things at once, so the system could give two of them the same one. Another process can still take a port in that gap, which only what binds its own port avoids.
- */
-export const portsFrom = (
-  probe: () => Promise<number>
-): (() => Promise<number>) => {
-  const held = new Set<number>();
-
-  return async () => {
-    for (;;) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits for the one before it to have found a port already handed out.
-      const port = await probe();
-
-      if (!held.has(port)) {
-        held.add(port);
-        setTimeout(() => held.delete(port), HELD_MS).unref();
-
-        return port;
-      }
-    }
-  };
-};
-
-/** A port nothing is listening on, for a PDS, a group host or a console to take. */
-export const freePort = portsFrom(probePort);
 
 /** Headers that describe one hop, not the request. */
 const HOP_BY_HOP = new Set([
