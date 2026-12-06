@@ -10,7 +10,10 @@ import {
   PlcDidDocumentResolver,
   WellKnownHandleResolver
 } from "@atcute/identity-resolver";
+import type { Did, Nsid, SpaceRef } from "@atcute/lexicons/syntax";
 import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
+import { XrpcSpaceCredentialResolver } from "@atcute/space-client/credentials";
+import { SpaceReader } from "@atcute/space-client/reader";
 import {
   createSyncerInbox,
   credentialGet,
@@ -132,6 +135,29 @@ const answered = async (response: Response): Promise<Answer> => {
   } catch {
     return { status: response.status, said: text };
   }
+};
+
+/** Every record a sync of `reader`'s space finds, as `repo collection text`, and how it ended; a writer it couldn't sync shows as `repo outcome`. */
+const syncedBy = async (
+  reader: SpaceReader
+): Promise<{ records: string[]; result: unknown }> => {
+  const run = reader.sync();
+  const records: string[] = [];
+
+  for await (const outcome of run) {
+    if (outcome.type !== "synced") {
+      records.push(`${outcome.repo} ${outcome.type}`);
+    } else if (outcome.result.type === "snapshot") {
+      records.push(
+        ...outcome.result.records.map(
+          ({ collection, value }) =>
+            `${outcome.repo} ${collection} ${typeof value["text"] === "string" ? value["text"] : ""}`
+        )
+      );
+    }
+  }
+
+  return { records: records.toSorted(), result: run.result() };
 };
 
 /** atproto's memberspace policy, read by those it lists and written by them, and by anyone not listed when `publicWrite`. */
@@ -1374,6 +1400,40 @@ for (const host of KINDS) {
               .toSorted();
           };
 
+          /** A reader of `space` from a second client library, `@atcute/space-client`, which verifies every answer itself: its credential is in the name of whoever `delegate` asks a delegation token of. */
+          const readerOf = (
+            space: string,
+            delegate: (space: string) => Promise<Answer>
+          ): SpaceReader => {
+            const didResolver = new CompositeDidDocumentResolver({
+              methods: {
+                plc: new PlcDidDocumentResolver({ fetch: sandboxFetch })
+              }
+            });
+
+            return new SpaceReader({
+              space: space as SpaceRef,
+              didResolver,
+              fetch: sandboxFetch,
+              credentialResolver: new XrpcSpaceCredentialResolver({
+                didResolver,
+                fetch: sandboxFetch,
+                async delegationTokenProvider(ref) {
+                  const answer = await delegate(ref);
+                  const { token } = (answer.said ?? {}) as { token?: string };
+
+                  if (token === undefined) {
+                    throw new Error(
+                      `getDelegationToken: ${String(answer.status)} ${JSON.stringify(answer.said)}`
+                    );
+                  }
+
+                  return token;
+                }
+              })
+            });
+          };
+
           beforeAll(async () => {
             terrarium = await createTerrarium({
               groupHost: groupHost(await freePorts())
@@ -1519,6 +1579,55 @@ for (const host of KINDS) {
               // A plain member's roles reach nothing, but the list names dave.
               dave: { throughGroup: { reads: false }, ownName: { reads: true } }
             });
+          }, 240_000);
+
+          // What the host and the PDSes hand one client they must hand any: the same reads through a second client library, `@atcute/space-client`, which checks every record against the writer's MAC and decides from each error what to do next.
+          it("3b. gives another client library dave's own-name read of erin's letter, verified at her PDS, and the group's sync of the inbox's writers", async () => {
+            const space = madeInbox();
+            const own = readerOf(space, async (ref) =>
+              callAsSelf(dave, "com.atproto.space.getDelegationToken", {
+                params: { space: ref }
+              })
+            );
+            const group = readerOf(space, async (ref) =>
+              callAsClub(alice, "com.atproto.space.getDelegationToken", {
+                params: { space: ref }
+              })
+            );
+
+            await expect(
+              own.getRecord(erin.did as Did, LETTER as Nsid, letter?.rkey ?? "")
+            ).resolves.toMatchObject({ value: { text: letter?.text } });
+            await expect(syncedBy(group)).resolves.toEqual({
+              records: [`${erin.did} ${LETTER} ${letter?.text}`],
+              result: expect.objectContaining({
+                type: "completed",
+                complete: true,
+                failed: []
+              })
+            });
+          }, 240_000);
+
+          // A group's members space holds its roles and memberships in the group's repo at the host, and each member's confirmation in their own repo at their own PDS: an app showing who's in a group syncs it, as a member, across every one of those PDSes.
+          it("3c. is one of a group's spaces another client library syncs, its members space read in a member's name across each member's PDS", async () => {
+            const reader = readerOf(
+              `at:space/${club.did}/org.atgrp.members/self`,
+              async (ref) =>
+                callAsSelf(dave, "com.atproto.space.getDelegationToken", {
+                  params: { space: ref }
+                })
+            );
+            const { records, result } = await syncedBy(reader);
+
+            expect(result).toMatchObject({ type: "completed", failed: [] });
+            expect(records).toEqual(
+              expect.arrayContaining(
+                [bob, carol, dave].map(
+                  ({ did }) => `${did} org.atgrp.confirmation `
+                )
+              )
+            );
+            expect(records).toContain(`${club.did} org.atgrp.role `);
           }, 240_000);
 
           // An inbox open to every writer is still closed to every reader it doesn't name: a member whose roles don't reach it, an outsider, and the writer itself beyond its own repo.
