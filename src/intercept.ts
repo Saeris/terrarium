@@ -386,8 +386,15 @@ export const intercept = async ({
     // So modules that imported them by name, as `@atproto/identity` does, get these too.
     syncBuiltinESMExports();
 
+    let closed = false;
     const interception: Interception = {
       close() {
+        // Once: again, it would undo whatever interception was made since.
+        if (closed) {
+          return;
+        }
+
+        closed = true;
         server.close();
 
         for (const [target, value] of [
