@@ -16,6 +16,7 @@ const server = createServer((request, response) => {
       handleDomain: process.env.HANDLE_DOMAIN,
       consoleUrl: process.env.CONSOLE_URL,
       groupHost: process.env.GROUP_HOST,
+      dnsServers: process.env.DNS_SERVERS,
       pid: process.pid
     })
   );

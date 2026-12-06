@@ -1,11 +1,12 @@
 --- a/src/guard.rs
 +++ b/src/guard.rs
-@@ -156,7 +156,7 @@
-     /// `http`, the caller's builder (its timeouts, its user agent), held
-     /// to `guard` and built: once, and kept, so its connections pool.
-     pub fn new(guard: Guard, http: ClientBuilder) -> reqwest::Result<Guarded> {
--        let http = http.redirect(redirect::Policy::none()).no_proxy();
-+        let http = http.redirect(redirect::Policy::none());
-         let http = if guard.private {
-             http
-         } else {
+@@ -213,8 +213,7 @@
+     /// `options`: the redirects it follows, and the resolver it asks.
+     pub fn with(guard: Guard, http: ClientBuilder, options: Options) -> reqwest::Result<Guarded> {
+         let http = http
+-            .redirect(redirects(guard, options.redirects))
+-            .no_proxy();
++            .redirect(redirects(guard, options.redirects));
+         let http = match (guard.private, options.dns) {
+             (true, None) => http,
+             (true, Some(dns)) => http.dns_resolver2(dns),

@@ -1,3 +1,4 @@
+import { Resolver } from "node:dns/promises";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect } from "node:net";
@@ -46,6 +47,8 @@ interface Given {
   readonly handleDomain: string;
   readonly consoleUrl: string;
   readonly key: string;
+  /** A command's: the DNS servers it asks, `DNS_SERVERS`. */
+  readonly dnsServers?: string;
 }
 
 const ask = async (terrarium: Terrarium, url: string): Promise<string> =>
@@ -297,6 +300,19 @@ describe("several group hosts in one sandbox", () => {
     expect(told[0]?.key).not.toBe(told[1]?.key);
     // A sandbox with one host still names it here.
     expect(terrarium.groupHost).toBe("https://groups.terrarium.test");
+  });
+
+  // The reference host looks up who publishes an app's permission set or a space's type at the DNS servers it's given, over UDP: a host that's a command is given the sandbox's own, which answers as the network would, from the sandbox's records, Atmosphere Groups' among them.
+  it("gives a host that's a command a DNS server of the sandbox's, which answers its _lexicon records", async () => {
+    const { dnsServers = "" } = await given(
+      "https://clubs.terrarium.test/xrpc/given"
+    );
+    const resolver = new Resolver({ timeout: 2000, tries: 1 });
+
+    resolver.setServers([dnsServers]);
+    await expect(resolver.resolveTxt("_lexicon.atgrp.org")).resolves.toEqual([
+      [expect.stringMatching(/^did=did:plc:/u)]
+    ]);
   });
 
   // A group's handle is answered by the host that made it: answered by another, it would resolve to nothing, or to a DID that host doesn't hold.
