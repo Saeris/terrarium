@@ -80,8 +80,8 @@ export interface ReferenceEngine {
 /** How long the reference PDS has to say it's ready: over twice the 80 seconds its first start took on a saturated machine (the README's figures), nearly all of it Node loading `@atproto/pds`. Past it, the start has hung, and waiting longer only holds up whatever is waiting on the sandbox. */
 const READY_MS = 180_000;
 
-/** A port nothing is listening on, for the PDS to take. */
-export const freePort = async (): Promise<number> =>
+/** A port nothing is listening on right now, as the system gives one. */
+const probePort = async (): Promise<number> =>
   new Promise((resolve, reject) => {
     const probe = createServer();
 
@@ -95,6 +95,35 @@ export const freePort = async (): Promise<number> =>
       });
     });
   });
+
+/** How long a port handed out is kept from being handed out again: long enough for whatever asked to have bound it, the slowest being the reference PDS. */
+const HELD_MS = 60_000;
+
+/**
+ * Hands out ports nothing is listening on, never the same one twice within `HELD_MS`: a port is free from when it's found until whatever asked for it binds it, and a sandbox starts several things at once, so the system could give two of them the same one. Another process can still take a port in that gap, which only what binds its own port avoids.
+ */
+export const portsFrom = (
+  probe: () => Promise<number>
+): (() => Promise<number>) => {
+  const held = new Set<number>();
+
+  return async () => {
+    for (;;) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits for the one before it to have found a port already handed out.
+      const port = await probe();
+
+      if (!held.has(port)) {
+        held.add(port);
+        setTimeout(() => held.delete(port), HELD_MS).unref();
+
+        return port;
+      }
+    }
+  };
+};
+
+/** A port nothing is listening on, for a PDS, a group host or a console to take. */
+export const freePort = portsFrom(probePort);
 
 /** Headers that describe one hop, not the request. */
 const HOP_BY_HOP = new Set([
