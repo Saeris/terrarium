@@ -546,25 +546,20 @@ describe("the event log of a sandbox started again from its directory", () => {
     await first.fetch(new Request("https://nowhere.test/before"));
     await first.dispose();
 
-    const again = await createTerrarium({ dir });
+    await using again = await createTerrarium({ dir });
+    const kept = await again.events.list({ since: "before the restart" });
 
-    try {
-      const kept = await again.events.list({ since: "before the restart" });
-
-      expect(kept[0]).toMatchObject({
-        kind: "request",
-        data: { url: "https://nowhere.test/before" }
-      });
-      expect(kept.at(-1)).toMatchObject({
-        from: "terrarium",
-        data: { state: "ready" }
-      });
-      expect(kept.every((event, at) => event.seq === mark.seq + at + 1)).toBe(
-        true
-      );
-    } finally {
-      await again.dispose();
-    }
+    expect(kept[0]).toMatchObject({
+      kind: "request",
+      data: { url: "https://nowhere.test/before" }
+    });
+    expect(kept.at(-1)).toMatchObject({
+      from: "terrarium",
+      data: { state: "ready" }
+    });
+    expect(kept.every((event, at) => event.seq === mark.seq + at + 1)).toBe(
+      true
+    );
   });
 });
 

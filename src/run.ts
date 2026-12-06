@@ -25,17 +25,13 @@ export const run = async ({
   register = new URL("./register.mjs", import.meta.url),
   ...options
 }: RunOptions): Promise<number> => {
-  const started = (await isRunning(url))
+  // Stopped as this returns, or throws, after the command.
+  await using started = (await isRunning(url))
     ? undefined
     : await startServer(options);
   const control = started?.url ?? url;
 
-  try {
-    await provision(control, accounts, groups);
-  } catch (error) {
-    await started?.close();
-    throw error;
-  }
+  await provision(control, accounts, groups);
 
   // stdout is the command's: what Terrarium says goes to stderr.
   console.error(
@@ -72,6 +68,5 @@ export const run = async ({
   } finally {
     process.off("SIGINT", forward);
     process.off("SIGTERM", forward);
-    await started?.close();
   }
 };
