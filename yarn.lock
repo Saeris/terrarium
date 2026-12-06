@@ -16,6 +16,17 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@atcute/atproto@npm:^5.0.0":
+  version: 5.0.0
+  resolution: "@atcute/atproto@npm:5.0.0"
+  dependencies:
+    "@atcute/lexicons": "npm:^3.0.0"
+  peerDependencies:
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/e15fe6332d58e16e698223b6772fe1af694aa63f98f35bcb663ad888672fcdd434fcf50ff9c774e1b020e599ab53ce509386e96e238294c26f24b2fdbf11f15c
+  languageName: node
+  linkType: hard
+
 "@atcute/bluesky@npm:^3.2.14":
   version: 3.3.5
   resolution: "@atcute/bluesky@npm:3.3.5"
@@ -58,7 +69,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/cbor@npm:^2.2.8, @atcute/cbor@npm:^2.3.3, @atcute/cbor@npm:^2.3.7, @atcute/cbor@npm:^2.3.8":
+"@atcute/cbor@npm:^2.2.8, @atcute/cbor@npm:^2.3.3, @atcute/cbor@npm:^2.3.8":
   version: 2.3.8
   resolution: "@atcute/cbor@npm:2.3.8"
   dependencies:
@@ -71,7 +82,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/cid@npm:^2.3.0, @atcute/cid@npm:^2.4.1, @atcute/cid@npm:^2.4.2, @atcute/cid@npm:^2.5.0":
+"@atcute/cid@npm:^2.3.0, @atcute/cid@npm:^2.4.1, @atcute/cid@npm:^2.5.0":
   version: 2.5.0
   resolution: "@atcute/cid@npm:2.5.0"
   dependencies:
@@ -93,19 +104,19 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/client@npm:^5.1.2":
-  version: 5.1.2
-  resolution: "@atcute/client@npm:5.1.2"
+"@atcute/client@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "@atcute/client@npm:6.0.0"
   dependencies:
-    "@atcute/identity": "npm:^2.0.2"
-    "@atcute/lexicons": "npm:^2.1.0"
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
   peerDependencies:
-    "@atcute/lexicons": ^2.0.0
-  checksum: 10/096f7ffa13e4a41ecedf8594029b000e839432423bd5cd748f7ee39fbd201b164f55115cebb451eef9cb6e1e3ec7f10ae711e278c323265cd09bd4439884e6a7
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/f58c3120273a8490d9ca145c6c404fb1ee4466584bd61723202e9edca6c31a8b79bd6e998392d6b9acb39db9b2de453abcc069431af60d4b9cc706fd2a58e179
   languageName: node
   linkType: hard
 
-"@atcute/crypto@npm:^2.3.0, @atcute/crypto@npm:^2.4.1, @atcute/crypto@npm:^2.4.4":
+"@atcute/crypto@npm:^2.3.0, @atcute/crypto@npm:^2.4.1":
   version: 2.4.4
   resolution: "@atcute/crypto@npm:2.4.4"
   dependencies:
@@ -116,25 +127,36 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/did-plc@npm:1.0.2":
-  version: 1.0.2
-  resolution: "@atcute/did-plc@npm:1.0.2"
+"@atcute/crypto@npm:^3.0.0":
+  version: 3.0.0
+  resolution: "@atcute/crypto@npm:3.0.0"
   dependencies:
-    "@atcute/cbor": "npm:^2.3.7"
-    "@atcute/cid": "npm:^2.4.2"
-    "@atcute/crypto": "npm:^2.4.4"
-    "@atcute/identity": "npm:^2.0.2"
-    "@atcute/lexicons": "npm:^2.1.0"
     "@atcute/multibase": "npm:^1.2.5"
-    "@atcute/uint8array": "npm:^1.1.5"
-    "@atcute/util-fetch": "npm:^2.0.2"
+    "@atcute/uint8array": "npm:^1.2.1"
+    "@noble/secp256k1": "npm:^3.2.0"
+  checksum: 10/ceeb71f08821c39214e1a0670efdd4ca2de0da711a1571b5d5a21c45a72d60638df8a0dca181ef03f67260b621ac05a7ac5f46b3e95860d06d4279527ef99f96
+  languageName: node
+  linkType: hard
+
+"@atcute/did-plc@npm:2.0.0":
+  version: 2.0.0
+  resolution: "@atcute/did-plc@npm:2.0.0"
+  dependencies:
+    "@atcute/cbor": "npm:^2.3.8"
+    "@atcute/cid": "npm:^2.5.0"
+    "@atcute/crypto": "npm:^3.0.0"
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@atcute/multibase": "npm:^1.2.5"
+    "@atcute/uint8array": "npm:^1.2.1"
+    "@atcute/util-fetch": "npm:^2.1.0"
     valibot: "npm:^1.5.0"
   peerDependencies:
     "@atcute/cbor": ^2.0.0
     "@atcute/cid": ^2.0.0
-    "@atcute/identity": ^2.0.0
-    "@atcute/lexicons": ^2.0.0
-  checksum: 10/f9063ccb90beb0d8f731e099076396d20fc85fc3d0db5cda6bd2b1a258b2d38d063e025ba712afb4981701d199afc7d3f200a50da969ee9e8df2d323923cc197
+    "@atcute/identity": ^3.0.0
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/8567cf2f235d284473f5ec242eba18bf52ce2c68db4c64909d1da84b9ea0315127976c6bdc44305e0e7266def99d6f94f82136a7daffd4133146be6ee59773cd
   languageName: node
   linkType: hard
 
@@ -152,17 +174,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/identity-resolver@npm:^2.0.3":
-  version: 2.0.3
-  resolution: "@atcute/identity-resolver@npm:2.0.3"
+"@atcute/identity-resolver@npm:^3.0.0":
+  version: 3.0.0
+  resolution: "@atcute/identity-resolver@npm:3.0.0"
   dependencies:
-    "@atcute/lexicons": "npm:^2.1.1"
+    "@atcute/lexicons": "npm:^3.0.0"
     "@atcute/util-fetch": "npm:^2.1.0"
     valibot: "npm:^1.5.0"
   peerDependencies:
-    "@atcute/identity": ^2.0.0
-    "@atcute/lexicons": ^2.0.0
-  checksum: 10/9b3e25475c688aaf0360dc77c148dd0fc2bf3d8d081ceb1098165ff62f8341766d0b604eaf5cd567d01a88a7debb7a8d068992187577740255fd625014592f2b
+    "@atcute/identity": ^3.0.0
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/5d80194b06100de553281fba247aa9788a97ce7bd85fa4e10e84a96cca7d296d4b300ce5dd43736dc69f79754599444d1fe1225b4627adaa814875c99bf8e682
   languageName: node
   linkType: hard
 
@@ -178,15 +200,15 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/identity@npm:^2.0.1, @atcute/identity@npm:^2.0.2":
-  version: 2.0.2
-  resolution: "@atcute/identity@npm:2.0.2"
+"@atcute/identity@npm:^3.0.0":
+  version: 3.0.0
+  resolution: "@atcute/identity@npm:3.0.0"
   dependencies:
-    "@atcute/lexicons": "npm:^2.0.3"
-    valibot: "npm:^1.4.2"
+    "@atcute/lexicons": "npm:^3.0.0"
+    valibot: "npm:^1.5.0"
   peerDependencies:
-    "@atcute/lexicons": ^2.0.0
-  checksum: 10/8050539e9ef6d43e739777b95d8851d355d634e15e57e20f1333477e92e88b8c6c0fa4103b1e6b60f95fb2f318a52176b824809a1eb8ab047ad55193cfd531b9
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/f9da59905ec20398fc75dd0550521460c072df37dcc3926e8f0c97e7f21153dac4ed8c575585feee8579487091f8a8caa1071043b5e568bcf3249e98963e97f8
   languageName: node
   linkType: hard
 
@@ -236,16 +258,16 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/lexicons@npm:^2.0.2, @atcute/lexicons@npm:^2.0.3, @atcute/lexicons@npm:^2.1.0, @atcute/lexicons@npm:^2.1.1":
-  version: 2.1.1
-  resolution: "@atcute/lexicons@npm:2.1.1"
+"@atcute/lexicons@npm:^3.0.0":
+  version: 3.0.0
+  resolution: "@atcute/lexicons@npm:3.0.0"
   dependencies:
-    "@atcute/uint8array": "npm:^1.1.5"
+    "@atcute/uint8array": "npm:^1.2.1"
     "@atcute/util-text": "npm:^1.3.4"
     "@oomfware/eval": "npm:^0.1.0"
     "@standard-schema/spec": "npm:^1.1.0"
     esm-env: "npm:^1.2.2"
-  checksum: 10/960d7b52efeb5b598b88a30a8e249e9655f807f8284e01ee79a1e560b13c3a5463b4d6ebd01c4418e5cd387a94321a56aaaeb087ee927ca4dc2d47595d53fba5
+  checksum: 10/1b25b935c30a79d7cd3cc4322fc0e96c07790cfc092385ae79f7c4b5856154ec914374e23828b4f8a19939783865378a9b4553ab4f046cae18532cc19604efda
   languageName: node
   linkType: hard
 
@@ -284,7 +306,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/oauth-keyset@npm:^0.1.2, @atcute/oauth-keyset@npm:^0.1.3":
+"@atcute/oauth-keyset@npm:^0.1.3":
   version: 0.1.3
   resolution: "@atcute/oauth-keyset@npm:0.1.3"
   dependencies:
@@ -293,36 +315,36 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/oauth-node-client@npm:^2.1.0":
-  version: 2.1.0
-  resolution: "@atcute/oauth-node-client@npm:2.1.0"
+"@atcute/oauth-node-client@npm:^3.0.0":
+  version: 3.0.0
+  resolution: "@atcute/oauth-node-client@npm:3.0.0"
   dependencies:
-    "@atcute/client": "npm:^5.1.2"
-    "@atcute/identity": "npm:^2.0.2"
-    "@atcute/identity-resolver": "npm:^2.0.3"
-    "@atcute/lexicons": "npm:^2.1.1"
+    "@atcute/client": "npm:^6.0.0"
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/identity-resolver": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
     "@atcute/oauth-crypto": "npm:^1.0.1"
     "@atcute/oauth-keyset": "npm:^0.1.3"
-    "@atcute/oauth-types": "npm:^1.0.1"
+    "@atcute/oauth-types": "npm:^1.1.0"
     "@atcute/util-fetch": "npm:^2.1.0"
     nanoid: "npm:^6.0.2"
     valibot: "npm:^1.5.0"
   peerDependencies:
-    "@atcute/identity-resolver": ^2.0.0
-    "@atcute/lexicons": ^2.0.0
-  checksum: 10/335fabc712fd15a1aa9577feb815a455225f2c3b5716db758019f65f4df3feb659382259877f7b254345324923fa7abaaa223f26d4dbe045c6d40e63b2cca4db
+    "@atcute/identity-resolver": ^3.0.0
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/2853b3f044ef6ae1aa79fed732a5ef171496c71a6409c9dd4fe543861e6c2b4a4b37bc732062f2ac8b50078535344e6f08ed89f32769bdf8c9a54d574b134096
   languageName: node
   linkType: hard
 
-"@atcute/oauth-types@npm:^1.0.1":
-  version: 1.0.1
-  resolution: "@atcute/oauth-types@npm:1.0.1"
+"@atcute/oauth-types@npm:^1.1.0":
+  version: 1.1.0
+  resolution: "@atcute/oauth-types@npm:1.1.0"
   dependencies:
-    "@atcute/identity": "npm:^2.0.1"
-    "@atcute/lexicons": "npm:^2.0.2"
-    "@atcute/oauth-keyset": "npm:^0.1.2"
-    valibot: "npm:^1.4.1"
-  checksum: 10/8c65971c177e26c3ba732e34ba3ee9f4d8cad0e4a2b9ed04aa7d3fb6e5842a2f4dcb6084beebb766e4b78e6c1d647dad165164fba27ba3d33cd2bc1f77ec0084
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@atcute/oauth-keyset": "npm:^0.1.3"
+    valibot: "npm:^1.5.0"
+  checksum: 10/ca029b30625d5b43abee6158980e2b600e739d0660c44de50f6e26f9f3e5c1e44166cfa9fe5310b423343a3822a040dd97a7706c16059016ba3012394811c6f4
   languageName: node
   linkType: hard
 
@@ -342,6 +364,62 @@ __metadata:
     "@atcute/cid": ^2.0.0
     "@atcute/lexicons": ^1.0.0
   checksum: 10/0af846ced65e1ad052e4ba206dd548cb920590c19bd960a60d68b258deffea8cfd081ac52ac3b7e7bea5b1fc1a598d926107c1d098c491062c2fc3cf6cab9eb5
+  languageName: node
+  linkType: hard
+
+"@atcute/space-client@npm:^0.1.0":
+  version: 0.1.0
+  resolution: "@atcute/space-client@npm:0.1.0"
+  dependencies:
+    "@atcute/atproto": "npm:^5.0.0"
+    "@atcute/cbor": "npm:^2.3.8"
+    "@atcute/cid": "npm:^2.5.0"
+    "@atcute/client": "npm:^6.0.0"
+    "@atcute/crypto": "npm:^3.0.0"
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/identity-resolver": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@atcute/multibase": "npm:^1.2.5"
+    "@atcute/space": "npm:^0.1.0"
+    "@atcute/uint8array": "npm:^1.2.1"
+  peerDependencies:
+    "@atcute/client": ^6.0.0
+    "@atcute/identity-resolver": ^3.0.0
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/f9144409c26059353c0cf841fde49ed45744affa4aec2731fadff7b067c9f879c4256fb3d508639b58872903f0f886222fae14fef462db5bb6bd06342baebcf6
+  languageName: node
+  linkType: hard
+
+"@atcute/space@npm:^0.1.0":
+  version: 0.1.0
+  resolution: "@atcute/space@npm:0.1.0"
+  dependencies:
+    "@atcute/cbor": "npm:^2.3.8"
+    "@atcute/cid": "npm:^2.5.0"
+    "@atcute/crypto": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@atcute/multibase": "npm:^1.2.5"
+    "@atcute/star": "npm:^0.2.1"
+    "@atcute/uint8array": "npm:^1.2.1"
+  peerDependencies:
+    "@atcute/cbor": ^2.0.0
+    "@atcute/cid": ^2.0.0
+    "@atcute/crypto": ^3.0.0
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/3a918a0ce50eabe732b0e132499380718a399969a411d0509c91427d2f7bf0eaf332fb4ec2fff4857210e41b0907e4683c9f61434b8b68d177872e3727995951
+  languageName: node
+  linkType: hard
+
+"@atcute/star@npm:^0.2.1":
+  version: 0.2.1
+  resolution: "@atcute/star@npm:0.2.1"
+  dependencies:
+    "@atcute/cbor": "npm:^2.3.8"
+    "@atcute/uint8array": "npm:^1.2.1"
+    "@atcute/varint": "npm:^2.0.3"
+  peerDependencies:
+    "@atcute/cbor": ^2.0.0
+  checksum: 10/1607e6830ee5848e0e341b25cb7a7b426a838754326048c6eaed32ac0ef54c5d45e0d98be04d7dc933f927b8f606c23bb6bc346b70b6f7f51108f62f12e72e18
   languageName: node
   linkType: hard
 
@@ -377,7 +455,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/util-fetch@npm:^2.0.2, @atcute/util-fetch@npm:^2.1.0":
+"@atcute/util-fetch@npm:^2.1.0":
   version: 2.1.0
   resolution: "@atcute/util-fetch@npm:2.1.0"
   dependencies:
@@ -395,10 +473,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/varint@npm:^2.0.0, @atcute/varint@npm:^2.0.2":
-  version: 2.0.2
-  resolution: "@atcute/varint@npm:2.0.2"
-  checksum: 10/c7c313bb666bfb5f66b2429e9a4fb6f722b308de73cbbc778181c111e80efe55eee572de13589d349f78c2cc310abc75427ecf0abb44bb1275d51d26558cd3c5
+"@atcute/varint@npm:^2.0.0, @atcute/varint@npm:^2.0.2, @atcute/varint@npm:^2.0.3":
+  version: 2.0.3
+  resolution: "@atcute/varint@npm:2.0.3"
+  checksum: 10/f48477388b583b9172058507f221ec2d72d047da53117d90ff07a9a59f48371eb1fdb13cb43204cd50eeb28ec3b85ab5192ff6224c83e6f093adc91077612f61
   languageName: node
   linkType: hard
 
@@ -2877,7 +2955,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@noble/secp256k1@npm:^3.1.0":
+"@noble/secp256k1@npm:^3.1.0, @noble/secp256k1@npm:^3.2.0":
   version: 3.2.0
   resolution: "@noble/secp256k1@npm:3.2.0"
   checksum: 10/f9bbce1f1c0287aa42fb4b01722d575b843ea0cbc01f077826c2d070c6ebe445b153884dc2c412a323facd95c2683a51edaf63a29f02e8637d8da37713844503
@@ -3926,12 +4004,14 @@ __metadata:
     "@atcute/car": "npm:6.1.1"
     "@atcute/cbor": "npm:^2.3.8"
     "@atcute/cid": "npm:^2.5.0"
-    "@atcute/client": "npm:^5.1.2"
-    "@atcute/crypto": "npm:^2.4.4"
-    "@atcute/did-plc": "npm:1.0.2"
-    "@atcute/identity": "npm:^2.0.2"
-    "@atcute/identity-resolver": "npm:^2.0.3"
-    "@atcute/oauth-node-client": "npm:^2.1.0"
+    "@atcute/client": "npm:^6.0.0"
+    "@atcute/crypto": "npm:^3.0.0"
+    "@atcute/did-plc": "npm:2.0.0"
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/identity-resolver": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@atcute/oauth-node-client": "npm:^3.0.0"
+    "@atcute/space-client": "npm:^0.1.0"
     "@atproto/pds": "npm:0.6.1"
     "@bomb.sh/router": "npm:0.8.0"
     "@clack/prompts": "npm:1.9.0"
@@ -8096,7 +8176,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"valibot@npm:^1.4.1, valibot@npm:^1.4.2, valibot@npm:^1.5.0":
+"valibot@npm:^1.4.1, valibot@npm:^1.5.0":
   version: 1.5.0
   resolution: "valibot@npm:1.5.0"
   peerDependencies:
