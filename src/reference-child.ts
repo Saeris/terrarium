@@ -55,13 +55,15 @@ const { PDS, envToCfg, envToSecrets, readEnv } =
 const env = readEnv();
 const pds = await PDS.create(envToCfg(env), envToSecrets(env));
 
-/** Headers as undici takes them: an object, or a flat array of names and values. */
+/** Headers as undici takes them: an object, or a flat array of names and values. A header whose value is undefined isn't sent, as undici sends none: the PDS names `content-encoding` and others for every request it proxies, undefined where the app's request had none, and a host that refuses any `content-encoding` but `identity` refused the string "undefined". */
 const headersOf = (headers: unknown): Record<string, string> => {
   if (Array.isArray(headers)) {
     const pairs: Record<string, string> = {};
 
     for (let at = 0; at < headers.length; at += 2) {
-      pairs[String(headers[at])] = String(headers[at + 1]);
+      if (headers[at + 1] !== undefined) {
+        pairs[String(headers[at])] = String(headers[at + 1]);
+      }
     }
 
     return pairs;
@@ -69,7 +71,9 @@ const headersOf = (headers: unknown): Record<string, string> => {
 
   return typeof headers === "object" && headers !== null
     ? Object.fromEntries(
-        Object.entries(headers).map(([name, value]) => [name, String(value)])
+        Object.entries(headers)
+          .filter(([, value]) => value !== undefined)
+          .map(([name, value]) => [name, String(value)])
       )
     : {};
 };

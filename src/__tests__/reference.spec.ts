@@ -135,6 +135,64 @@ describe("an account on the reference PDS", () => {
     });
   });
 
+  // An app calls a service, such as a group host, through its user's PDS (`atproto-proxy`), and the PDS sends on only the headers the app's request had: one it names but the app didn't send isn't sent at all. A service that refuses a `content-encoding` it can't read, as Bluesky's reference group host does, refused every call from this PDS when the sandbox sent such a header as the string "undefined".
+  it("proxies an app's call to a service with the headers the app sent, and none it didn't", async () => {
+    const SERVICE = "service.example.internal";
+    let heard: Record<string, string> = {};
+
+    terrarium.mount(SERVICE, async (request) => {
+      if (new URL(request.url).pathname === "/.well-known/did.json") {
+        return Response.json({
+          "@context": ["https://www.w3.org/ns/did/v1"],
+          id: `did:web:${SERVICE}`,
+          service: [
+            {
+              id: "#example",
+              type: "ExampleService",
+              serviceEndpoint: `https://${SERVICE}`
+            }
+          ]
+        });
+      }
+
+      heard = Object.fromEntries(request.headers);
+
+      return Response.json({});
+    });
+
+    const { accessJwt } = v.parse(
+      v.object({ accessJwt: v.string() }),
+      await (
+        await terrarium.fetch(
+          new Request(`${bob.endpoint}/xrpc/com.atproto.server.createSession`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              identifier: bob.did,
+              password: bob.password
+            })
+          })
+        )
+      ).json()
+    );
+    const called = await terrarium.fetch(
+      new Request(`${bob.endpoint}/xrpc/com.example.ping`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${accessJwt}`,
+          "atproto-proxy": `did:web:${SERVICE}#example`
+        },
+        body: JSON.stringify({})
+      })
+    );
+
+    expect(called.status).toBe(200);
+    expect(heard).toMatchObject({ "content-type": "application/json" });
+    expect(heard).not.toHaveProperty("content-encoding");
+    expect(Object.values(heard)).not.toContain("undefined");
+  });
+
   it("won't take a handle it can't vouch for itself", async () => {
     await expect(
       terrarium.createAccount({
