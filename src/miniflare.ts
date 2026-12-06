@@ -110,7 +110,7 @@ export const outbound =
   };
 
 /**
- * Put a Worker running under Miniflare inside the sandbox at a `.test` or `.internal` host (`.internal` for an OAuth client), so PDSes and pages there can reach it: an OAuth client's metadata, its callback. Returns how to take it away again.
+ * Put a Worker running under Miniflare inside the sandbox at a `.test` or `.internal` host (`.internal` for an OAuth client), so PDSes and pages there can reach it: an OAuth client's metadata, its callback. Returns how to take it away again, which the end of a `using` scope calls too.
  *
  *     mount(terrarium, "app.example.test", miniflare);
  */
@@ -118,7 +118,7 @@ export const mount = (
   terrarium: Terrarium,
   host: string,
   miniflare: Pick<Miniflare, "dispatchFetch">
-): (() => void) =>
+): (() => void) & Disposable =>
   terrarium.mount(host, async (request) =>
     responseFromWorker(await miniflare.dispatchFetch(await toWorker(request)))
   );
