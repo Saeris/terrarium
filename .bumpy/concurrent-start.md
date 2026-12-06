@@ -1,0 +1,9 @@
+---
+"@saeris/terrarium": minor
+---
+
+A sandbox starts its PDSes and group hosts together, where it started them one after another, and makes a project's accounts and groups the same way. Restarted from its state directory, every account's PDS, each group host with its console beside it, and Atmosphere Groups' lexicons all start at once, with at most four Cirrus PDSes starting at a time (half the machine's logical cores, at least two); the config's missing accounts are made in one request, then their records written at once, and its missing groups made at once once every account is there. Lexicons are still published one account after another, in the config's order. On a 16-thread Windows machine, a sandbox like a typical end-to-end suite's (the reference PDS, eight Cirrus accounts, a Worker group host with its console and four groups) took 7.6 seconds to make from its config, where it took 15.4, and 5.7 to start again from its directory, where it took 11.3.
+
+Nothing a later run can see depends on which component is ready first: each PDS gets the port its place in the configuration gives it, and accounts, groups and group hosts are listed in the order they were asked for or given, as before. Accounts asked for at once in a sandbox listening on its ports were all given the same port before, and on Windows every one of their PDSes started on it without complaint; each now gets one of its own, and a name or handle asked for twice at once is refused as it is one after another. A component that can't start fails the start with an error naming it (`Terrarium couldn't start pds:bob: …`) and a failed `stopped` event in the log, and the components started beside it are stopped, where a PDS that failed on a restart used to leave those before it running.
+
+The control API's `POST /accounts` and `POST /groups` take a list as well as one, made at once and listed in the order given.

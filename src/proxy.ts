@@ -23,6 +23,7 @@ import type { Apps } from "./apps";
 import { observe } from "./events";
 import { replaceFile } from "./files";
 import { DOH_HOSTS, JETSTREAM_HOSTS, refuse, type Unowned } from "./hosts";
+import { once } from "./lifetime";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -47,7 +48,7 @@ export interface ProxyOptions {
   readonly from?: string;
 }
 
-export interface Proxy {
+export interface Proxy extends AsyncDisposable {
   readonly url: string;
   /** The SHA-256 hashes (base64) of the authority's public key and the key every host's certificate shares: what Chrome's `--ignore-certificate-errors-spki-list` takes. */
   readonly spki: readonly string[];
@@ -444,16 +445,14 @@ export const startProxy = async (
   });
 
   const address = outer.address();
-
-  return {
-    url: `http://${host}:${String(typeof address === "object" && address !== null ? address.port : port)}`,
-    spki: [spkiHash(authority.caCert), spkiHash(authority.hostKey)],
-    ca: authority.caCert,
-    close: async () =>
+  const close = once(
+    async () =>
       new Promise<void>((resolve) => {
         for (const socket of sockets.clients) {
           socket.terminate();
         }
+
+        sockets.close();
 
         for (const socket of tunnels) {
           socket.destroy();
@@ -465,5 +464,13 @@ export const startProxy = async (
           resolve();
         });
       })
+  );
+
+  return {
+    url: `http://${host}:${String(typeof address === "object" && address !== null ? address.port : port)}`,
+    spki: [spkiHash(authority.caCert), spkiHash(authority.hostKey)],
+    ca: authority.caCert,
+    close,
+    [Symbol.asyncDispose]: close
   };
 };

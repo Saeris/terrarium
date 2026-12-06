@@ -35,8 +35,8 @@ export interface InterceptOptions {
   readonly unowned: Unowned;
 }
 
-export interface Interception {
-  /** Stop intercepting: the process's requests go where they were going again. */
+export interface Interception extends Disposable {
+  /** Stop intercepting: the process's requests go where they were going again. What the end of a `using` scope does. */
   close(): void;
 }
 
@@ -94,6 +94,9 @@ export const intercept = async ({
   if (Reflect.get(globalThis, ACTIVE) === true) {
     return {
       close() {
+        // The first interception is the one to close.
+      },
+      [Symbol.dispose]() {
         // The first interception is the one to close.
       }
     };
@@ -383,8 +386,15 @@ export const intercept = async ({
     // So modules that imported them by name, as `@atproto/identity` does, get these too.
     syncBuiltinESMExports();
 
-    return {
+    let closed = false;
+    const interception: Interception = {
       close() {
+        // Once: again, it would undo whatever interception was made since.
+        if (closed) {
+          return;
+        }
+
+        closed = true;
         server.close();
 
         for (const [target, value] of [
@@ -413,8 +423,13 @@ export const intercept = async ({
 
         syncBuiltinESMExports();
         Reflect.set(globalThis, ACTIVE, false);
+      },
+      [Symbol.dispose]() {
+        this.close();
       }
     };
+
+    return interception;
   } catch (error) {
     Reflect.set(globalThis, ACTIVE, false);
     throw error;

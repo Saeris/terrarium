@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
@@ -55,5 +56,45 @@ describe("a request the sandbox never answers", () => {
         )
       )
     });
+  });
+});
+
+describe("an interception closed twice", () => {
+  // `close()` in a test's cleanup and the end of a `using` scope can both reach one interception. Closing it again mustn't undo an interception made since, or the process's handle lookups leave the sandbox under that one's feet.
+  it("leaves the interception made since in place", async () => {
+    // A sandbox that answers every DNS-over-HTTPS lookup with alice's DID.
+    const sandbox = createServer((incoming, outgoing) => {
+      outgoing.writeHead(200, { "content-type": "application/json" });
+      outgoing.end(
+        incoming.url === "/health"
+          ? "{}"
+          : JSON.stringify({ Answer: [{ data: '"did=did:plc:alice"' }] })
+      );
+    });
+
+    await new Promise<void>((resolve) => {
+      sandbox.listen(0, "127.0.0.1", resolve);
+    });
+
+    const control = `http://127.0.0.1:${String((sandbox.address() as AddressInfo).port)}`;
+
+    try {
+      const first = await intercept({ control, unowned: "refuse" });
+
+      first.close();
+
+      // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+      using _second = await intercept({ control, unowned: "refuse" });
+
+      first.close();
+
+      await expect(
+        dns.promises.resolveTxt("_atproto.alice.test")
+      ).resolves.toEqual([["did=did:plc:alice"]]);
+    } finally {
+      await new Promise((resolve) => {
+        sandbox.close(resolve);
+      });
+    }
   });
 });

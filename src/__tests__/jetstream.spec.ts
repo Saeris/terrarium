@@ -190,54 +190,45 @@ describe("the sandbox's Jetstream, started again from its directory", () => {
 
   // Bluesky's Jetstream keeps its history through a restart of its own, so an indexer resuming from its cursor, or starting a while back, still gets what happened before. Without that, an app's first read after the sandbox starts again finds nothing its accounts (or groups) wrote before, and has to be run against a fresh sandbox.
   it("still replays what happened before, with the times it happened at, and carries on from there", async () => {
-    const first = await createTerrarium({ dir });
     const before = await (async (): Promise<JetstreamEvent> => {
-      try {
-        const alice = await first.createAccount({ name: "alice" });
-        const socket = first.connect(
-          `${first.jetstreamUrl}?wantedDids=${alice.did}&wantedCollections=${NOTE}`
-        );
-        const feed = listen(socket);
-
-        await opened(socket);
-
-        const written = feed.next();
-
-        await first.seed("alice", [
-          { collection: NOTE, record: { text: "before the restart" } }
-        ]);
-
-        return await written;
-      } finally {
-        await first.dispose();
-      }
-    })();
-    const again = await createTerrarium({ dir });
-
-    try {
-      const socket = again.connect(
-        `${again.jetstreamUrl}?wantedDids=${before.did}&wantedCollections=${NOTE}&cursor=0`
+      await using first = await createTerrarium({ dir });
+      const alice = await first.createAccount({ name: "alice" });
+      const socket = first.connect(
+        `${first.jetstreamUrl}?wantedDids=${alice.did}&wantedCollections=${NOTE}`
       );
       const feed = listen(socket);
 
       await opened(socket);
-      await settle();
 
-      expect(feed.events).toEqual([before]);
+      const written = feed.next();
 
-      const next = feed.next();
-
-      await again.seed("alice", [
-        { collection: NOTE, record: { text: "after the restart" } }
+      await first.seed("alice", [
+        { collection: NOTE, record: { text: "before the restart" } }
       ]);
 
-      // Later than everything before it, so a cursor taken before the restart still resumes in order.
-      await expect(next).resolves.toMatchObject({
-        commit: { record: { text: "after the restart" } }
-      });
-      expect((await next).time_us).toBeGreaterThan(before.time_us);
-    } finally {
-      await again.dispose();
-    }
+      return await written;
+    })();
+    await using again = await createTerrarium({ dir });
+    const socket = again.connect(
+      `${again.jetstreamUrl}?wantedDids=${before.did}&wantedCollections=${NOTE}&cursor=0`
+    );
+    const feed = listen(socket);
+
+    await opened(socket);
+    await settle();
+
+    expect(feed.events).toEqual([before]);
+
+    const next = feed.next();
+
+    await again.seed("alice", [
+      { collection: NOTE, record: { text: "after the restart" } }
+    ]);
+
+    // Later than everything before it, so a cursor taken before the restart still resumes in order.
+    await expect(next).resolves.toMatchObject({
+      commit: { record: { text: "after the restart" } }
+    });
+    expect((await next).time_us).toBeGreaterThan(before.time_us);
   }, 120_000);
 });

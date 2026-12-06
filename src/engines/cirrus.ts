@@ -16,6 +16,7 @@ import {
   toWorker
 } from "../bridge";
 import { kemKeyFrom, keyFrom } from "../keys";
+import { once } from "../lifetime";
 
 /** Cirrus bundled into one module by `yarn build:engines`, with its Durable Objects. Found from the source (`src/engines/`) and from the built package (`dist/`) alike. */
 const BUNDLE =
@@ -48,7 +49,7 @@ export interface CirrusOptions {
   readonly output?: (log: { level: string; message: string }) => void;
 }
 
-export interface CirrusEngine {
+export interface CirrusEngine extends AsyncDisposable {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
   /** Open a WebSocket on the PDS (its firehose), accepted and ready to listen to. */
@@ -57,6 +58,7 @@ export interface CirrusEngine {
   readonly authToken: string;
   /** Where Miniflare reaches its `workerd` process: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtime: string;
+  /** Stop its `workerd`, as the end of an `await using` scope does. Disposing again waits on the first. */
   dispose(): Promise<void>;
 }
 
@@ -127,7 +129,15 @@ export const startCirrus = async ({
     })
   );
 
-  const { origin: runtime } = await miniflare.ready;
+  // A workerd that never became ready is stopped, rather than left running beside whatever started with it.
+  const { origin: runtime } = await miniflare.ready.catch(
+    async (error: unknown) => {
+      await miniflare.dispose();
+      throw error;
+    }
+  );
+
+  const dispose = once(async () => miniflare.dispose());
 
   return {
     authToken,
@@ -152,8 +162,7 @@ export const startCirrus = async ({
 
       return response.webSocket;
     },
-    async dispose() {
-      await miniflare.dispose();
-    }
+    dispose,
+    [Symbol.asyncDispose]: dispose
   };
 };

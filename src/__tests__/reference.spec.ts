@@ -308,39 +308,34 @@ describe("a sandbox whose reference PDS stops", () => {
 
   it("keeps the process holding it running, and says on stderr that the reference PDS is gone", async () => {
     const said = vi.spyOn(console, "error").mockReturnValue(undefined);
-    const terrarium = await createTerrarium();
+    await using terrarium = await createTerrarium();
 
-    try {
-      await terrarium.createAccount({ name: "bob", engine: "reference" });
+    await terrarium.createAccount({ name: "bob", engine: "reference" });
 
-      const pds = spawned.find(({ spawnargs }) =>
-        spawnargs.some((arg) => arg.includes("reference-child"))
-      );
+    const pds = spawned.find(({ spawnargs }) =>
+      spawnargs.some((arg) => arg.includes("reference-child"))
+    );
 
-      if (pds === undefined) {
-        throw new Error("The reference PDS's process wasn't seen starting.");
-      }
-
-      pds.kill();
-      await once(pds, "exit");
-      await vi.waitFor(
-        () => {
-          expect(unhandled).toEqual([]);
-          expect(said).toHaveBeenCalledWith(
-            expect.stringContaining(
-              `lost https://${REFERENCE_HOST}'s firehose and couldn't reconnect`
-            )
-          );
-        },
-        { timeout: 5000 }
-      );
-      // The rest of the sandbox still answers.
-      expect(
-        (await terrarium.fetch(new Request(`${terrarium.plcUrl}/_health`)))
-          .status
-      ).toBe(200);
-    } finally {
-      await terrarium.dispose();
+    if (pds === undefined) {
+      throw new Error("The reference PDS's process wasn't seen starting.");
     }
+
+    pds.kill();
+    await once(pds, "exit");
+    await vi.waitFor(
+      () => {
+        expect(unhandled).toEqual([]);
+        expect(said).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `lost https://${REFERENCE_HOST}'s firehose and couldn't reconnect`
+          )
+        );
+      },
+      { timeout: 5000 }
+    );
+    // The rest of the sandbox still answers.
+    expect(
+      (await terrarium.fetch(new Request(`${terrarium.plcUrl}/_health`))).status
+    ).toBe(200);
   }, 60_000);
 });

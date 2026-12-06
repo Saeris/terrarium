@@ -4,6 +4,7 @@ import { createApps, type Apps } from "./apps";
 import { control } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { once } from "./lifetime";
 import { startProxy, type Proxy } from "./proxy";
 import { serve } from "./serve";
 import {
@@ -38,7 +39,7 @@ export interface ServerOptions {
   readonly groupHost?: TerrariumOptions["groupHost"];
 }
 
-export interface Server {
+export interface Server extends AsyncDisposable {
   /** The control API. */
   readonly url: string;
   /** The PLC directory on a local port, for clients nothing intercepts. Intercepted clients use `https://plc.directory`. */
@@ -50,7 +51,7 @@ export interface Server {
   /** Apps running elsewhere on the LAN, put inside the sandbox. */
   readonly apps: Apps;
   readonly terrarium: Terrarium;
-  /** Close every port and dispose of the sandbox. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as `Terrarium.dispose` says. */
+  /** Close every port and dispose of the sandbox, as the end of an `await using` scope does. Closing again waits on the first. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as `Terrarium.dispose` says. */
   close(): Promise<void>;
 }
 
@@ -70,13 +71,17 @@ export const startServer = async ({
   ports = DEFAULT_PORTS,
   groupHost
 }: ServerOptions = {}): Promise<Server> => {
-  const terrarium = await createTerrarium({
-    ...(dir !== undefined && { dir }),
-    groupHost,
-    host,
-    ports,
-    listen: true
-  });
+  // Everything started is let go, last first, if what comes after it can't start: a port something else holds, say.
+  await using starting = new AsyncDisposableStack();
+  const terrarium = starting.use(
+    await createTerrarium({
+      ...(dir !== undefined && { dir }),
+      groupHost,
+      host,
+      ports,
+      listen: true
+    })
+  );
   const apps = await createApps(terrarium, {
     file: dir === undefined ? undefined : join(dir, "apps.json")
   });
@@ -107,30 +112,41 @@ export const startServer = async ({
       connection.close();
     });
   };
-  const proxy = await startProxy(terrarium, {
-    host,
-    port: ports.proxy ?? port + PROXY_OFFSET,
-    file: dir === undefined ? undefined : join(dir, "proxy.json"),
-    upgrade: subscribe,
-    apps
-  });
-  const api = await serve(control(terrarium, { apps, proxy }), { host, port });
+  const proxy = starting.use(
+    await startProxy(terrarium, {
+      host,
+      port: ports.proxy ?? port + PROXY_OFFSET,
+      file: dir === undefined ? undefined : join(dir, "proxy.json"),
+      upgrade: subscribe,
+      apps
+    })
+  );
+  const api = starting.use(
+    await serve(control(terrarium, { apps, proxy }), { host, port })
+  );
   // Whatever host a client used, it's the PLC directory it asked for.
-  const plc = await serve(
-    async (request) => {
-      const { pathname, search } = new URL(request.url);
+  const plc = starting.use(
+    await serve(
+      async (request) => {
+        const { pathname, search } = new URL(request.url);
 
-      return terrarium.fetch(
-        new Request(`${terrarium.plcUrl}${pathname}${search}`, request),
-        { from: "local" }
-      );
-    },
-    { host, port: ports.plc }
+        return terrarium.fetch(
+          new Request(`${terrarium.plcUrl}${pathname}${search}`, request),
+          { from: "local" }
+        );
+      },
+      { host, port: ports.plc }
+    )
   );
-  const jetstream = await serve(
-    async (request) => terrarium.fetch(request, { from: "local" }),
-    { host, port: ports.jetstream, upgrade: subscribe }
+  const jetstream = starting.use(
+    await serve(
+      async (request) => terrarium.fetch(request, { from: "local" }),
+      { host, port: ports.jetstream, upgrade: subscribe }
+    )
   );
+  // All started: the server owns them now, and closes them, its listeners first and the sandbox last.
+  const owned = starting.move();
+  const close = once(async () => owned.disposeAsync());
 
   return {
     url: api.url,
@@ -139,14 +155,7 @@ export const startServer = async ({
     proxy,
     apps,
     terrarium,
-    async close() {
-      await Promise.all([
-        api.close(),
-        plc.close(),
-        jetstream.close(),
-        proxy.close()
-      ]);
-      await terrarium.dispose();
-    }
+    close,
+    [Symbol.asyncDispose]: close
   };
 };

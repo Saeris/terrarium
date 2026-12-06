@@ -180,7 +180,7 @@ describe("a proxy for a server that must stay in the sandbox", () => {
 
   // The group host's proxy: everything it asks is the sandbox's, or nowhere, so a group host built for the sandbox can't reach the real network through it.
   it("refuses, rather than tunnels, a server's connection to anywhere the sandbox doesn't own, and still answers what it does own", async () => {
-    const proxy = await startProxy(terrarium, {
+    await using proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
       port: 0,
       upgrade: () => undefined,
@@ -224,13 +224,12 @@ describe("a proxy for a server that must stay in the sandbox", () => {
       refused.destroy();
       owned.destroy();
       outside.server.close();
-      await proxy.close();
     }
   });
 
   // The group host's client keeps a connection through the proxy open between requests, as any HTTP client does. If the proxy closes it while a request is already waiting in it, which a Node server does when its process is busy just as the connection's idle time runs out, the request is lost: the host saw `error sending request` for a PLC lookup, after waiting out its own 10-second timeout.
   it("still answers a request sent on a connection it decrypts while the sandbox was busy past Node's keep-alive timeout", async () => {
-    const proxy = await startProxy(terrarium, {
+    await using proxy = await startProxy(terrarium, {
       host: "127.0.0.1",
       port: 0,
       upgrade: () => undefined,
@@ -255,7 +254,6 @@ describe("a proxy for a server that must stay in the sandbox", () => {
       await expect(second).resolves.toBe("HTTP/1.1 200 OK");
     } finally {
       owned.destroy();
-      await proxy.close();
     }
   }, 15_000);
 });

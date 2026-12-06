@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import type * as Wrangler from "wrangler";
+import { once } from "./lifetime";
 import { mount, outbound, type OutboundOptions } from "./miniflare";
 import type { Terrarium } from "./terrarium";
 
@@ -31,10 +32,11 @@ export interface WranglerAppOptions extends OutboundOptions {
   readonly vars?: Readonly<Record<string, string>>;
 }
 
-export interface WranglerApp {
+export interface WranglerApp extends AsyncDisposable {
   /** Where pages and PDSes reach it. */
   readonly url: string;
   readonly miniflare: Miniflare;
+  /** Take it out of the sandbox, stop it, and remove its bundle, as the end of an `await using` scope does. Disposing again waits on the first. */
   dispose(): Promise<void>;
 }
 
@@ -98,14 +100,16 @@ export const startWranglerApp = async (
   await miniflare.ready;
 
   const unmount = mount(terrarium, host, miniflare);
+  const dispose = once(async () => {
+    unmount();
+    await miniflare.dispose();
+    await rm(outdir, { recursive: true, force: true });
+  });
 
   return {
     url: `https://${host}`,
     miniflare,
-    async dispose() {
-      unmount();
-      await miniflare.dispose();
-      await rm(outdir, { recursive: true, force: true });
-    }
+    dispose,
+    [Symbol.asyncDispose]: dispose
   };
 };

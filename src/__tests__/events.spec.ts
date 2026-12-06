@@ -546,25 +546,20 @@ describe("the event log of a sandbox started again from its directory", () => {
     await first.fetch(new Request("https://nowhere.test/before"));
     await first.dispose();
 
-    const again = await createTerrarium({ dir });
+    await using again = await createTerrarium({ dir });
+    const kept = await again.events.list({ since: "before the restart" });
 
-    try {
-      const kept = await again.events.list({ since: "before the restart" });
-
-      expect(kept[0]).toMatchObject({
-        kind: "request",
-        data: { url: "https://nowhere.test/before" }
-      });
-      expect(kept.at(-1)).toMatchObject({
-        from: "terrarium",
-        data: { state: "ready" }
-      });
-      expect(kept.every((event, at) => event.seq === mark.seq + at + 1)).toBe(
-        true
-      );
-    } finally {
-      await again.dispose();
-    }
+    expect(kept[0]).toMatchObject({
+      kind: "request",
+      data: { url: "https://nowhere.test/before" }
+    });
+    expect(kept.at(-1)).toMatchObject({
+      from: "terrarium",
+      data: { state: "ready" }
+    });
+    expect(kept.every((event, at) => event.seq === mark.seq + at + 1)).toBe(
+      true
+    );
   });
 });
 
@@ -635,19 +630,25 @@ describe("the event log of a sandbox with hosts", () => {
       component: "console:groups"
     });
 
-    expect(
-      lifecycle.map(
-        (event) => event.kind === "lifecycle" && [event.from, event.data.state]
-      )
-    ).toEqual([
-      ["terrarium", "starting"],
-      ["host:groups", "starting"],
-      ["host:groups", "ready"],
-      ["console:groups", "ready"],
-      ["pds:atgrp", "starting"],
-      ["pds:atgrp", "ready"],
-      ["terrarium", "ready"]
-    ]);
+    const told = lifecycle.flatMap((event) =>
+      event.kind === "lifecycle" ? [[event.from, event.data.state]] : []
+    );
+    const of = (component: string): unknown[] =>
+      told.filter(([from]) => from === component).map(([, state]) => state);
+
+    // Started together, their events interleave: each still says which component it's about, in that component's own order, between the sandbox's starting and ready.
+    expect(told[0]).toEqual(["terrarium", "starting"]);
+    expect(told.at(-1)).toEqual(["terrarium", "ready"]);
+    expect(told).toHaveLength(7);
+    expect({
+      host: of("host:groups"),
+      console: of("console:groups"),
+      atgrp: of("pds:atgrp")
+    }).toEqual({
+      host: ["starting", "ready"],
+      console: ["ready"],
+      atgrp: ["starting", "ready"]
+    });
     expect(output).toEqual([
       expect.objectContaining({
         from: "console:groups",

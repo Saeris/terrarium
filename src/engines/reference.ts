@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
+import { once } from "../lifetime";
 
 /**
  * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs.
@@ -61,6 +62,8 @@ export interface ReferenceOptions {
   readonly dir?: string | undefined;
   /** Where to report what it prints, and its exit if it stops on its own. */
   readonly report?: Reporter | undefined;
+  /** How long it has to say it's ready before its start is given up on. `READY_MS` when left out. */
+  readonly readyMs?: number | undefined;
 }
 
 export interface ReferenceEngine {
@@ -70,8 +73,12 @@ export interface ReferenceEngine {
   upgrade(url: string): Promise<WebSocket>;
   /** Where it really listens: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtime: string;
+  /** Stop its process, and remove its temporary directory if it has one. Disposing again waits on the first. */
   dispose(): Promise<void>;
 }
+
+/** How long the reference PDS has to say it's ready: over twice the 80 seconds its first start took on a saturated machine (the README's figures), nearly all of it Node loading `@atproto/pds`. Past it, the start has hung, and waiting longer only holds up whatever is waiting on the sandbox. */
+const READY_MS = 180_000;
 
 /** A port nothing is listening on, for the PDS to take. */
 export const freePort = async (): Promise<number> =>
@@ -169,6 +176,15 @@ export const forward = async (
 
 const readySchema = v.object({ ready: v.literal(true) });
 
+/** Whether a line on its stdout is the one that says it's ready. Any other, JSON or not, such as a `console.log({ a: 1 })` somewhere in its process, is something it printed. */
+const saysReady = (line: string): boolean => {
+  try {
+    return v.is(readySchema, JSON.parse(line));
+  } catch {
+    return false;
+  }
+};
+
 /** How much of the reference PDS's own logging to show, for finding out why it refused something: `TERRARIUM_REFERENCE_LOG=info`, for one. */
 const LOG_LEVEL = process.env["TERRARIUM_REFERENCE_LOG"];
 
@@ -189,7 +205,8 @@ export const startReference = async ({
   port,
   control,
   dir,
-  report
+  report,
+  readyMs = READY_MS
 }: ReferenceOptions): Promise<ReferenceEngine> => {
   if (!hasMsw()) {
     throw new Error(
@@ -197,7 +214,16 @@ export const startReference = async ({
     );
   }
 
+  // What's started is let go, last first, if it never gets as far as ready: its process, then its temporary directory.
+  await using starting = new AsyncDisposableStack();
   const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-reference-")));
+
+  if (dir === undefined) {
+    starting.defer(async () =>
+      rm(data, { recursive: true, force: true, maxRetries: 5 })
+    );
+  }
+
   /** Where this process reaches it: on every address, the loopback is one. */
   const at = { host: host === "0.0.0.0" ? "127.0.0.1" : host, port };
 
@@ -240,12 +266,17 @@ export const startReference = async ({
       }
     }
   );
-  const stderr: string[] = [];
+  /** What it printed before it was ready, on stdout and stderr, for saying why it never was. */
+  const printed: string[] = [];
   const errors = report && outputLines(report, "stderr");
   let stopping = false;
+  let ready = false;
 
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderr.push(chunk.toString("utf8"));
+    if (!ready) {
+      printed.push(chunk.toString("utf8"));
+    }
+
     errors?.(chunk);
 
     if (LOG_LEVEL !== undefined) {
@@ -253,9 +284,11 @@ export const startReference = async ({
     }
   });
 
-  let ready = false;
   const exited = new Promise<number | null>((resolve) => {
     child.once("exit", resolve);
+    child.once("error", () => {
+      resolve(null);
+    });
   });
 
   child.once("exit", (code) => {
@@ -268,18 +301,46 @@ export const startReference = async ({
     }
   });
 
+  // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung.
+  starting.defer(async () => {
+    stopping = true;
+    child.stdin?.end();
+
+    const timeout = setTimeout(() => {
+      child.kill();
+    }, 5000);
+    const kill = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, 6000);
+
+    await exited;
+    clearTimeout(timeout);
+    clearTimeout(kill);
+  });
+
   await new Promise<void>((resolve, reject) => {
     // Read to the end, not just to the ready line: a pipe nobody reads fills up and stops the PDS mid-write.
     const lines = createInterface({ input: child.stdout ?? process.stdin });
+    const seconds = readyMs / 1000;
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped. It printed:\n${printed.join("")}`
+        )
+      );
+    }, readyMs);
 
     lines.on("line", (line) => {
-      const said: unknown = line.trim().startsWith("{") ? JSON.parse(line) : {};
-
-      if (!ready && v.is(readySchema, said)) {
+      if (!ready && saysReady(line)) {
         ready = true;
+        clearTimeout(timer);
         resolve();
 
         return;
+      }
+
+      if (!ready) {
+        printed.push(`${line}\n`);
       }
 
       report?.({ kind: "output", data: { stream: "stdout", line } });
@@ -290,14 +351,19 @@ export const startReference = async ({
     });
     child.once("exit", (code) => {
       if (!ready) {
+        clearTimeout(timer);
         reject(
           new Error(
-            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${stderr.join("")}`
+            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${printed.join("")}`
           )
         );
       }
     });
   });
+
+  // Ready: stopping it is the engine's to do now.
+  const stop = starting.move();
+  const dispose = once(async () => stop.disposeAsync());
 
   return {
     runtime: `http://${at.host}:${String(port)}`,
@@ -317,25 +383,6 @@ export const startReference = async ({
 
       return socket;
     },
-    async dispose() {
-      stopping = true;
-      // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung.
-      child.stdin?.end();
-
-      const timeout = setTimeout(() => {
-        child.kill();
-      }, 5000);
-      const kill = setTimeout(() => {
-        child.kill("SIGKILL");
-      }, 6000);
-
-      await exited;
-      clearTimeout(timeout);
-      clearTimeout(kill);
-
-      if (dir === undefined) {
-        await rm(data, { recursive: true, force: true, maxRetries: 5 });
-      }
-    }
+    dispose
   };
 };

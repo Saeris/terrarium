@@ -66,7 +66,8 @@ export {
   type IdentityEvent,
   type Jetstream,
   type JetstreamEvent,
-  type Resolve
+  type Resolve,
+  type Subscription
 } from "./jetstream";
 export {
   DOH_HOSTS,

@@ -10,6 +10,7 @@ import { observe } from "./events";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { once } from "./lifetime";
 import {
   consoleOf,
   DEFAULT_GROUP_HOST,
@@ -180,11 +181,32 @@ export interface RouteOptions {
   readonly unowned?: Unowned;
 }
 
+/** What `route` gives back: how to take its routes and listeners away again, so the context's pages go where they were going and nothing they do reaches the sandbox's log. */
+export interface Routed extends AsyncDisposable {
+  /** Take them away, as the end of an `await using` scope does. Again waits on the first. */
+  unroute(): Promise<void>;
+}
+
 export const route = async (
   target: BrowserContext | Page,
   terrarium: Terrarium,
   { unowned = "network" }: RouteOptions = {}
-): Promise<void> => {
+): Promise<Routed> => {
+  // What's added, taken away again last first: on `unroute`, or here if adding the rest fails.
+  await using routes = new AsyncDisposableStack();
+  /** Whether the routes are still in place. Playwright can't take a WebSocket route away, so once the rest are gone, these hand each socket on to where it was going, as if they weren't there. */
+  let routed = true;
+  const ours = (url: URL): boolean => terrarium.owns(url);
+  /** Once everything is added: taking it away is the caller's. */
+  const added = (): Routed => {
+    const owned = routes.move();
+    const unroute = once(async () => {
+      routed = false;
+      await owned.disposeAsync();
+    });
+
+    return { unroute, [Symbol.asyncDispose]: unroute };
+  };
   const answer = async (intercepted: Route): Promise<void> => {
     const request = intercepted.request();
     const body = request.postDataBuffer();
@@ -227,10 +249,17 @@ export const route = async (
     );
   };
 
-  await target.route((url) => terrarium.owns(url), answer);
+  await target.route(ours, answer);
+  routes.defer(async () => target.unroute(ours, answer));
   await target.routeWebSocket(
     (url) => JETSTREAM_HOSTS.has(url.hostname),
     (socket) => {
+      if (!routed) {
+        socket.connectToServer();
+
+        return;
+      }
+
       const connection = accept(terrarium.jetstream, new URL(socket.url()), {
         send(frame) {
           socket.send(frame);
@@ -275,20 +304,29 @@ export const route = async (
       });
     };
 
-    await target.route(outside, async (intercepted) => {
+    const refusing = async (intercepted: Route): Promise<void> => {
       refused(intercepted.request().method(), intercepted.request().url());
       await intercepted.fulfill({
         status: 502,
         body: refuse(intercepted.request().url())
       });
-    });
+    };
+
+    await target.route(outside, refusing);
+    routes.defer(async () => target.unroute(outside, refusing));
     await target.routeWebSocket(outside, async (socket) => {
+      if (!routed) {
+        socket.connectToServer();
+
+        return;
+      }
+
       refused("GET", socket.url());
       refuse(socket.url());
       await socket.close({ code: 1008, reason: "Refused by Terrarium" });
     });
 
-    return;
+    return added();
   }
 
   /** A request the page let out to the network, in the event log, since nothing else would say so. Heard as the page's own events, so the page's requests are left as they were. */
@@ -338,14 +376,24 @@ export const route = async (
     void leftOut(request, request.failure()?.errorText ?? "failed");
   };
 
-  // The same on either, but each has its own overloads of `on`, which TypeScript can't call on the two together.
+  // The same on either, but each has its own overloads of `on` and `off`, which TypeScript can't call on the two together.
   if ("pages" in target) {
     target.on("requestfinished", finished);
     target.on("requestfailed", failed);
+    routes.defer(() => {
+      target.off("requestfinished", finished);
+      target.off("requestfailed", failed);
+    });
   } else {
     target.on("requestfinished", finished);
     target.on("requestfailed", failed);
+    routes.defer(() => {
+      target.off("requestfinished", finished);
+      target.off("requestfailed", failed);
+    });
   }
+
+  return added();
 };
 
 /**

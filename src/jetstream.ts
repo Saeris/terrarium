@@ -11,7 +11,8 @@ import { isCidLink, type CidLink } from "@atcute/cid";
 import * as v from "valibot";
 import type { NewEvent } from "./events";
 import { JETSTREAM_HOSTS } from "./hosts";
-import { SUBSCRIBE_EVENTS, subscribeEvents } from "./jetstream-v2";
+import { STOPPED, SUBSCRIBE_EVENTS, subscribeEvents } from "./jetstream-v2";
+import { undoing } from "./lifetime";
 
 /**
  * Jetstream: every PDS's firehose turned into JSON events, filtered by DID and collection, with a microsecond cursor to resume from. The same events and query parameters as Bluesky's Jetstream, so a client written against it works here unchanged: its `/subscribe`, and its v2 stream (`./jetstream-v2`).
@@ -82,16 +83,24 @@ export type Resolve = (did: string) =>
     }
   | undefined;
 
-export interface Jetstream {
+/** How to stop a subscription, which the end of a `using` scope calls too. */
+export type Subscription = (() => void) & Disposable;
+
+export interface Jetstream extends Disposable {
   /**
    * One `subscribeRepos` frame from a PDS, or another host, named `from` in the event log, which is at `host` (`alice.terrarium.test`). Given a host and a `resolve`, an account's events are carried as a relay carries them (indigo's `cmd/relay`): `#commit` and `#account` only from the host on file for the account, or from one its DID document, read again, names as its PDS, which is then on file; the rest are rejected. `#identity` from any host, but with its handle only from the host on file and only when the DID document names that handle.
    */
   ingest(frame: Uint8Array, from?: string, host?: string): void;
-  /** Events matching the filter, each with its seq: the replay first, then as they happen. Returns how to stop. */
+  /** Events matching the filter, each with its seq: the replay first, then as they happen, until it's stopped or Jetstream closes, which calls `ended`. Refused once Jetstream has closed. */
   subscribe(
     filter: Filter,
-    listener: (event: JetstreamEvent, seq: number) => void
-  ): () => void;
+    listener: (event: JetstreamEvent, seq: number) => void,
+    ended?: () => void
+  ): Subscription;
+  /** Stop: end every subscription, telling each, and take no more. As the sandbox does when it's disposed, and the end of a `using` scope does. Closing again does nothing. */
+  close(): void;
+  /** Whether it has closed. */
+  readonly closed: boolean;
   /** What it can replay: every event from seq `floor` up to `next` (the seq the next event gets), which is everything since `since` (unix microseconds). Before that, events were dropped, or happened before this Jetstream started: `since` is a minute before it first started (in its file, if it has one) until it drops one, as a client starting with it may ask from a little before then. */
   readonly history: {
     readonly floor: number;
@@ -264,7 +273,10 @@ export const createJetstream = (
   const subscribers = new Set<{
     filter: Filter;
     listener: (event: JetstreamEvent, seq: number) => void;
+    /** Stop it, and tell it Jetstream has closed. */
+    end: () => void;
   }>();
+  let closed = false;
   const ignored = new Set<string>();
   /** Since when it has kept everything, until it drops an event. */
   const keptSince = reopened?.since ?? Date.now() * 1000 - STARTING;
@@ -309,6 +321,19 @@ export const createJetstream = (
       held.push(logged);
     } else {
       deliver(logged);
+    }
+  };
+
+  const close = (): void => {
+    if (closed) {
+      return;
+    }
+
+    closed = true;
+
+    // Each is taken out of the set as it ends, which a set's iteration allows.
+    for (const { end } of subscribers) {
+      end();
     }
   };
 
@@ -522,13 +547,22 @@ export const createJetstream = (
         heard(from, type, decoded?.body, "skipped");
       }
     },
-    subscribe(filter, listener) {
+    subscribe(filter, listener, ended) {
+      if (closed) {
+        throw new Error(`${STOPPED} It takes no more subscribers.`);
+      }
+
       let delivered = 0;
       const subscriber = {
         filter,
         listener(event: JetstreamEvent, seq: number): void {
           delivered += 1;
           listener(event, seq);
+        },
+        end(): void {
+          // oxlint-disable-next-line eslint/no-use-before-define -- how to stop is made from this subscriber, and Jetstream ends it only once it's subscribed.
+          stop();
+          ended?.();
         }
       };
 
@@ -556,9 +590,7 @@ export const createJetstream = (
         }
       }
 
-      subscribers.add(subscriber);
-
-      return () => {
+      const stop = undoing(() => {
         if (subscribers.delete(subscriber)) {
           record?.({
             kind: "jetstream",
@@ -566,7 +598,16 @@ export const createJetstream = (
             data: { action: "unsubscribed", delivered }
           });
         }
-      };
+      });
+
+      subscribers.add(subscriber);
+
+      return stop;
+    },
+    close,
+    [Symbol.dispose]: close,
+    get closed() {
+      return closed;
     },
     pause() {
       paused = true;
@@ -660,17 +701,37 @@ export const accept = (
   url: URL,
   client: JetstreamClient
 ): JetstreamConnection | undefined => {
+  if (url.pathname !== SUBSCRIBE && url.pathname !== SUBSCRIBE_EVENTS) {
+    return undefined;
+  }
+
+  // An interceptor can outlive the sandbox: a client that comes after it has gone is told at once, as a stopped server's are.
+  if (jetstream.closed) {
+    client.close(1001, STOPPED);
+
+    return {
+      receive() {
+        // Already closed.
+      },
+      close() {
+        // Nothing was subscribed.
+      }
+    };
+  }
+
   if (url.pathname === SUBSCRIBE_EVENTS) {
     return subscribeEvents(jetstream, url, client);
   }
 
-  if (url.pathname !== SUBSCRIBE) {
-    return undefined;
-  }
-
-  const stop = jetstream.subscribe(filterFrom(url), (event) => {
-    client.send(JSON.stringify(event));
-  });
+  const stop = jetstream.subscribe(
+    filterFrom(url),
+    (event) => {
+      client.send(JSON.stringify(event));
+    },
+    () => {
+      client.close(1001, STOPPED);
+    }
+  );
 
   return {
     receive() {
