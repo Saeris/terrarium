@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
+import { startDnsServer, type DnsServer } from "../dns";
 import { outputLines, reporter, type Reporter } from "../events";
 import { PDS_DOMAIN } from "../hosts";
 import { startProxy, type Proxy } from "../proxy";
@@ -65,7 +66,7 @@ export interface GroupHostOptions {
   readonly port?: number | undefined;
   /** The port its console listens on, at `127.0.0.1`. A free one when left out. */
   readonly consolePort?: number | undefined;
-  /** The port of the proxy a command's host sends its requests through, on this machine: at `127.0.0.1`, or at Windows' address on the WSL network when the host runs in WSL. A free one when left out. A Worker's requests reach the sandbox through Miniflare instead. */
+  /** The port of the proxy a command's host sends its requests through, on this machine: at `127.0.0.1`, or at Windows' address on the WSL network when the host runs in WSL. A free one when left out. Its DNS server listens at the same address and port, over UDP. A Worker's requests reach the sandbox through Miniflare instead. */
   readonly proxyPort?: number | undefined;
   /** Where the host keeps its database, blobs and keys. For a command, a temporary directory, removed on dispose, when left out; for a Worker, memory. */
   readonly dir?: string | undefined;
@@ -241,8 +242,8 @@ const settings = ({
   CONSOLE_URL: `https://${console}`,
   // Every request here comes from one address, the sandbox's.
   RATE_LIMITS: "off",
-  // Anyone in the sandbox may start a group, and no relay is asked to crawl it: Jetstream follows its firehose.
-  GROUP_FOUNDERS: "",
+  // Anyone in the sandbox may start a group, with no invite code from its operator, and no relay is asked to crawl it: Jetstream follows its firehose.
+  INVITE_REQUIRED: "false",
   PDS_CRAWLERS: "",
   // Handles found in the PLC directory's export, not a typeahead service outside the sandbox.
   ACTOR_SEARCH: "plc"
@@ -286,9 +287,10 @@ const startCommandHost = async (
   });
   const ca = join(data, "terrarium-ca.pem");
   let host: Started | undefined;
+  let dns: DnsServer | undefined;
   const cleanUp = async (): Promise<void> => {
     await host?.stop(HOST_GRACE);
-    await proxy.close();
+    await Promise.all([proxy.close(), dns?.close()]);
 
     if (dir === undefined) {
       await rm(data, { recursive: true, force: true, maxRetries: 5 });
@@ -298,6 +300,12 @@ const startCommandHost = async (
   try {
     await mkdir(data, { recursive: true });
     await writeFile(ca, proxy.ca);
+    // Where it looks up a lexicon's `_lexicon` record, as on the network: on the proxy's address, and at its port's number over UDP, so it stays in whatever range of ports the proxy was given.
+    dns = await startDnsServer(terrarium, {
+      host: new URL(proxy.url).hostname,
+      port: Number(new URL(proxy.url).port),
+      from: component
+    });
 
     const started = start(
       command,
@@ -309,6 +317,7 @@ const startCommandHost = async (
         HTTP_PROXY: proxy.url,
         NO_PROXY: "localhost,127.0.0.1",
         SSL_CERT_FILE: ca,
+        DNS_SERVERS: dns.address,
         ...(LOG_LEVEL !== undefined && { RUST_LOG: LOG_LEVEL })
       },
       ["DATA_DIR", "SSL_CERT_FILE"],
