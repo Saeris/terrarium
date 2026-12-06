@@ -68,6 +68,32 @@ server.events.on("request:start", ({ request }) => {
 
 A sandbox takes seconds to start, so give the hook that starts it a timeout of its own. Measured on a 16-thread Windows machine: each Cirrus account takes about a second to start (two on a machine whose CPU is saturated); a [group host that's a Worker](#a-group-host-thats-a-worker) adds one to three seconds, since the sandbox also starts the PDS that publishes Atmosphere Groups' lexicons; and the [reference PDS](#the-reference-pds) takes four seconds or more for its first account, nearly all of it Node loading `@atproto/pds`'s 3,800 modules, which took from 12 to 80 seconds on a saturated machine. A config's accounts, and a sandbox's PDSes as it starts again from its directory, start together, at most four Cirrus at a time, so the slowest sets the pace: a sandbox with the reference PDS, eight Cirrus accounts, a Worker group host and four groups took 7.6 seconds to make from its config and 5.7 to start again, where one after another took 15.4 and 11.3. `dispose()` takes a few tenths of a second, up to two seconds on a saturated machine, well inside Vitest's ten for a hook.
 
+A sandbox lives until it's disposed. One that a single test uses is let go with `await using`, at the end of its scope however the test ends:
+
+```ts
+it("signs alice in", async () => {
+  await using terrarium = await createTerrarium();
+  const alice = await terrarium.createAccount({ name: "alice" });
+  // ...
+}); // disposed here, passed or failed
+```
+
+One that a file's tests share is made in `beforeAll` and disposed in `afterAll`, since no scope spans the two:
+
+```ts
+let terrarium: Terrarium;
+
+beforeAll(async () => {
+  terrarium = await createTerrarium();
+}, 60_000);
+
+afterAll(async () => {
+  await terrarium.dispose();
+});
+```
+
+Disposing again, or after `await using` has, waits on the first: it's done once. Once disposed, a sandbox refuses whatever it's asked to do, `createAccount`, `fetch`, `connect`, `seed` and the rest, with an error saying it has been disposed, and starts nothing. What only looks something up, `owns`, `internal`, `accounts`, `account`, `groups` and `group`, still answers, as interceptors ask it of every request, so a request to its addresses after it's gone gets that error rather than going to the network; and `events` stays readable. Everything else Terrarium hands out that has a lifetime can be let go the same way: `startServer`'s server, a Jetstream subscription, what `mount` and `route` return, a Wrangler app, a Cirrus engine, and an interception.
+
 ### In CI
 
 Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck.
@@ -92,6 +118,8 @@ import { route } from "@saeris/terrarium/playwright";
 await route(context, terrarium); // a BrowserContext or a Page
 await page.goto("https://your.app/");
 ```
+
+`route` returns what takes its routes and listeners away again, for a context that outlives the sandbox: `await using` it, or call its `unroute()`. Its pages then go where they were going, and nothing they do lands in the sandbox's log. Playwright can't take a WebSocket route away, so those stay, handing each socket on to where it was going as if they weren't there.
 
 Every request a page makes to Terrarium's addresses is answered by the sandbox, including top-level navigations, so an OAuth redirect lands on the account's PDS sign-in page, on either engine. Jetstream is answered over WebSocket. No TLS or DNS is involved: Playwright hands the request over before it reaches the network. `page.request` and `context.request` aren't a page's requests: Playwright sends them from its own process, where no route reaches, so they go to the network. Use `terrarium.fetch` for a request of the test's own.
 
@@ -272,6 +300,8 @@ Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstrea
 - A client sending anything ends the stream, as it does on Bluesky's.
 
 Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes`, and `#sync` events.
+
+In the test's own process, `terrarium.jetstream.subscribe(filter, listener)` returns how to stop, which the end of a `using` scope calls too. Disposing of the sandbox ends every subscriber, and closes every socket to Jetstream with 1001 (`Jetstream has stopped.`), as a server going away does.
 
 There's no relay between the hosts and Jetstream, but Jetstream takes an account's events only from the host that speaks for it, as Bluesky's relay does: the host its DID document names as its PDS. So when an account or group moves to another host, its events come from the new host once the directory names it, and the old host's, such as its deactivating the account it no longer holds, are rejected. Any host's `#identity` is carried, with its handle only from that host. The [event log](#the-event-log) says why a frame was rejected.
 
@@ -645,7 +675,7 @@ The sandbox can also be called directly, without an interceptor or a server's po
 ```ts
 import { createTerrarium } from "@saeris/terrarium";
 
-const terrarium = await createTerrarium(); // in memory; pass { dir } to keep it
+await using terrarium = await createTerrarium(); // in memory; pass { dir } to keep it
 const alice = await terrarium.createAccount({ name: "alice" });
 
 await terrarium.seed("alice", [
@@ -657,13 +687,12 @@ const response = await terrarium.fetch(
     `${alice.endpoint}/xrpc/com.atproto.repo.listRecords?repo=${alice.did}&collection=com.example.note`
   )
 );
-
-await terrarium.dispose();
+// Disposed at the end of the scope. Or, with `const`: await terrarium.dispose();
 ```
 
 Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium.connect` to one that takes a function to open a WebSocket. `terrarium.owns(url)` says which addresses are the sandbox’s, for wiring up another interceptor; requests to anything else are refused with a 502, never sent to the network. `terrarium.jetstream` has the same fault switches as the CLI.
 
-`dispose()` stops every PDS and lets go of every port, but a program can't wait for it on Ctrl+C while a Cirrus account is running. Miniflare, which runs each Cirrus's `workerd`, listens for SIGINT, SIGTERM and SIGHUP in the process from the first one on, and on any of them stops every `workerd` and ends the process there and then, with 130, 143 or 129. So a handler of the program's own, to close its browsers before the sandbox, say, runs only as far as its first `await` if it was added before the sandbox started, and not at all if it was added after. Miniflare has no option to leave the signal to the program. Nothing is left running either way: Miniflare stops `workerd` when the process exits, and the reference PDS stops when the process that started it does.
+`dispose()`, which the end of an `await using` scope calls, stops every PDS and lets go of every port, but a program can't wait for it on Ctrl+C while a Cirrus account is running. Miniflare, which runs each Cirrus's `workerd`, listens for SIGINT, SIGTERM and SIGHUP in the process from the first one on, and on any of them stops every `workerd` and ends the process there and then, with 130, 143 or 129. So a handler of the program's own, to close its browsers before the sandbox, say, runs only as far as its first `await` if it was added before the sandbox started, and not at all if it was added after. Miniflare has no option to leave the signal to the program. Nothing is left running either way: Miniflare stops `workerd` when the process exits, and the reference PDS stops when the process that started it does.
 
 ## 🎛 Configuration
 
