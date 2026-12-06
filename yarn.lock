@@ -473,7 +473,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@atcute/varint@npm:^2.0.0, @atcute/varint@npm:^2.0.2, @atcute/varint@npm:^2.0.3":
+"@atcute/varint@npm:^2.0.0":
+  version: 2.0.2
+  resolution: "@atcute/varint@npm:2.0.2"
+  checksum: 10/c7c313bb666bfb5f66b2429e9a4fb6f722b308de73cbbc778181c111e80efe55eee572de13589d349f78c2cc310abc75427ecf0abb44bb1275d51d26558cd3c5
+  languageName: node
+  linkType: hard
+
+"@atcute/varint@npm:^2.0.2, @atcute/varint@npm:^2.0.3":
   version: 2.0.3
   resolution: "@atcute/varint@npm:2.0.3"
   checksum: 10/f48477388b583b9172058507f221ec2d72d047da53117d90ff07a9a59f48371eb1fdb13cb43204cd50eeb28ec3b85ab5192ff6224c83e6f093adc91077612f61
