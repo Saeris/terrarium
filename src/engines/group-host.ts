@@ -66,7 +66,7 @@ export interface GroupHostOptions {
   readonly port?: number | undefined;
   /** The port its console listens on, at `127.0.0.1`. A free one when left out. */
   readonly consolePort?: number | undefined;
-  /** The port of the proxy a command's host sends its requests through, on this machine: at `127.0.0.1`, or at Windows' address on the WSL network when the host runs in WSL. A free one when left out. Its DNS server listens at the same address and port, over UDP. A Worker's requests reach the sandbox through Miniflare instead. */
+  /** The port of the proxy a command's host sends its requests through, on this machine: at `127.0.0.1`, or at Windows' address on the WSL network when the host runs in WSL. A free one when left out. A Worker's requests reach the sandbox through Miniflare instead. */
   readonly proxyPort?: number | undefined;
   /** Where the host keeps its database, blobs and keys. For a command, a temporary directory, removed on dispose, when left out; for a Worker, memory. */
   readonly dir?: string | undefined;
@@ -300,10 +300,10 @@ const startCommandHost = async (
   try {
     await mkdir(data, { recursive: true });
     await writeFile(ca, proxy.ca);
-    // Where it looks up a lexicon's `_lexicon` record, as on the network: on the proxy's address, and at its port's number over UDP, so it stays in whatever range of ports the proxy was given.
+    // Where it looks up a lexicon's `_lexicon` record, as on the network: on the proxy's address, at any free port over UDP. Not the proxy's own port number, which Windows may hold back for UDP alone (EACCES) where it lets TCP have it.
     dns = await startDnsServer(terrarium, {
       host: new URL(proxy.url).hostname,
-      port: Number(new URL(proxy.url).port),
+      port: 0,
       from: component
     });
 
