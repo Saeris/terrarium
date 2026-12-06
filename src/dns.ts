@@ -1,6 +1,5 @@
 import { createSocket, type RemoteInfo } from "node:dgram";
 import * as v from "valibot";
-import { observe } from "./events";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -159,26 +158,23 @@ export const startDnsServer = async (
       question.type === TXT ? "TXT" : String(question.type)
     );
 
-    const request = new Request(url, {
-      headers: { accept: "application/dns-json" }
-    });
-
     if (question.klass !== IN || !terrarium.owns(url)) {
-      await observe(terrarium.events, request, from, async (trace) => {
-        trace.to = "refused";
-
-        return Promise.resolve(
-          new Response(
-            `Terrarium refused a DNS lookup of ${question.name}, which it doesn't own.`,
-            { status: 502 }
-          )
-        );
+      // As the proxy logs a tunnel it refuses.
+      terrarium.events.record({
+        kind: "request",
+        from,
+        to: "refused",
+        failed: true,
+        data: { method: "GET", url: url.href, status: 502, ms: 0 }
       });
 
       return reply(query, question.end, RCODE.refused);
     }
 
-    const answered = await terrarium.fetch(request, { from });
+    const answered = await terrarium.fetch(
+      new Request(url, { headers: { accept: "application/dns-json" } }),
+      { from }
+    );
     const parsed = v.safeParse(
       answerSchema,
       answered.ok ? await answered.json() : undefined
