@@ -11,6 +11,12 @@ import {
   WellKnownHandleResolver
 } from "@atcute/identity-resolver";
 import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
+import {
+  createSyncerInbox,
+  credentialGet,
+  requestCredential,
+  type CheckContext
+} from "@getcirrus/space-conformance";
 import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { provision } from "../config";
@@ -111,6 +117,28 @@ const json = async <T>(response: Response): Promise<T> => {
 
   return (await response.json()) as T;
 };
+
+/** What a server answered: its status, and its body, as JSON where it is, which a failing step shows. */
+interface Answer {
+  readonly status: number;
+  readonly said: unknown;
+}
+
+const answered = async (response: Response): Promise<Answer> => {
+  const text = await response.text();
+
+  try {
+    return { status: response.status, said: JSON.parse(text) };
+  } catch {
+    return { status: response.status, said: text };
+  }
+};
+
+/** atproto's memberspace policy, read by those it lists and written by them, and by anyone not listed when `publicWrite`. */
+const memberspace = (publicWrite: boolean): Record<string, unknown> => ({
+  $type: "com.atproto.memberspace.policy",
+  publicWrite
+});
 
 /** What an authorization server's token endpoint answered. */
 interface Tokens {
@@ -965,6 +993,775 @@ for (const host of KINDS) {
             },
             120_000
           );
+        }
+      );
+
+      /**
+       * A group's inbox: a space under the group's account that accounts outside the group write in and only the group's people read, by atproto's own means, a `com.atproto.memberspace.policy` with `publicWrite`, as a person's own inbox is (Atmosphere Groups keeps invites in one). Each step is what a real user meets next, and reports its own failure: a step that needs the inbox says so when there's none, and one that doesn't still runs.
+       */
+      describe.skipIf(CONSOLE === undefined)(
+        `a group's inbox, which accounts outside it write in and only its people read${CONSOLE === undefined ? " (skipped: set TERRARIUM_GROUP_CONSOLE to the command that starts the host's console)" : ""}`,
+        () => {
+          const INBOX = "com.example.inbox";
+          const LETTER = "com.example.letter";
+          const SYNCER = "syncer.example.internal";
+          /** The inbox's space type and the letters in it, the suite's own types, published in the sandbox as an app publishes its own, so a PDS and the host can read what they are. */
+          const LEXICONS = [
+            {
+              lexicon: 1,
+              id: INBOX,
+              defs: {
+                main: { type: "space", key: "any", collections: [LETTER] }
+              }
+            },
+            {
+              lexicon: 1,
+              id: LETTER,
+              defs: {
+                main: {
+                  type: "record",
+                  key: "tid",
+                  record: {
+                    type: "object",
+                    required: ["text", "createdAt"],
+                    properties: {
+                      text: { type: "string" },
+                      createdAt: { type: "string", format: "datetime" }
+                    }
+                  }
+                }
+              }
+            }
+          ];
+          /** What the app asks of the group: to make inboxes and change them, to read them, and to write letters as the group in others'. The host gives each member's session what their roles hold of it. */
+          const SCOPE = [
+            "atproto",
+            `space:${INBOX}?manage=create`,
+            `space:${INBOX}?manage=update`,
+            `space:${INBOX}?action=read`,
+            `space:${INBOX}?authority=*&collection=${LETTER}&action=create`
+          ].join(" ");
+          let terrarium: Terrarium;
+          let browser: Browser;
+          let club: Group;
+          /** The founder, an admin. */
+          let alice: Account;
+          /** A member whose role makes spaces and reads inboxes across the group. */
+          let bob: Account;
+          /** A member and no more. */
+          let carol: Account;
+          /** A member and no more, whom the inbox's own member list lets read. */
+          let dave: Account;
+          /** Outside the group: erin writes to it, frank too, and gina is on an allow list. */
+          let erin: Account;
+          let frank: Account;
+          let gina: Account;
+          let syncer: ReturnType<typeof createSyncerInbox>;
+          /** The inbox, once step 1 has made it. */
+          let inbox: string | undefined;
+          /** Erin's letter in it, once step 2 has written it. */
+          let letter: { rkey: string; text: string } | undefined;
+
+          const madeInbox = (): string => {
+            if (inbox === undefined) {
+              throw new Error("Step 1 made no inbox, which this step needs.");
+            }
+
+            return inbox;
+          };
+
+          const sandboxFetch: typeof fetch = async (input, init) =>
+            terrarium.fetch(new Request(input, init));
+
+          /** The conformance suite's view of the server at `origin`, for its credential calls. */
+          const at = (origin: string): CheckContext => ({
+            target: { origin, did: club.did, plcDirectory: terrarium.plcUrl },
+            fetch: sandboxFetch,
+            state: new Map(),
+            log: () => undefined
+          });
+
+          const sessions = new Map<
+            string,
+            Promise<Awaited<ReturnType<OAuthClient["restore"]>>>
+          >();
+
+          /** `member`'s app, signed in as the club, once: an app of its own for each member, since an app keeps one session for each account, and the club is one account. */
+          const asClub = async (
+            member: Account
+          ): Promise<Awaited<ReturnType<OAuthClient["restore"]>>> => {
+            const found =
+              sessions.get(member.name) ??
+              (async () => {
+                const app = `${member.name}.inbox.example.internal`;
+                const client = mountApp(
+                  terrarium,
+                  app,
+                  SCOPE,
+                  () => club.handle
+                );
+                const context = await browser.newContext();
+
+                try {
+                  await route(context, terrarium);
+
+                  const page = await context.newPage();
+
+                  await page.goto(`https://${app}/sign-in`);
+                  await signInAsGroup(page, member, club);
+                  await expect(page.locator("body").innerText()).resolves.toBe(
+                    `Signed in as ${club.did}`
+                  );
+
+                  return await client.restore(club.did);
+                } finally {
+                  await context.close();
+                }
+              })();
+
+            sessions.set(member.name, found);
+
+            return found;
+          };
+
+          /** Call `nsid` as the club, through `member`'s app: a procedure with `input`, or a query with `params`. */
+          const callAsClub = async (
+            member: Account,
+            nsid: string,
+            {
+              input,
+              params
+            }: { input?: unknown; params?: Record<string, string> }
+          ): Promise<Answer> =>
+            answered(
+              await (
+                await asClub(member)
+              ).handle(
+                `/xrpc/${nsid}${params ? `?${new URLSearchParams(params).toString()}` : ""}`,
+                input === undefined
+                  ? {}
+                  : {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify(input)
+                    }
+              )
+            );
+
+          /** Call `nsid` as `account` itself, at its own PDS, signed in with its password. */
+          const callAsSelf = async (
+            account: Account,
+            nsid: string,
+            {
+              input,
+              params
+            }: { input?: unknown; params?: Record<string, string> }
+          ): Promise<Answer> => {
+            const { accessJwt } = await json<{ accessJwt: string }>(
+              await sandboxFetch(
+                `${account.endpoint}/xrpc/com.atproto.server.createSession`,
+                {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    identifier: account.did,
+                    password: account.password
+                  })
+                }
+              )
+            );
+
+            return answered(
+              await sandboxFetch(
+                `${account.endpoint}/xrpc/${nsid}${params ? `?${new URLSearchParams(params).toString()}` : ""}`,
+                input === undefined
+                  ? { headers: { authorization: `Bearer ${accessJwt}` } }
+                  : {
+                      method: "POST",
+                      headers: {
+                        authorization: `Bearer ${accessJwt}`,
+                        "content-type": "application/json"
+                      },
+                      body: JSON.stringify(input)
+                    }
+              )
+            );
+          };
+
+          /** `account` writes a letter in `space`, in its own repo at its own PDS, as any app writes in someone else's space: what its PDS answered, and the letter. */
+          const writeLetter = async (
+            account: Account,
+            space: string
+          ): Promise<{
+            written: Answer;
+            letter: { rkey: string; text: string };
+          }> => {
+            const text = `from ${account.handle}`;
+            const written = await callAsSelf(
+              account,
+              "com.atproto.space.createRecord",
+              {
+                input: {
+                  repo: account.did,
+                  space,
+                  collection: LETTER,
+                  record: {
+                    $type: LETTER,
+                    text,
+                    createdAt: new Date().toISOString()
+                  }
+                }
+              }
+            );
+            const { uri = "" } = (written.said ?? {}) as { uri?: string };
+
+            return {
+              written,
+              letter: { rkey: uri.split("/").at(-1) ?? "", text }
+            };
+          };
+
+          /** The statuses the host answered `account`'s PDS telling it of a write (`notifyRepoUpdate`) since `mark`, once it has told it at all. */
+          const told = async (
+            mark: number,
+            account: Account
+          ): Promise<number[]> => {
+            let statuses: number[] = [];
+
+            await expect
+              .poll(
+                async () => {
+                  statuses = (
+                    await terrarium.events.list({
+                      since: mark,
+                      kinds: ["request"],
+                      component: `pds:${account.name}`,
+                      limit: 1000
+                    })
+                  ).flatMap((event) =>
+                    event.kind === "request" &&
+                    event.from === `pds:${account.name}` &&
+                    event.data.xrpc === "com.atproto.space.notifyRepoUpdate"
+                      ? [event.data.status ?? 0]
+                      : []
+                  );
+
+                  return statuses.length;
+                },
+                { timeout: 15_000 }
+              )
+              .toBeGreaterThan(0);
+
+            return statuses;
+          };
+
+          /** A delegation token's worth: whether, exchanged at the host for a credential, it reads erin's letter at her PDS, and what was said where it stopped. */
+          const readsWith = async (
+            token: Answer,
+            space: string
+          ): Promise<{ reads: boolean; said: string }> => {
+            const { token: delegationToken } = (token.said ?? {}) as {
+              token?: string;
+            };
+
+            if (letter === undefined) {
+              return { reads: false, said: "Step 2 wrote no letter to read." };
+            }
+
+            if (delegationToken === undefined) {
+              return {
+                reads: false,
+                said: `getDelegationToken: ${String(token.status)} ${JSON.stringify(token.said)}`
+              };
+            }
+
+            const { result, credential } = await requestCredential(
+              at(club.endpoint),
+              space,
+              { delegationToken }
+            );
+
+            if (credential === undefined) {
+              return {
+                reads: false,
+                said: `authorizeSpaceSync: ${String(result.status)} ${JSON.stringify(result.json)}`
+              };
+            }
+
+            const read = await credentialGet(
+              at(erin.endpoint),
+              credential,
+              "com.atproto.space.getRecord",
+              { space, repo: erin.did, collection: LETTER, rkey: letter.rkey }
+            );
+            const { value } = (read.json ?? {}) as {
+              value?: { text?: string };
+            };
+
+            return {
+              reads: read.status === 200 && value?.text === letter.text,
+              said: `getRecord: ${String(read.status)} ${JSON.stringify(read.json)}`
+            };
+          };
+
+          /** Whether `member` reads erin's letter through the group, by a session as the club, and in their own name, by their own PDS's delegation token. */
+          const readingOf = async (
+            member: Account,
+            through: "group" | "self"
+          ): Promise<{ reads: boolean; said: string }> => {
+            const space = madeInbox();
+            const params = { space };
+
+            try {
+              return await readsWith(
+                through === "group"
+                  ? await callAsClub(
+                      member,
+                      "com.atproto.space.getDelegationToken",
+                      { params }
+                    )
+                  : await callAsSelf(
+                      member,
+                      "com.atproto.space.getDelegationToken",
+                      { params }
+                    ),
+                space
+              );
+            } catch (error) {
+              return { reads: false, said: String(error) };
+            }
+          };
+
+          /** The repos in `space`'s writer set, as the group reads it with a credential of its own, through alice's app. */
+          const writersOf = async (space: string): Promise<string[]> => {
+            const token = await callAsClub(
+              alice,
+              "com.atproto.space.getDelegationToken",
+              { params: { space } }
+            );
+            const { credential, result } = await requestCredential(
+              at(club.endpoint),
+              space,
+              {
+                delegationToken: (token.said as { token?: string }).token ?? ""
+              }
+            );
+
+            if (credential === undefined) {
+              throw new Error(
+                `The group got no credential for ${space}: ${String(token.status)} ${JSON.stringify(token.said)}, then ${String(result.status)} ${JSON.stringify(result.json)}`
+              );
+            }
+
+            const listed = await credentialGet(
+              at(club.endpoint),
+              credential,
+              "com.atproto.space.listWriters",
+              { space }
+            );
+            const { repos = [] } = (listed.json ?? {}) as {
+              repos?: { $type: string; repo: string }[];
+            };
+
+            expect({
+              status: listed.status,
+              said: listed.json
+            }).toMatchObject({ status: 200 });
+
+            return repos
+              .filter(({ $type }) => $type.endsWith("#repoWrite"))
+              .map(({ repo }) => repo)
+              .toSorted();
+          };
+
+          beforeAll(async () => {
+            terrarium = await createTerrarium({
+              groupHost: groupHost(await freePorts())
+            });
+            await terrarium.createAccount({
+              name: "lexicons",
+              handle: "lexicons.example.dev"
+            });
+            await terrarium.publishLexicons("lexicons", LEXICONS);
+            [alice, bob, carol, dave, erin, frank, gina] = (await Promise.all(
+              ["alice", "bob", "carol", "dave", "erin", "frank", "gina"].map(
+                async (name) => terrarium.createAccount({ name })
+              )
+            )) as [
+              Account,
+              Account,
+              Account,
+              Account,
+              Account,
+              Account,
+              Account
+            ];
+            club = await terrarium.createGroup({
+              name: "club",
+              founder: "alice",
+              roles: [
+                {
+                  id: "keeper",
+                  displayName: "Inbox keeper",
+                  permissions: [
+                    "space:*?manage=create",
+                    `space:${INBOX}?action=read`
+                  ],
+                  canAssign: []
+                }
+              ],
+              members: { bob: ["keeper"], carol: [], dave: [] }
+            });
+
+            for (const member of ["bob", "carol", "dave"]) {
+              // oxlint-disable-next-line eslint/no-await-in-loop -- each writes their own side of their membership, as their app would.
+              await terrarium.confirmMembership("club", member);
+            }
+
+            syncer = createSyncerInbox({
+              endpoint: `https://${SYNCER}`,
+              service: `did:web:${SYNCER}#syncer`
+            });
+            terrarium.mount(SYNCER, async (request) => syncer.handle(request));
+            browser = await chromium.launch();
+          }, 240_000);
+
+          afterAll(async () => {
+            await browser?.close();
+            await terrarium?.dispose();
+          }, PROCESS_HOOK_MS);
+
+          // The way into the rest: a group keeps an inbox only if a member whose role makes spaces can make one under atproto's own policy, not the group's own.
+          it("1. is made under the group's account by a member whose role makes spaces, with atproto's memberspace policy open to every writer", async () => {
+            const made = await callAsClub(
+              bob,
+              "com.atproto.space.createSpace",
+              {
+                input: {
+                  spaceType: INBOX,
+                  skey: "inbox",
+                  policy: memberspace(true)
+                }
+              }
+            );
+
+            expect(made).toMatchObject({
+              status: 200,
+              said: { space: `at:space/${club.did}/${INBOX}/inbox` }
+            });
+            inbox = (made.said as { space: string }).space;
+
+            // Kept as asked: anyone may write, and only those it lists read.
+            await expect(
+              callAsClub(bob, "com.atproto.space.getSpace", {
+                params: { space: inbox }
+              })
+            ).resolves.toMatchObject({
+              status: 200,
+              said: {
+                policy: {
+                  $type: "com.atproto.memberspace.policy",
+                  publicWrite: true,
+                  publicRead: false
+                }
+              }
+            });
+          }, 120_000);
+
+          // What an inbox is for: someone outside the group writes in it from their own PDS, which tells the host, and the host takes it, so readers and syncers learn of it.
+          it("2. takes a letter from an account outside the group, which its own PDS tells the host of", async () => {
+            const space = madeInbox();
+            const mark = terrarium.events.mark("erin writes").seq;
+            const { written, letter: sent } = await writeLetter(erin, space);
+
+            expect(written).toMatchObject({ status: 200 });
+            letter = sent;
+            await expect(told(mark, erin)).resolves.toEqual([200]);
+            await expect(writersOf(space)).resolves.toContain(erin.did);
+          }, 120_000);
+
+          // Who reads is the point of an inbox: the group's people, and how. Under atproto's policy a member's roles count only for a session as the group, as far as their group-wide space permissions reach, and the policy's own member list for reading in one's own name.
+          it("3. is read through the group by the members whose roles reach it, and in their own name only by those its member list names", async () => {
+            const space = madeInbox();
+
+            // Dave, a member and no more, is listed to read, by an admin.
+            await expect(
+              callAsClub(alice, "com.atproto.memberspace.putMembers", {
+                input: {
+                  space,
+                  members: [{ did: dave.did, read: true, write: false }]
+                }
+              })
+            ).resolves.toMatchObject({ status: 200 });
+
+            const readings = {
+              alice: {
+                throughGroup: await readingOf(alice, "group"),
+                ownName: await readingOf(alice, "self")
+              },
+              bob: {
+                throughGroup: await readingOf(bob, "group"),
+                ownName: await readingOf(bob, "self")
+              },
+              dave: {
+                throughGroup: await readingOf(dave, "group"),
+                ownName: await readingOf(dave, "self")
+              }
+            };
+
+            expect(readings).toMatchObject({
+              // An admin's roles reach every space; the keeper role reads inboxes across the group.
+              alice: {
+                throughGroup: { reads: true },
+                ownName: { reads: false }
+              },
+              bob: { throughGroup: { reads: true }, ownName: { reads: false } },
+              // A plain member's roles reach nothing, but the list names dave.
+              dave: { throughGroup: { reads: false }, ownName: { reads: true } }
+            });
+          }, 240_000);
+
+          // An inbox open to every writer is still closed to every reader it doesn't name: a member whose roles don't reach it, an outsider, and the writer itself beyond its own repo.
+          it("4. is kept from a member whose role doesn't reach it, from other outsiders, and from the writer beyond its own letter", async () => {
+            const space = madeInbox();
+            const readings = {
+              carol: {
+                throughGroup: await readingOf(carol, "group"),
+                ownName: await readingOf(carol, "self")
+              },
+              frank: { ownName: await readingOf(frank, "self") },
+              erin: { ownName: await readingOf(erin, "self") }
+            };
+
+            expect(readings).toMatchObject({
+              carol: {
+                throughGroup: { reads: false },
+                ownName: { reads: false }
+              },
+              frank: { ownName: { reads: false } },
+              erin: { ownName: { reads: false } }
+            });
+
+            // Her own letter is hers, at her own PDS.
+            await expect(
+              callAsSelf(erin, "com.atproto.space.getRecord", {
+                params: {
+                  space,
+                  repo: erin.did,
+                  collection: LETTER,
+                  rkey: letter?.rkey ?? ""
+                }
+              })
+            ).resolves.toMatchObject({
+              status: 200,
+              said: { value: { text: letter?.text } }
+            });
+          }, 240_000);
+
+          // Someone writing what they shouldn't has to be kept out for good: removeWriter drops them only until their next write, as atproto has it, and the lasting way is the member list's write:false.
+          it("5. keeps a writer out by its member-list entry, where removeWriter alone lets its next write back in", async () => {
+            const space = madeInbox();
+
+            await expect(
+              callAsClub(alice, "com.atproto.space.removeWriter", {
+                input: { space, repo: erin.did }
+              })
+            ).resolves.toMatchObject({ status: 200 });
+            await expect(writersOf(space)).resolves.not.toContain(erin.did);
+
+            const again = terrarium.events.mark("erin writes again").seq;
+
+            expect((await writeLetter(erin, space)).written).toMatchObject({
+              status: 200
+            });
+            await expect(told(again, erin)).resolves.toEqual([200]);
+            await expect(writersOf(space)).resolves.toContain(erin.did);
+
+            await expect(
+              callAsClub(alice, "com.atproto.memberspace.putMembers", {
+                input: {
+                  space,
+                  members: [{ did: erin.did, read: false, write: false }]
+                }
+              })
+            ).resolves.toMatchObject({ status: 200 });
+            await expect(writersOf(space)).resolves.not.toContain(erin.did);
+
+            const blocked = terrarium.events.mark("erin writes, blocked").seq;
+            const { written } = await writeLetter(erin, space);
+            // Refused by her PDS, or by the host when her PDS tells it.
+            const statuses =
+              written.status === 200 ? await told(blocked, erin) : [];
+
+            expect({ written, statuses }).toSatisfy(
+              () =>
+                written.status >= 400 ||
+                (statuses.length > 0 &&
+                  statuses.every((status) => status >= 400))
+            );
+            await expect(writersOf(space)).resolves.not.toContain(erin.did);
+          }, 240_000);
+
+          // The other way to run an inbox: closed to every writer but those it names, who may be outside the group.
+          it("5b. takes letters only from the accounts outside the group that an allow list names, when it's closed to every other writer", async () => {
+            const made = await callAsClub(
+              alice,
+              "com.atproto.space.createSpace",
+              {
+                input: {
+                  spaceType: INBOX,
+                  skey: "allowed",
+                  policy: memberspace(false)
+                }
+              }
+            );
+
+            expect(made).toMatchObject({ status: 200 });
+
+            const space = (made.said as { space: string }).space;
+
+            await expect(
+              callAsClub(alice, "com.atproto.memberspace.putMembers", {
+                input: {
+                  space,
+                  members: [{ did: gina.did, read: false, write: true }]
+                }
+              })
+            ).resolves.toMatchObject({ status: 200 });
+
+            const mark = terrarium.events.mark("gina and frank write").seq;
+            const fromGina = await writeLetter(gina, space);
+            const fromFrank = await writeLetter(frank, space);
+
+            expect(fromGina.written).toMatchObject({ status: 200 });
+            await expect(told(mark, gina)).resolves.toEqual([200]);
+
+            const refused =
+              fromFrank.written.status === 200 ? await told(mark, frank) : [];
+
+            expect({ written: fromFrank.written, refused }).toSatisfy(
+              () =>
+                fromFrank.written.status >= 400 ||
+                (refused.length > 0 && refused.every((status) => status >= 400))
+            );
+            await expect(writersOf(space)).resolves.toEqual([gina.did]);
+          }, 240_000);
+
+          // An inbox is answered in the writer's own: the group writes in the outsider's own space, at their PDS, as the group, and the outsider reads it there, as atproto's own inboxes work. Needs nothing of the group's inbox.
+          it("6. answers an outsider in the outsider's own inbox, at their PDS, where they read the group's letter", async () => {
+            const made = await callAsSelf(
+              erin,
+              "com.atproto.space.createSpace",
+              {
+                input: {
+                  spaceType: INBOX,
+                  skey: "self",
+                  policy: memberspace(true)
+                }
+              }
+            );
+
+            expect(made).toMatchObject({ status: 200 });
+
+            const space = (made.said as { space: string }).space;
+            const text = "from the club";
+            const answer = await callAsClub(
+              alice,
+              "com.atproto.space.createRecord",
+              {
+                input: {
+                  repo: club.did,
+                  space,
+                  collection: LETTER,
+                  record: {
+                    $type: LETTER,
+                    text,
+                    createdAt: new Date().toISOString()
+                  }
+                }
+              }
+            );
+
+            expect(answer).toMatchObject({ status: 200 });
+
+            const rkey =
+              (answer.said as { uri?: string }).uri?.split("/").at(-1) ?? "";
+            const token = await callAsSelf(
+              erin,
+              "com.atproto.space.getDelegationToken",
+              { params: { space } }
+            );
+            const { credential, result } = await requestCredential(
+              at(erin.endpoint),
+              space,
+              {
+                delegationToken: (token.said as { token?: string }).token ?? ""
+              }
+            );
+
+            expect({ status: result.status, said: result.json }).toMatchObject({
+              status: 200
+            });
+
+            const read =
+              credential &&
+              (await credentialGet(
+                at(club.endpoint),
+                credential,
+                "com.atproto.space.getRecord",
+                { space, repo: club.did, collection: LETTER, rkey }
+              ));
+
+            expect({ status: read?.status, said: read?.json }).toMatchObject({
+              status: 200,
+              said: { value: { text } }
+            });
+          }, 120_000);
+
+          // An app keeps up with an inbox through a syncer, as with any space: one registered for the inbox hears of each write the host takes.
+          it("7. tells a syncer registered for the inbox of an outsider's letter", async () => {
+            const space = madeInbox();
+            const token = await callAsClub(
+              alice,
+              "com.atproto.space.getDelegationToken",
+              { params: { space } }
+            );
+            const registered = await requestCredential(
+              at(club.endpoint),
+              space,
+              {
+                delegationToken: (token.said as { token?: string }).token ?? "",
+                notify: {
+                  endpoint: syncer.inbox.endpoint,
+                  token: syncer.inbox.issueToken(space)
+                }
+              }
+            );
+
+            expect({
+              status: registered.result.status,
+              said: registered.result.json
+            }).toMatchObject({ status: 200 });
+            expect((await writeLetter(frank, space)).written).toMatchObject({
+              status: 200
+            });
+
+            const heard = await syncer.inbox.waitFor(
+              ({ lxm, body }) =>
+                lxm === "com.atproto.space.notifySpaceUpdate" &&
+                (body as { update?: { repo?: string } }).update?.repo ===
+                  frank.did,
+              15_000
+            );
+
+            expect(heard?.body).toMatchObject({
+              space,
+              update: {
+                $type: "com.atproto.space.defs#repoWrite",
+                repo: frank.did
+              }
+            });
+          }, 120_000);
         }
       );
 
