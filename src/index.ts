@@ -57,9 +57,9 @@ export {
   type Person,
   type SpaceWrite
 } from "./groups";
+export { filterFrom } from "./jetstream-socket";
 export {
   createJetstream,
-  filterFrom,
   type AccountEvent,
   type CommitEvent,
   type Filter,

@@ -24,13 +24,12 @@ import {
 } from "./events";
 import { replaceFile } from "./files";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
+import type { GroupHostEngine } from "./engines/group-host";
 import {
   DEFAULT_GROUP_HOST,
   groupHostNames,
-  startGroupHost,
-  type GroupHostEngine,
   type GroupHostNames
-} from "./engines/group-host";
+} from "./engines/group-host-names";
 import type { GroupHostWorker } from "./engines/group-host-worker";
 import {
   admit as admitToGroup,
@@ -41,12 +40,12 @@ import {
   type GroupRole,
   type JoinPolicy
 } from "./groups";
+import type { startReference } from "./engines/reference";
 import {
-  freePort,
   REFERENCE_HANDLE_DOMAIN,
-  REFERENCE_HOST,
-  startReference
-} from "./engines/reference";
+  REFERENCE_HOST
+} from "./engines/reference-names";
+import { freePort } from "./free-port";
 import {
   APPVIEW_HOSTS,
   CDN_HOST,
@@ -65,18 +64,17 @@ import {
 import { appview, type Profile } from "./appview";
 import { cdn } from "./cdn";
 import { slingshot } from "./slingshot";
+import { createJetstream, type Jetstream } from "./jetstream";
 import {
   accept,
-  createJetstream,
   SUBSCRIBE,
-  type Jetstream,
   type JetstreamConnection
-} from "./jetstream";
+} from "./jetstream-socket";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { once, undoing } from "./lifetime";
 import { createPlc, type PlcIdentity } from "./plc";
-import { serve, type Listening } from "./serve";
+import type { Listening } from "./serve";
 import { together } from "./together";
 
 /**
@@ -565,10 +563,11 @@ const createdSchema = v.object({ did: v.string() });
 /** What the event log calls the reference PDS. */
 const REFERENCE_COMPONENT = "pds:reference";
 
-/** The reference PDS as an engine: one process for every account on it. Writes are made as the account, signed in with its password, since the reference PDS has no bearer token of its own for that. */
+/** The reference PDS as an engine: one process for every account on it. Writes are made as the account, signed in with its password, since the reference PDS has no bearer token of its own for that. Loaded when it's first started, with `ws`, which a sandbox without it never needs. */
 const referenceEngine = async (
   ...options: Parameters<typeof startReference>
 ): Promise<Engine> => {
+  const { startReference } = await import("./engines/reference");
   const engine = await startReference(...options);
 
   return {
@@ -1163,6 +1162,7 @@ export const createTerrarium = async ({
     try {
       // Let go, last first, if it isn't followed in the end: put at its host, its process, its control API.
       await using starting = new AsyncDisposableStack();
+      const { serve } = await import("./serve");
       const api = starting.use(
         // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts the reference PDS only once it exists.
         await serve(control(terrarium, { from: REFERENCE_COMPONENT }), {
@@ -1466,6 +1466,8 @@ export const createTerrarium = async ({
     try {
       // Let go, last first, if it isn't followed in the end: put at its host, then the host and its console.
       await using starting = new AsyncDisposableStack();
+      // Loaded when a group host first starts: with its proxy, its DNS server and its Worker host, which a sandbox without one never needs.
+      const { startGroupHost } = await import("./engines/group-host");
       // oxlint-disable-next-line eslint/no-use-before-define -- the group host's proxy answers from the sandbox, which starts it only once it exists.
       const started = await startGroupHost(terrarium, {
         ...config,
@@ -1579,11 +1581,24 @@ export const createTerrarium = async ({
     jetstream,
     events,
     owns,
-    internal: (url) =>
-      [
-        ...[...engines.values()].map(({ runtime }) => runtime),
-        ...[...groupHosts.values()].flatMap(({ engine }) => engine.runtimes)
-      ].includes(new URL(url).origin),
+    // Asked of every request an interceptor sees, so it looks without building a list of every runtime each time.
+    internal(url) {
+      const { origin } = new URL(url);
+
+      for (const { runtime } of engines.values()) {
+        if (runtime === origin) {
+          return true;
+        }
+      }
+
+      for (const { engine } of groupHosts.values()) {
+        if (engine.runtimes.includes(origin)) {
+          return true;
+        }
+      }
+
+      return false;
+    },
     mount(appHost, handler) {
       alive(`mount ${appHost}`);
 

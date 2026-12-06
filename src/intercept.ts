@@ -11,7 +11,7 @@ import { setupServer } from "msw/node";
 import { ws } from "msw/ws";
 import * as v from "valibot";
 import { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./control";
-import { JETSTREAM_SOCKETS } from "./jetstream";
+import { JETSTREAM_SOCKETS } from "./jetstream-socket";
 import {
   dohHandle,
   dohLexicon,
