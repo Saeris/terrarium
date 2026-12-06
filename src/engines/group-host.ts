@@ -447,8 +447,11 @@ export const startGroupHost = async (
   }
 
   const component = `host:${name}`;
-  // Chosen now, so its console can start beside it, told where it will be.
-  const hostPort = port ?? (await freePort());
+  // A command's host is told its port, so it's chosen now and its console can start beside it, told where it will be. A Worker's takes its own from Miniflare unless one was asked for, since Miniflare binds the port as it picks it: one picked here first could be taken, by another process picking the same way, before Miniflare came to bind it. Its console is then told where it is once it's there.
+  const hostPort =
+    worker === undefined || port !== undefined
+      ? (port ?? (await freePort()))
+      : undefined;
   const consoleReport = reporter(terrarium.events, `console:${name}`);
   let web: Started | undefined;
   let console: ((request: Request) => Promise<Response>) | undefined;
@@ -468,8 +471,8 @@ export const startGroupHost = async (
     });
   };
 
-  /** Its console, started beside the host: it reaches the host only as each request comes, so it needs to know only where the host will be. */
-  const startConsole = async (): Promise<void> => {
+  /** Its console, told where the host is, or will be: it reaches the host only as each request comes. */
+  const startConsole = async (hostOrigin: string): Promise<void> => {
     if (consoleCommand === undefined) {
       return;
     }
@@ -480,7 +483,7 @@ export const startGroupHost = async (
       {
         PORT: String(webPort),
         HOST: "127.0.0.1",
-        GROUP_HOST: `http://127.0.0.1:${String(hostPort)}`,
+        GROUP_HOST: hostOrigin,
         // Where it is, as each request Terrarium hands it says: its forms check that a post comes from there. SvelteKit's Node adapter 6 reads no ORIGIN at runtime, only these.
         HOST_HEADER: "x-forwarded-host",
         PROTOCOL_HEADER: "x-forwarded-proto",
@@ -504,7 +507,7 @@ export const startGroupHost = async (
     console = forwardTo(origin);
     consoleOrigin = origin;
   };
-  const [hosting, consoling] = await Promise.allSettled([
+  const startingHost =
     worker === undefined
       ? startCommandHost(terrarium, command ?? [], vars, {
           port: hostPort,
@@ -518,8 +521,12 @@ export const startGroupHost = async (
           port: hostPort,
           dir,
           component
-        }),
-    startConsole()
+        });
+  const [hosting, consoling] = await Promise.allSettled([
+    startingHost,
+    hostPort === undefined
+      ? startingHost.then(async ({ origin }) => startConsole(origin))
+      : startConsole(`http://127.0.0.1:${String(hostPort)}`)
   ]);
 
   // Either one not started stops the other, and the host's failure is the one told, as the one the console needs.
