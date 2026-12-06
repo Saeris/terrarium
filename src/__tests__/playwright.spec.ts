@@ -466,6 +466,38 @@ describe("terrarium inside a Playwright browser", () => {
     await page.close();
   });
 
+  // A context can outlive what it was routed to, as a browser kept across a suite's sandboxes does: once the routes are taken away, its pages go where they were going, and nothing they do lands in that sandbox's log.
+  it("takes its routes and listeners away again once what it gave back is disposed", async () => {
+    const own = await browser.newContext();
+    const pds = `${alice.endpoint}/xrpc/com.atproto.server.describeServer`;
+
+    try {
+      const page = await own.newPage();
+
+      {
+        // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `await using` is for.
+        await using _routed = await route(own, terrarium);
+
+        expect((await page.goto(pds))?.ok()).toBe(true);
+      }
+
+      const mark = terrarium.events.mark("unrouted");
+
+      // The network has no terrarium.test.
+      await expect(page.goto(pds)).rejects.toThrow();
+      // Heard by every listener on the context, the sandbox's too if it were still there, before this one.
+      await Promise.all([
+        own.waitForEvent("requestfailed"),
+        page.goto("https://leak.invalid/").catch(() => undefined)
+      ]);
+      await expect(
+        terrarium.events.list({ since: mark.seq, component: "playwright" })
+      ).resolves.toEqual([]);
+    } finally {
+      await own.close();
+    }
+  });
+
   describe("signing in with OAuth", () => {
     const app = "https://oauth.example.internal";
     let client: OAuthClient;
