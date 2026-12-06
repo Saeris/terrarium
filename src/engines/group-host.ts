@@ -7,9 +7,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
-import { startDnsServer, type DnsServer } from "../dns";
+import { startDnsServer } from "../dns";
 import { outputLines, reporter, type Reporter } from "../events";
 import { PDS_DOMAIN } from "../hosts";
+import { once } from "../lifetime";
 import { startProxy, type Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
 import {
@@ -81,6 +82,7 @@ export interface GroupHostEngine {
   readonly console?: (request: Request) => Promise<Response>;
   /** Where the host and its console really listen: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtimes: readonly string[];
+  /** Stop the host and its console. Disposing again waits on the first. */
   dispose(): Promise<void>;
 }
 
@@ -271,126 +273,127 @@ const startCommandHost = async (
     readonly component: string;
   }
 ): Promise<StartedHost> => {
+  // What's started is let go, last first, if the host never gets as far as answering: the host, its proxy, then its temporary directory.
+  await using starting = new AsyncDisposableStack();
   const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-groups-")));
+
+  if (dir === undefined) {
+    starting.defer(async () =>
+      rm(data, { recursive: true, force: true, maxRetries: 5 })
+    );
+  }
+
   const hostPort = port ?? (await freePort());
   const wsl = inWsl(command);
   const report = reporter(terrarium.events, component);
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
-  const proxy: Proxy = await startProxy(terrarium, {
-    host: wsl ? wslAddress() : "127.0.0.1",
-    port: proxyPort,
-    unowned: "refuse",
-    from: component,
-    upgrade(_, socket) {
-      socket.close(1008, "The group host has no Jetstream to follow.");
-    }
-  });
+  const proxy: Proxy = starting.use(
+    await startProxy(terrarium, {
+      host: wsl ? wslAddress() : "127.0.0.1",
+      port: proxyPort,
+      unowned: "refuse",
+      from: component,
+      upgrade(_, socket) {
+        socket.close(1008, "The group host has no Jetstream to follow.");
+      }
+    })
+  );
   const ca = join(data, "terrarium-ca.pem");
-  let host: Started | undefined;
-  let dns: DnsServer | undefined;
-  const cleanUp = async (): Promise<void> => {
-    await host?.stop(HOST_GRACE);
-    await Promise.all([proxy.close(), dns?.close()]);
 
-    if (dir === undefined) {
-      await rm(data, { recursive: true, force: true, maxRetries: 5 });
-    }
-  };
+  await mkdir(data, { recursive: true });
+  await writeFile(ca, proxy.ca);
 
-  try {
-    await mkdir(data, { recursive: true });
-    await writeFile(ca, proxy.ca);
-    // Where it looks up a lexicon's `_lexicon` record, as on the network: on the proxy's address, at any free port over UDP. Not the proxy's own port number, which Windows may hold back for UDP alone (EACCES) where it lets TCP have it.
-    dns = await startDnsServer(terrarium, {
-      host: new URL(proxy.url).hostname,
-      port: 0,
-      from: component
+  // Where it looks up a lexicon's `_lexicon` record, as on the network: on the proxy's address, at any free port over UDP. Not the proxy's own port number, which Windows may hold back for UDP alone (EACCES) where it lets TCP have it.
+  const dns = await startDnsServer(terrarium, {
+    host: new URL(proxy.url).hostname,
+    port: 0,
+    from: component
+  });
+
+  starting.defer(async () => dns.close());
+
+  const started = start(
+    command,
+    {
+      ...vars,
+      PORT: String(hostPort),
+      DATA_DIR: data,
+      HTTPS_PROXY: proxy.url,
+      HTTP_PROXY: proxy.url,
+      NO_PROXY: "localhost,127.0.0.1",
+      SSL_CERT_FILE: ca,
+      DNS_SERVERS: dns.address,
+      ...(LOG_LEVEL !== undefined && { RUST_LOG: LOG_LEVEL })
+    },
+    ["DATA_DIR", "SSL_CERT_FILE"],
+    report
+  );
+
+  starting.defer(async () => started.stop(HOST_GRACE));
+
+  await new Promise<void>((resolve, reject) => {
+    let ready = false;
+    // Read to the end: a pipe nobody reads fills up and stops the host mid-write.
+    const lines = createInterface({
+      input: started.child.stdout ?? process.stdin
     });
 
-    const started = start(
-      command,
-      {
-        ...vars,
-        PORT: String(hostPort),
-        DATA_DIR: data,
-        HTTPS_PROXY: proxy.url,
-        HTTP_PROXY: proxy.url,
-        NO_PROXY: "localhost,127.0.0.1",
-        SSL_CERT_FILE: ca,
-        DNS_SERVERS: dns.address,
-        ...(LOG_LEVEL !== undefined && { RUST_LOG: LOG_LEVEL })
-      },
-      ["DATA_DIR", "SSL_CERT_FILE"],
-      report
-    );
+    lines.on("line", (line) => {
+      if (!ready && line.startsWith("listening on")) {
+        ready = true;
+        resolve();
 
-    host = started;
+        return;
+      }
 
-    await new Promise<void>((resolve, reject) => {
-      let ready = false;
-      // Read to the end: a pipe nobody reads fills up and stops the host mid-write.
-      const lines = createInterface({
-        input: started.child.stdout ?? process.stdin
-      });
+      report({ kind: "output", data: { stream: "stdout", line } });
 
-      lines.on("line", (line) => {
-        if (!ready && line.startsWith("listening on")) {
-          ready = true;
-          resolve();
-
-          return;
-        }
-
-        report({ kind: "output", data: { stream: "stdout", line } });
-
-        if (LOG_LEVEL !== undefined) {
-          process.stderr.write(`${line}\n`);
-        }
-      });
-      started.child.once("exit", (code) => {
-        if (!ready) {
-          reject(
-            new Error(
-              `The group host stopped before it was ready (exit ${String(code)}):\n${started.stderr.join("")}`
-            )
-          );
-        }
-      });
+      if (LOG_LEVEL !== undefined) {
+        process.stderr.write(`${line}\n`);
+      }
     });
-    await answers(
-      "The group host",
-      `http://127.0.0.1:${String(hostPort)}/xrpc/_health`,
-      started
-    );
-
-    const at = { host: "127.0.0.1", port: hostPort };
-
-    return {
-      origin: `http://127.0.0.1:${String(hostPort)}`,
-      async fetch(request) {
-        return forward(request, at);
-      },
-      async upgrade(url) {
-        const { pathname, search } = new URL(url);
-        const socket = new WebSocket(
-          `ws://127.0.0.1:${String(hostPort)}${pathname}${search}`
+    started.child.once("exit", (code) => {
+      if (!ready) {
+        reject(
+          new Error(
+            `The group host stopped before it was ready (exit ${String(code)}):\n${started.stderr.join("")}`
+          )
         );
+      }
+    });
+  });
+  await answers(
+    "The group host",
+    `http://127.0.0.1:${String(hostPort)}/xrpc/_health`,
+    started
+  );
 
-        await new Promise<void>((resolve, reject) => {
-          socket.once("open", () => {
-            resolve();
-          });
-          socket.once("error", reject);
+  const at = { host: "127.0.0.1", port: hostPort };
+  // Answering: stopping it is the engine's to do now.
+  const stop = starting.move();
+
+  return {
+    origin: `http://127.0.0.1:${String(hostPort)}`,
+    async fetch(request) {
+      return forward(request, at);
+    },
+    async upgrade(url) {
+      const { pathname, search } = new URL(url);
+      const socket = new WebSocket(
+        `ws://127.0.0.1:${String(hostPort)}${pathname}${search}`
+      );
+
+      await new Promise<void>((resolve, reject) => {
+        socket.once("open", () => {
+          resolve();
         });
+        socket.once("error", reject);
+      });
 
-        return socket;
-      },
-      dispose: cleanUp
-    };
-  } catch (error) {
-    await cleanUp();
-    throw error;
-  }
+      return socket;
+    },
+    dispose: once(async () => stop.disposeAsync())
+  };
 };
 
 export const startGroupHost = async (
@@ -561,9 +564,9 @@ export const startGroupHost = async (
       return host.fetch(request);
     },
     upgrade: async (url) => host.upgrade(url),
-    async dispose() {
-      // Together: a host given time to stop on its own shouldn't hold up the console, nor the console the host.
+    // Together: a host given time to stop on its own shouldn't hold up the console, nor the console the host.
+    dispose: once(async () => {
       await Promise.all([stopConsole(), host.dispose()]);
-    }
+    })
   };
 };
