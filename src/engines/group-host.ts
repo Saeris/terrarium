@@ -11,7 +11,7 @@ import { startDnsServer } from "../dns";
 import { outputLines, reporter, type Reporter } from "../events";
 import { freePort } from "../free-port";
 import { once } from "../lifetime";
-import { startProxy, type Proxy } from "../proxy";
+import type { Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
 import {
   startWorkerHost,
@@ -266,6 +266,8 @@ const startCommandHost = async (
   const hostPort = port ?? (await freePort());
   const wsl = inWsl(command);
   const report = reporter(terrarium.events, component);
+  // Loaded here: a Worker host reaches the sandbox through Miniflare, and never needs the proxy's certificates (node-forge).
+  const { startProxy } = await import("../proxy");
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
   const proxy: Proxy = starting.use(
     await startProxy(terrarium, {

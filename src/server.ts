@@ -5,8 +5,7 @@ import { control } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { once } from "./lifetime";
-import { startProxy, type Proxy } from "./proxy";
-import { serve } from "./serve";
+import type { Proxy } from "./proxy";
 import {
   createTerrarium,
   DEFAULT_HOST,
@@ -71,6 +70,11 @@ export const startServer = async ({
   ports = DEFAULT_PORTS,
   groupHost
 }: ServerOptions = {}): Promise<Server> => {
+  // Loaded here, not where the package is imported: the proxy's certificates (node-forge) and the listeners' sockets (ws) are a server's alone.
+  const [{ startProxy }, { serve }] = await Promise.all([
+    import("./proxy"),
+    import("./serve")
+  ]);
   // Everything started is let go, last first, if what comes after it can't start: a port something else holds, say.
   await using starting = new AsyncDisposableStack();
   const terrarium = starting.use(
