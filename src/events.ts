@@ -344,6 +344,43 @@ interface Flight {
   answered?: number;
 }
 
+/** The detail of each request `observe` records, worked out when it's first read rather than for every request, whether or not anyone reads it. */
+const lazyDetail = new WeakMap<NewEvent, () => RequestDetail>();
+
+/** An event as the log keeps it: what reads filter on, in one shape for every event however it was made, beside the event itself, exactly as it was recorded, and a request's detail until it's read. Events come in many shapes, since what each says is there only when it has something to say, and every read went through each of them. */
+interface Kept {
+  readonly seq: number;
+  readonly kind: EventKind;
+  readonly from: string | undefined;
+  readonly to: string | undefined;
+  readonly failed: boolean;
+  /** The event, with its detail once that has been read. */
+  event: TerrariumEvent;
+  /** Its detail, still to be worked out. */
+  detail: (() => RequestDetail) | undefined;
+}
+
+const keptOf = (event: TerrariumEvent): Kept => ({
+  seq: event.seq,
+  kind: event.kind,
+  from: event.from,
+  to: event.to,
+  failed: event.failed === true,
+  event,
+  detail: undefined
+});
+
+/** A kept event in full: its detail worked out, once, last, where it was recorded. */
+const inFull = (entry: Kept): TerrariumEvent => {
+  if (entry.detail !== undefined) {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only a request's event has a detail to work out.
+    entry.event = { ...entry.event, detail: entry.detail() } as TerrariumEvent;
+    entry.detail = undefined;
+  }
+
+  return entry.event;
+};
+
 const withoutDetail = (event: TerrariumEvent): TerrariumEvent => {
   if (event.kind !== "request" || event.detail === undefined) {
     return event;
@@ -358,14 +395,15 @@ const withoutDetail = (event: TerrariumEvent): TerrariumEvent => {
  * An event log, kept in memory, the last 10,000 events. With a `file`, everything it keeps is written there too, a line each, and read back when it starts again: a sandbox restarted from its directory goes on from the `seq` it stopped at.
  */
 export const createEventLog = (file?: string): EventLog => {
-  const events: TerrariumEvent[] = file === undefined ? [] : reopen(file);
+  const events: Kept[] = file === undefined ? [] : reopen(file).map(keptOf);
   const pending = new Set<Promise<unknown>>();
   /** The requests in flight, by the request, oldest first: a map's order is the order they came in. Only ever added to and taken from as each request goes by, so keeping it never makes a request wait. */
   const flights = new Map<Request, Flight>();
   /** The requests the proxy for browsers is still to deliver the answers to. */
   const held = new WeakSet<Request>();
   let next = (events.at(-1)?.seq ?? 0) + 1;
-  let queued: string[] = [];
+  /** Events still to be written, in the order they were kept. */
+  let queued: Kept[] = [];
   let flushing: NodeJS.Immediate | undefined;
   /** Lines written since the file was last written whole. */
   let written = events.length;
@@ -381,11 +419,14 @@ export const createEventLog = (file?: string): EventLog => {
     if (written + queued.length > RETAIN * 2) {
       writeFileSync(
         file,
-        events.map((event) => `${JSON.stringify(event)}\n`).join("")
+        events.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join("")
       );
       written = events.length;
     } else {
-      appendFileSync(file, queued.join(""));
+      appendFileSync(
+        file,
+        queued.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join("")
+      );
       written += queued.length;
     }
 
@@ -397,12 +438,15 @@ export const createEventLog = (file?: string): EventLog => {
     const { time = Date.now(), ...rest } = event;
     // `seq` and `time` first, where a reader of the JSON looks.
     const recorded = { seq, time, ...rest } as TerrariumEvent;
+    const entry = keptOf(recorded);
     const after = events.findLastIndex((each) => each.seq < seq) + 1;
 
+    entry.detail = lazyDetail.get(event);
+
     if (after === events.length) {
-      events.push(recorded);
+      events.push(entry);
     } else {
-      events.splice(after, 0, recorded);
+      events.splice(after, 0, entry);
     }
 
     // A tenth over at a time, rather than one at a time.
@@ -412,7 +456,7 @@ export const createEventLog = (file?: string): EventLog => {
 
     if (file !== undefined) {
       // Together, after whatever is running now: one write for a burst of events, not one each.
-      queued.push(`${JSON.stringify(recorded)}\n`);
+      queued.push(entry);
       flushing ??= setImmediate(flush);
     }
 
@@ -460,7 +504,8 @@ export const createEventLog = (file?: string): EventLog => {
     }
 
     const found = events.findLast(
-      (event) => event.kind === "mark" && event.data.label === bound
+      ({ kind, event }) =>
+        kind === "mark" && event.kind === "mark" && event.data.label === bound
     );
     const first = events[0]?.seq ?? 1;
 
@@ -496,11 +541,7 @@ export const createEventLog = (file?: string): EventLog => {
     );
   };
 
-  const within = ({
-    since,
-    until,
-    component
-  }: EventQuery): TerrariumEvent[] => {
+  const within = ({ since, until, component }: EventQuery): Kept[] => {
     const after = since === undefined ? 0 : seqOf(since);
     const before = until === undefined ? Infinity : seqOf(until);
     const involves = (name: string | undefined): boolean =>
@@ -509,10 +550,10 @@ export const createEventLog = (file?: string): EventLog => {
       (name === component || name.startsWith(`${component}:`));
 
     return events.filter(
-      (event) =>
-        event.seq > after &&
-        event.seq < before &&
-        (component === undefined || involves(event.from) || involves(event.to))
+      (entry) =>
+        entry.seq > after &&
+        entry.seq < before &&
+        (component === undefined || involves(entry.from) || involves(entry.to))
     );
   };
 
@@ -574,25 +615,25 @@ export const createEventLog = (file?: string): EventLog => {
 
       return within(query)
         .filter(
-          (event) =>
+          (entry) =>
             (kinds === undefined ||
               kinds.length === 0 ||
-              kinds.includes(event.kind)) &&
-            (failed !== true || event.failed === true)
+              kinds.includes(entry.kind)) &&
+            (failed !== true || entry.failed)
         )
         .slice(-limit)
-        .map(withoutDetail);
+        .map(({ event }) => withoutDetail(event));
     },
     async get(seq) {
       await settled();
 
       const [first] = events;
       // Where it is when no line of the file was lost.
-      const found = first && events[seq - first.seq];
+      const at = first && events[seq - first.seq];
+      const found =
+        at?.seq === seq ? at : events.find((entry) => entry.seq === seq);
 
-      return found?.seq === seq
-        ? found
-        : events.find((event) => event.seq === seq);
+      return found && inFull(found);
     },
     async summary(query = {}) {
       await settled();
@@ -600,7 +641,7 @@ export const createEventLog = (file?: string): EventLog => {
       const covered = within(query);
       const kinds: Partial<Record<EventKind, number>> = {};
       const requests = { total: 0, failed: 0, network: 0, refused: 0 };
-      const failures = covered.filter((event) => event.failed === true);
+      const failures = covered.filter((entry) => entry.failed);
       const dropped =
         query.since === undefined
           ? 0
@@ -609,14 +650,14 @@ export const createEventLog = (file?: string): EventLog => {
         ({ time }) => Date.now() - time > IN_FLIGHT_MS
       );
 
-      for (const event of covered) {
-        kinds[event.kind] = (kinds[event.kind] ?? 0) + 1;
+      for (const entry of covered) {
+        kinds[entry.kind] = (kinds[entry.kind] ?? 0) + 1;
 
-        if (event.kind === "request") {
+        if (entry.kind === "request") {
           requests.total += 1;
-          requests.failed += event.failed === true ? 1 : 0;
-          requests.network += event.to === "network" ? 1 : 0;
-          requests.refused += event.to === "refused" ? 1 : 0;
+          requests.failed += entry.failed ? 1 : 0;
+          requests.network += entry.to === "network" ? 1 : 0;
+          requests.refused += entry.to === "refused" ? 1 : 0;
         }
       }
 
@@ -630,9 +671,9 @@ export const createEventLog = (file?: string): EventLog => {
         kinds,
         requests,
         failed: failures.length,
-        failures: failures.slice(-20).map(withoutDetail),
-        marks: covered.flatMap((event) =>
-          event.kind === "mark"
+        failures: failures.slice(-20).map(({ event }) => withoutDetail(event)),
+        marks: covered.flatMap(({ kind, event }) =>
+          kind === "mark" && event.kind === "mark"
             ? [{ seq: event.seq, label: event.data.label }]
             : []
         ),
@@ -931,6 +972,18 @@ const queryOf = (url: URL): Record<string, string> | undefined => {
 
 const XRPC = /^\/xrpc\/(?<nsid>[^/]+)$/u;
 
+/** A request's event as `observe` makes it, before it's recorded: each optional field of `RequestData` and the event there, and `undefined` when it has nothing. */
+interface RequestEvent {
+  readonly kind: "request";
+  readonly time: number;
+  readonly from: string | undefined;
+  readonly to: string;
+  readonly failed: true | undefined;
+  readonly data: {
+    readonly [K in keyof RequestData]-?: RequestData[K] | undefined;
+  };
+}
+
 /**
  * Send a request on, and record it: where it came from, where it went (`send` says, through `trace`), its status and how long the answer took, how it was authenticated, and why it was refused. Its body and the answer's are left for their own readers: a client assertion and a refusal's reason are read from copies, alongside them, and the event is recorded once both are in. Until it's answered, it's in flight.
  */
@@ -960,37 +1013,46 @@ export const observe = async (
   ): NewEvent => {
     const url = new URL(request.url);
     const xrpc = XRPC.exec(url.pathname)?.groups?.["nsid"];
-    const query = queryOf(url);
     const headerAuth = authOf(request.headers);
     const auth: Auth | undefined =
       answer.claims === undefined
         ? headerAuth
         : { ...headerAuth, assertion: answer.claims };
     const lookup = trace.lookup ?? answer.lookup;
-
-    return {
+    const { headers } = request;
+    // Every field there, `undefined` where it has nothing, so every request's event has one shape. `JSON.stringify` leaves the `undefined`s out: the file and the control API's answers are as they were.
+    const recorded: RequestEvent = {
       kind: "request",
       time,
-      ...(from !== undefined && { from }),
+      from,
       to: trace.to,
-      ...((status === undefined || status >= 400) && { failed: true }),
+      failed: status === undefined || status >= 400 ? true : undefined,
       data: {
         method: request.method,
         url: `${url.origin}${url.pathname}`,
-        ...(xrpc !== undefined && { xrpc }),
-        ...(status !== undefined && { status }),
+        xrpc,
+        status,
         ms: Math.round(ms * 10) / 10,
-        ...(auth && { auth }),
-        ...(answer.error && { error: answer.error }),
-        ...(lookup && { lookup })
-      },
-      detail: {
-        ...(query && { query }),
-        requestHeaders: headersOf(request.headers),
-        ...(answer.headers && { responseHeaders: headersOf(answer.headers) }),
-        ...(answer.body !== undefined && { body: answer.body })
+        auth,
+        error: answer.error,
+        lookup
       }
     };
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the same event, its optional fields there and `undefined` rather than left out.
+    const made = recorded as unknown as NewEvent;
+
+    lazyDetail.set(made, () => {
+      const query = queryOf(url);
+
+      return {
+        ...(query && { query }),
+        requestHeaders: headersOf(headers),
+        ...(answer.headers && { responseHeaders: headersOf(answer.headers) }),
+        ...(answer.body !== undefined && { body: answer.body })
+      };
+    });
+
+    return made;
   };
 
   let response: Response;

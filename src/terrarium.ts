@@ -1581,11 +1581,24 @@ export const createTerrarium = async ({
     jetstream,
     events,
     owns,
-    internal: (url) =>
-      [
-        ...[...engines.values()].map(({ runtime }) => runtime),
-        ...[...groupHosts.values()].flatMap(({ engine }) => engine.runtimes)
-      ].includes(new URL(url).origin),
+    // Asked of every request an interceptor sees, so it looks without building a list of every runtime each time.
+    internal(url) {
+      const { origin } = new URL(url);
+
+      for (const { runtime } of engines.values()) {
+        if (runtime === origin) {
+          return true;
+        }
+      }
+
+      for (const { engine } of groupHosts.values()) {
+        if (engine.runtimes.includes(origin)) {
+          return true;
+        }
+      }
+
+      return false;
+    },
     mount(appHost, handler) {
       alive(`mount ${appHost}`);
 
