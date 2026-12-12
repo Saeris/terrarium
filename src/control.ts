@@ -6,6 +6,7 @@ import {
   formatSummary,
   type EventQuery
 } from "./events";
+import { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./hosts";
 import type { Proxy } from "./proxy";
 import type { Account, Terrarium } from "./terrarium";
 import { together } from "./together";
@@ -287,11 +288,7 @@ const events = async (
     : json(listed);
 };
 
-/** The header carrying the address a forwarded request was really for. */
-export const PROXY_URL_HEADER = "x-terrarium-url";
-
-/** Set on the answer to a forwarded request the sandbox doesn't own, so the interceptor that forwarded it can send it where it was going instead. */
-export const PROXY_UNOWNED_HEADER = "x-terrarium-unowned";
+export { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER };
 
 /**
  * A request another process intercepted (`@saeris/terrarium/register`), forwarded with the address it was for. Answered only for the sandbox's own addresses, so this is never a way out to the network.

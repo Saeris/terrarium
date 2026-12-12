@@ -1,4 +1,6 @@
-import { resolve } from "node:path";
+import { extname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { styleText } from "node:util";
 import {
   PLUGIN_NAME,
   provision,
@@ -16,7 +18,7 @@ export type {
 } from "./config";
 
 /**
- * Terrarium as a Vite plugin: `vite dev` brings the sandbox up with the accounts and records its options name, and points the dev server's own process at it, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. With `app`, the dev server goes inside the sandbox at that host too, where PDSes reach an OAuth client. A sandbox already running is used and left running; one the dev server started stops with it. The CLI's `start` and `run` read the same options from `vite.config.ts`.
+ * Terrarium as a Vite plugin: `vite dev` brings the sandbox up with the accounts and records its options name, and points the dev server's own process at it, so the app's server code (SSR, API routes, server functions) reaches it at the network's own addresses. Server code that runs in a Worker, under `@cloudflare/vite-plugin`, is pointed at it too (`./worker`). With `app`, the dev server goes inside the sandbox at that host too, where PDSes reach an OAuth client. Any browser signs in at the dev server's own address (`./outside`). A sandbox already running is used and left running; one the dev server started stops with it. The CLI's `start` and `run` read the same options from `vite.config.ts`.
  *
  *     export default defineConfig({
  *       plugins: [
@@ -40,6 +42,17 @@ interface Sandbox {
 
 // On a restart, Vite makes the new server before closing the old one, so the sandbox lives beside the servers rather than in one.
 let current: Promise<Sandbox> | undefined;
+
+/** The module `@cloudflare/vite-plugin` makes a Worker's entry of: it imports the Worker's own. */
+const WORKER_ENTRY = "\0virtual:cloudflare/worker-entry";
+
+/** What goes first in that entry: the Worker's `fetch`, pointed at the sandbox before any module of the Worker's can keep hold of it. */
+const ENTER = "virtual:terrarium/enter";
+
+/** `./worker`, as a file a Worker's dev environment can load: beside this module, built as it is. */
+const WORKER = fileURLToPath(
+  new URL(`./worker${extname(import.meta.url)}`, import.meta.url)
+).replaceAll("\\", "/");
 
 const open = async (
   {
@@ -96,6 +109,20 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       options.app === undefined
         ? undefined
         : { server: { allowedHosts: [options.app] } },
+    resolveId: (id) => (id === ENTER ? `\0${ENTER}` : undefined),
+    async load(id) {
+      if (id !== `\0${ENTER}` || current === undefined) {
+        return undefined;
+      }
+
+      const { url } = await current;
+
+      return `import { enter } from ${JSON.stringify(WORKER)};\n\nenter(${JSON.stringify({ control: url, unowned: options.unowned ?? "network" })});\n`;
+    },
+    transform: (code, id) =>
+      id === WORKER_ENTRY
+        ? { code: `import ${JSON.stringify(ENTER)};\n${code}`, map: null }
+        : undefined,
     async configureServer(server) {
       const { app } = options;
       const { httpServer } = server;
@@ -129,7 +156,40 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
         { timestamp: true }
       );
 
-      if (app === undefined || httpServer === null) {
+      if (httpServer === null) {
+        return;
+      }
+
+      // Before any middleware of Vite's own, or a framework's.
+      const { door } = await import("./outside");
+
+      server.middlewares.use(
+        door({
+          control: sandbox.url,
+          app,
+          port: () => {
+            const address = httpServer.address();
+
+            return typeof address === "object" && address !== null
+              ? address.port
+              : undefined;
+          }
+        })
+      );
+
+      // Who can sign in, and with what, where someone about to is looking: with the dev server's addresses. The sandbox's passwords are nobody's secret.
+      if (accounts.length > 0) {
+        const print = server.printUrls.bind(server);
+
+        server.printUrls = (): void => {
+          print();
+          server.config.logger.info(
+            `  ${styleText("green", "➜")}  ${styleText("bold", "Sign in")}: ${accounts.map(({ handle, password }) => `${styleText("cyan", handle)} ${styleText("dim", `(password: ${password})`)}`).join(", ")}`
+          );
+        };
+      }
+
+      if (app === undefined) {
         return;
       }
 
