@@ -9,45 +9,25 @@ import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
 import { startDnsServer } from "../dns";
 import { outputLines, reporter, type Reporter } from "../events";
-import { PDS_DOMAIN } from "../hosts";
+import { freePort } from "../free-port";
 import { once } from "../lifetime";
-import { startProxy, type Proxy } from "../proxy";
+import type { Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
 import {
   startWorkerHost,
   type GroupHostWorker,
   type StartedHost
 } from "./group-host-worker";
-import { forward, freePort } from "./reference";
+import {
+  DEFAULT_GROUP_HOST,
+  groupHostNames,
+  type GroupHostNames
+} from "./group-host-names";
+import { forward } from "./reference";
 
 /**
  * The sandbox's group host: a PDS for group accounts, the authority for each group's spaces, and each group's OAuth server. Either a process, such as Bluesky's reference host, `bluesky-social/group-host`: a Rust server Terrarium can't ship, so the command that starts it is the caller's, built with the patch in `engines/group-host` so that its requests to others' servers go through a proxy and trust the proxy's certificate authority. Or a Worker, from its bundle, run under Miniflare (`./group-host-worker`). Everything else is Terrarium's: its configuration, named as the reference host names it, its way into the sandbox and no further, and its console, the SvelteKit app where a member approves an app's request to act as a group.
  */
-
-/** The group host's name, unless it's given another: what its addresses are made from. */
-export const DEFAULT_GROUP_HOST = "groups";
-
-/** Where a group host is, by its name. */
-export interface GroupHostNames {
-  /** Where it lives, as its `PUBLIC_URL` says and its DID (`did:web:groups.terrarium.test`) names it. */
-  readonly host: string;
-  /** The domain its groups' handles are under: `club.groups.test`. */
-  readonly handleDomain: string;
-  /** Where its console is, inside the sandbox: a `.internal` host, since it's an OAuth client of each member's PDS, and the host won't be one at a `.test` name. */
-  readonly console: string;
-}
-
-/** Where the group host called `name` is: `groups` is at `groups.terrarium.test`, its groups' handles under `groups.test`, and its console at `groups.internal`. */
-export const groupHostNames = (name: string): GroupHostNames => ({
-  host: `${name}.${PDS_DOMAIN}`,
-  handleDomain: `${name}.test`,
-  console: `${name}.internal`
-});
-
-/** The console of the group host at `endpoint`, as a group's `endpoint` names its host. */
-export const consoleOf = (endpoint: string): string =>
-  groupHostNames(new URL(endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length))
-    .console;
 
 /** The paths a deployment's proxy sends to the host itself, as the host's `docs/deploying.md` has it. It sends everything else at the host's address to the console, which apps link to there (`/new`, `/g/<handle>`). */
 const HOST_PATHS = /^\/(?:xrpc|oauth|\.well-known|img)\//u;
@@ -286,6 +266,8 @@ const startCommandHost = async (
   const hostPort = port ?? (await freePort());
   const wsl = inWsl(command);
   const report = reporter(terrarium.events, component);
+  // Loaded here: a Worker host reaches the sandbox through Miniflare, and never needs the proxy's certificates (node-forge).
+  const { startProxy } = await import("../proxy");
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
   const proxy: Proxy = starting.use(
     await startProxy(terrarium, {

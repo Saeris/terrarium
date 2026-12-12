@@ -8,14 +8,14 @@ import type {
 import { chromeFlags, proxyOf } from "./browser";
 import { observe } from "./events";
 import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
-import { accept, SUBSCRIBE } from "./jetstream";
+import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { once } from "./lifetime";
 import {
   consoleOf,
   DEFAULT_GROUP_HOST,
   groupHostNames
-} from "./engines/group-host";
+} from "./engines/group-host-names";
 import type { Account, Group, Terrarium } from "./terrarium";
 
 /**

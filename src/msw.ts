@@ -1,7 +1,7 @@
 import { passthrough } from "msw";
 import { http, type HttpHandler } from "msw/http";
 import { ws, type WebSocketHandler } from "msw/ws";
-import { accept, JETSTREAM_SOCKETS } from "./jetstream";
+import { accept, JETSTREAM_SOCKETS } from "./jetstream-socket";
 import type { Terrarium } from "./terrarium";
 
 /** Made once for the process, however many sandboxes have handlers: a link per call would leave another listener on Mock Service Worker's shared channel each time. */

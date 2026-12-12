@@ -6,7 +6,7 @@ import { networkInterfaces } from "node:os";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
-import { REFERENCE_HOST } from "../engines/reference";
+import { REFERENCE_HOST } from "../engines/reference-names";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
 import { sandboxPorts } from "./ports";
 import { PROCESS_HOOK_MS } from "./hooks";
