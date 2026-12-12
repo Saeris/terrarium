@@ -201,7 +201,19 @@ An account is made if it's missing; one that's already there keeps its handle an
 
 `terrarium start` and `terrarium run` read the same options from the `vite.config.*` in the directory they run in, or the file `--config` names, and their flags win over it. A Vite app needs neither: `terrarium start` is for one sandbox several apps share, and `terrarium run` for commands that aren't a Vite dev server.
 
-Only the dev server's process is pointed at the sandbox, not the page in your browser; a page reaches it under Playwright, with `route`.
+Open the dev server where you open any dev server, such as `http://localhost:5173`, in whatever browser you use. Signing in sends a browser to two addresses that exist only inside the sandbox: out to the account's own server, and back to the app. The dev server translates both at its door. A redirect it sends to `https://alice.terrarium.test/…` goes out as `http://alice.terrarium.test.localhost:5173/…`, a name browsers take to be this machine, where the dev server answers with what the sandbox says at that host; and the redirect back to `https://myapp.internal/…` comes to `http://localhost:5173/…`. To the sandbox the app is still at `myapp.internal`, so its OAuth client is the one it will deploy with. The accounts and their passwords are printed with the dev server's addresses. Chrome, Edge and Firefox take any `.localhost` name to be this machine; a browser that doesn't, or one on another device, needs [the sandbox's proxy](#on-a-lan) instead, as `terrarium browser` opens.
+
+Only where the browser is sent is translated, not what a page's own script asks for: a page that calls a PDS itself reaches the sandbox under Playwright, with `route`, or on the sandbox's proxy.
+
+Server code that runs in a Worker, under [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/) or a framework built on it, makes its requests from `workerd`, where pointing the dev server's process at the sandbox reaches nothing. The plugin points the Worker's own `fetch` at the sandbox too, first thing in the entry that plugin makes for it, with the config's `unowned`. It is `enter` from `@saeris/terrarium/worker`, for a dev server the plugin doesn't know:
+
+```ts
+import { enter } from "@saeris/terrarium/worker";
+
+enter({ control: "http://127.0.0.1:2580" }); // before anything that might keep hold of fetch, and never in a deployed Worker
+```
+
+It carries `fetch` alone: a WebSocket the Worker opens, Jetstream's included, goes where it was going.
 
 ### On Cloudflare Workers, with Miniflare
 
@@ -720,6 +732,8 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 Every service the atmosphere has, what the sandbox runs for each, and where it differs from the network are mapped in [the architecture document](./docs/architecture.md).
 
 - **A PDS’s firehose out of a Worker**: the only WebSocket `outbound` carries is Jetstream’s.
+- **A Worker's WebSockets under a dev server**: `@saeris/terrarium/worker` carries `fetch` alone, so a Worker under `vite dev` that opens Jetstream gets the network's. Under Miniflare, `outbound` carries it.
+- **A page's own requests at the dev server's address**: the Vite plugin translates where a browser is sent, not what a page's script asks a PDS for, and not for a browser that doesn't take `.localhost` names to be this machine.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
 - **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
