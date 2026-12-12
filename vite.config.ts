@@ -32,6 +32,8 @@ export default defineConfig({
       "src/register.ts",
       "src/vite.ts",
       "src/vitest.ts",
+      // Loaded by a Worker, in workerd: nothing of Node's.
+      "src/worker.ts",
       // Not imported: started as a process of its own by the reference PDS engine.
       "src/reference-child.ts"
     ],

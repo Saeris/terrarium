@@ -1,7 +1,13 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer, type ServerOptions, type ViteDevServer } from "vite";
+import {
+  createServer,
+  type Plugin,
+  type ServerOptions,
+  type ViteDevServer
+} from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { loadConfig, provision, type TerrariumConfig } from "../config";
 import { isRunning, startServer, type Server } from "../server";
@@ -38,11 +44,41 @@ const notesOf = async (did: string): Promise<string[]> => {
 const accountAt = async (url: string, name: string): Promise<Account> =>
   (await (await fetch(`${url}/accounts/${name}`)).json()) as Account;
 
+/** What a browser gets from the dev server on `port` when it asks for `path` at `host`: any name under `.localhost` is this machine to a browser, which Node's own lookup doesn't promise, so the request goes to the loopback address under that name. */
+const browse = async (
+  port: number,
+  host: string,
+  path: string
+): Promise<{ status: number; location: string | undefined; body: string }> =>
+  new Promise((resolve, reject) => {
+    httpRequest(
+      { host: "127.0.0.1", port, path, headers: { host } },
+      (response) => {
+        let body = "";
+
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        response.on("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            location: response.headers.location,
+            body
+          });
+        });
+      }
+    )
+      .on("error", reject)
+      .end();
+  });
+
 /** A dev server, as `vite dev` makes one: outside Vitest, which this file runs in. Without a port of its own unless it's given `server` options. */
 const develop = async (
   root: string,
   options: TerrariumConfig,
-  server?: ServerOptions
+  server?: ServerOptions,
+  plugins: Plugin[] = []
 ): Promise<ViteDevServer> => {
   vi.stubEnv("VITEST", undefined);
 
@@ -52,7 +88,7 @@ const develop = async (
       root,
       logLevel: "silent",
       server: server ?? { middlewareMode: true },
-      plugins: [terrarium(options)]
+      plugins: [terrarium(options), ...plugins]
     });
   } finally {
     vi.unstubAllEnvs();
@@ -227,6 +263,134 @@ describe("the Vite plugin", () => {
 
       // A sandbox that outlives it has nothing at that host any more.
       expect(running.apps.list()).toEqual([]);
+    }, 60_000);
+
+    // Signing in sends the browser to the account's own server and back to the app, at two addresses that exist only inside the sandbox. A developer opens the dev server where they open any dev server, in whatever browser they use, so those two are translated at its door, and nothing else is: to the sandbox the app is still at its own host, as it will be when it's deployed.
+    it("takes any browser through a sign-in at the dev server's own address", async () => {
+      await running.terrarium.createAccount({ name: "alice" }).catch(() => {
+        // Already there, from the test before.
+      });
+
+      const devPort = await freePorts();
+      const server = await develop(
+        root,
+        { port, app: "web.internal" },
+        { host: "127.0.0.1", port: devPort, strictPort: true },
+        [
+          {
+            name: "an-oauth-client",
+            configureServer({ middlewares }) {
+              // The app, sending whoever signs in to their account's server, and that server's last word, sending them back: stood in for by the app itself, at another of its sandbox addresses.
+              middlewares.use("/sign-in", (_, response) => {
+                response
+                  .writeHead(302, {
+                    location:
+                      "https://alice.terrarium.test/oauth/authorize?request_uri=1"
+                  })
+                  .end();
+              });
+              middlewares.use("/back", (_, response) => {
+                response
+                  .writeHead(302, {
+                    location: "https://web.internal/oauth/callback?code=1#top"
+                  })
+                  .end();
+              });
+            }
+          }
+        ]
+      );
+
+      await server.listen();
+      await vi.waitFor(() => {
+        expect(running.apps.list()).toHaveLength(1);
+      });
+
+      const local = `localhost:${String(devPort)}`;
+
+      try {
+        // Out: to the account's server, at a name every browser takes to be this machine.
+        await expect(browse(devPort, local, "/sign-in")).resolves.toMatchObject(
+          {
+            status: 302,
+            location: `http://alice.terrarium.test.${local}/oauth/authorize?request_uri=1`
+          }
+        );
+
+        // There, the dev server answers with what the sandbox says at that host: alice's PDS, which says who it is.
+        const described = await browse(
+          devPort,
+          `alice.terrarium.test.${local}`,
+          "/xrpc/com.atproto.server.describeServer"
+        );
+
+        expect(described.status).toBe(200);
+        expect(JSON.parse(described.body)).toMatchObject({
+          did: running.terrarium.account("alice")?.did
+        });
+
+        // Back: a redirect to the app's sandbox host, from one of the sandbox's own, lands on the dev server's address, with everything the redirect carried.
+        await expect(
+          browse(devPort, `web.internal.${local}`, "/back")
+        ).resolves.toMatchObject({
+          status: 302,
+          location: `http://${local}/oauth/callback?code=1#top`
+        });
+
+        // A browser on the sandbox's proxy, and every PDS, ask for the app by its sandbox host, where those addresses are real: nothing is translated for them.
+        const inside = await running.terrarium.fetch(
+          new Request("https://web.internal/sign-in", { redirect: "manual" })
+        );
+
+        expect(inside.headers.get("location")).toBe(
+          "https://alice.terrarium.test/oauth/authorize?request_uri=1"
+        );
+      } finally {
+        await server.close();
+      }
+    }, 60_000);
+
+    // A Worker's requests are made in workerd, which nothing the plugin does to the dev server's own process reaches. So the Worker's entry, as `@cloudflare/vite-plugin` writes it, is made to point the Worker's `fetch` at the sandbox before the Worker's own code runs.
+    it("points a Worker under @cloudflare/vite-plugin at the sandbox, first thing in its entry", async () => {
+      const server = await develop(
+        root,
+        { port, unowned: "refuse" },
+        undefined,
+        [
+          {
+            // The entry that plugin makes for a Worker, which imports the Worker's own.
+            name: "stands-in-for-cloudflare",
+            resolveId: (id) =>
+              id === "virtual:cloudflare/worker-entry" ? `\0${id}` : undefined,
+            load: (id) =>
+              id === "\0virtual:cloudflare/worker-entry"
+                ? "export default { fetch: () => new Response() };"
+                : undefined
+          }
+        ]
+      );
+
+      try {
+        const entry = await server.environments.ssr.transformRequest(
+          "virtual:cloudflare/worker-entry"
+        );
+        const code = entry?.code ?? "";
+        const enter = await server.environments.ssr.transformRequest(
+          "virtual:terrarium/enter"
+        );
+
+        // Imported, and before the Worker's own code: a module of the Worker's may keep hold of `fetch` as it loads.
+        expect(code).toContain("virtual:terrarium/enter");
+        expect(code.indexOf("virtual:terrarium/enter")).toBeLessThan(
+          code.indexOf("new Response()")
+        );
+        // At the sandbox the dev server is using, with what the config says of addresses that aren't the sandbox's.
+        expect(enter?.code).toContain(
+          JSON.stringify({ control: running.url, unowned: "refuse" })
+        );
+      } finally {
+        await server.close();
+      }
     }, 60_000);
 
     it("says so when a dev server in middleware mode, which has no address of its own, is asked to go inside it", async () => {

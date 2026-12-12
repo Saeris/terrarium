@@ -102,6 +102,12 @@ export const isLoopback = (hostname: string): boolean =>
   hostname.startsWith("127.") ||
   hostname === "[::1]";
 
+/** The header carrying the address a request forwarded to the control API's `/_proxy` was really for. Here, not with the control API, so that what forwards from a Worker (`./worker`) loads none of Node. */
+export const PROXY_URL_HEADER = "x-terrarium-url";
+
+/** Set on the answer to a forwarded request the sandbox doesn't own, so the interceptor that forwarded it can send it where it was going instead. */
+export const PROXY_UNOWNED_HEADER = "x-terrarium-unowned";
+
 /** What an interceptor does with a request for an address Terrarium doesn't own: let it reach the network, as Mock Service Worker does by default, or refuse it, which proves what's under test never leaves the sandbox. */
 export type Unowned = "network" | "refuse";
 
