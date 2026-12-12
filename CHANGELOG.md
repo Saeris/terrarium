@@ -20,6 +20,17 @@
 
 
 
+
+## 0.16.0
+<sub>2026-12-12</sub>
+
+- [#63](https://github.com/Saeris/terrarium/pull/63)  *(minor)* Thanks [@Saeris](https://github.com/Saeris)!
+  A dev server under the Vite plugin is now opened in any browser at its own address, such as `http://localhost:5173`, sign-in included. Signing in sends the browser to the account's server and back to the app, two addresses that exist only inside the sandbox, so the dev server translates both: a redirect to `https://alice.terrarium.test/…` goes out as `http://alice.terrarium.test.localhost:5173/…`, where the dev server answers with the sandbox's own page, and the redirect back to the app's sandbox host comes to the dev server's address. To the sandbox the app is where it was, and a browser on the sandbox's proxy is left alone. The accounts and their passwords are printed with the dev server's addresses.
+
+  Server code that runs in a Worker, under `@cloudflare/vite-plugin` or a framework built on it, is pointed at the sandbox as the dev server's own process is: the plugin puts `enter`, from the new `@saeris/terrarium/worker`, first in the Worker's entry, with the config's `unowned`. It carries the Worker's `fetch`, redirects followed as `fetch` follows them, and not its WebSockets.
+- [#62](https://github.com/Saeris/terrarium/pull/62)  *(patch)* Thanks [@Saeris](https://github.com/Saeris)!
+  Importing `@saeris/terrarium/playwright` no longer loads Miniflare, node-forge and the group host engine for three of its names: 8 modules and about 28 ms in place of 224 and 466 ms, paid by every test file that imports it. `@saeris/terrarium/msw` and `@saeris/terrarium/register` no longer load Jetstream's firehose decoding to answer a socket (49 modules in place of 76, and 62 in place of 88). The sandbox loads the group host engine, the reference PDS engine and the proxy for browsers only when it first starts one, so importing `@saeris/terrarium` loads 211 modules in place of 263, and no node-forge or `ws` until they're used. Jetstream serialises each event once for all of a protocol's subscribers, not once for each (1.1 ms an event with 1,000 `/subscribe` clients, now 34 µs; 3.2 ms with 1,000 v2 clients, now 40 µs), no longer slows by half once it has kept 10,000 events, and replays to a client while it's paused without searching what it holds back for each event. Recording a request in the event log works out its detail (query and headers) only when it's read, and the log reads its events through one shape, so recording takes about 37 µs a request in place of 51 and a summary over 10,000 events about 1.5 ms in place of 2.5. Nothing else changes: the frames each protocol sends and the event log's file are byte for byte what they were. Two differences only code in the sandbox's own process could see: a request's event, read there, has the fields it has nothing for as `undefined` rather than left out (`toEqual` and JSON treat the two alike), and the detail shows a request's headers as they are when it's first read, which differs only for code that changes them after the request was answered.
+
 ## 0.15.0
 <sub>2026-12-06</sub>
 
