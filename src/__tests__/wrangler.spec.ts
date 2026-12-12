@@ -42,6 +42,17 @@ describe("a Wrangler app in the sandbox", () => {
     });
   });
 
+  it("runs the modules Wrangler writes beside the bundle, each as the kind it is, as Cloudflare runs them", async () => {
+    // An app that uses WebAssembly (an image or PDF library), or imports text or data, can't be tested as it ships otherwise.
+    const response = await terrarium.fetch(new Request(`${app.url}/modules`));
+
+    await expect(response.json()).resolves.toEqual({
+      wasm: 42,
+      text: "from greeting.txt",
+      data: [1, 2, 3]
+    });
+  });
+
   it("reaches the sandbox through its own network, at the addresses it already uses", async () => {
     const response = await terrarium.fetch(
       new Request(`${app.url}/?did=${alice.did}`)
