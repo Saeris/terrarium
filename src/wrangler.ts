@@ -2,10 +2,15 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { convertV4MiniflareOptions, Miniflare } from "miniflare";
+import {
+  compileModuleRules,
+  convertV4MiniflareOptions,
+  Miniflare,
+  testRegExps
+} from "miniflare";
 import type * as Wrangler from "wrangler";
 import { once } from "./lifetime";
 import { mount, outbound, type OutboundOptions } from "./miniflare";
@@ -79,16 +84,27 @@ export const startWranglerApp = async (
     throw new Error(`Wrangler bundled nothing for ${config}.`);
   }
 
-  // Module rules are for building from source; this runs the bundle.
+  // Wrangler writes what the bundle imports but doesn't inline (WebAssembly, text, data, and modules its rules keep apart) beside it, and Miniflare runs only the modules it's handed: each goes as the kind the config's module rules make it, as `wrangler deploy` uploads it. Miniflare 5 takes no module rules of its own.
   const {
-    workerOptions: { modulesRules: _rules, ...workerOptions }
+    workerOptions: { modulesRules = [], ...workerOptions }
   } = wrangler.unstable_getMiniflareWorkerOptions(resolve(config));
+  const rules = compileModuleRules(modulesRules);
+  const modules = (await readdir(outdir, { recursive: true })).flatMap(
+    (file) => {
+      const type = rules.find(({ include }) =>
+        testRegExps(include, file.split(sep).join("/"))
+      )?.type;
+
+      return file === entry || type === undefined
+        ? []
+        : [{ type, path: join(outdir, file) }];
+    }
+  );
   const miniflare = new Miniflare(
     convertV4MiniflareOptions({
       ...workerOptions,
-      modules: true,
+      modules: [{ type: "ESModule", path: join(outdir, entry) }, ...modules],
       modulesRoot: outdir,
-      scriptPath: join(outdir, entry),
       bindings: Object.fromEntries([
         ...Object.entries(workerOptions.bindings ?? {}),
         ...Object.entries(vars)
