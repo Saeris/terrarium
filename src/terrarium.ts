@@ -44,8 +44,9 @@ import {
 } from "./groups";
 import type { startReference } from "./engines/reference";
 import {
-  REFERENCE_HANDLE_DOMAIN,
-  REFERENCE_HOST
+  DEFAULT_REFERENCE_PDS,
+  REFERENCE_HOST,
+  referencePdsNames
 } from "./engines/reference-names";
 import { freePort } from "./free-port";
 import {
@@ -120,7 +121,7 @@ const handleSchema = v.pipe(
   v.toLowerCase()
 );
 
-/** Which PDS an account is on: its own Cirrus, or the reference PDS every account on it shares. */
+/** Which PDS an account is on: its own Cirrus, or a reference PDS every account on it shares. */
 export type EngineName = "cirrus" | "reference";
 
 const cirrusAccountSchema = v.object({
@@ -158,7 +159,7 @@ const storedAccountSchema = v.union([
   cirrusAccountSchema
 ]);
 
-/** What the reference PDS keeps secret, and the port it listens on, so a restart keeps every account on it. */
+/** What a reference PDS keeps secret, and the port it listens on, so a restart keeps every account on it. */
 const referenceSchema = v.object({
   jwtSecret: v.string(),
   adminPassword: v.string(),
@@ -184,7 +185,10 @@ const storedGroupSchema = v.object({
 const stateSchema = v.object({
   version: v.literal(VERSION),
   accounts: v.array(storedAccountSchema),
+  /** The reference PDS as a Terrarium with only one kept it: read as the one in `references` called `reference` when an account is on it, and otherwise taken up there when it's next started. */
   reference: v.optional(referenceSchema),
+  /** Each reference PDS, by name, in the order they were first asked for: all started with the sandbox. An account on one is at its host, which its `endpoint` names. */
+  references: v.optional(v.record(v.string(), referenceSchema)),
   /** Which DID publishes each domain's lexicons, as its `_lexicon` TXT record would say. */
   lexicons: v.optional(v.record(v.string(), v.string())),
   groups: v.optional(v.array(storedGroupSchema))
@@ -241,6 +245,8 @@ export interface Account {
   readonly handle: string;
   /** Which PDS it's on. */
   readonly engine: EngineName;
+  /** The name of the reference PDS it's on, for an account on the reference engine: `reference` unless it was made on another. */
+  readonly pds?: string;
   /** The PDS's URL, as its DID document names it. */
   readonly endpoint: string;
   /** The same PDS on a local port, when the sandbox runs as a server: for clients nothing intercepts, such as `curl`. */
@@ -342,6 +348,21 @@ export interface NewAccount {
    * Its PDS: `"cirrus"` (the default), a Cirrus of its own, or `"reference"`, the reference PDS (`@atproto/pds`, which must be installed), shared by every account on it at `https://reference.terrarium.test`, as bsky.social's accounts share theirs. Its handle is `<name>.reference.test` by default, under the domain that PDS vouches for itself, as bsky.social's are under `.bsky.social`.
    */
   readonly engine?: EngineName | undefined;
+  /** Which reference PDS it's on, when the sandbox has several: `east` puts it at `https://east.terrarium.test`, with the handle `<name>.east.test` by default, and starts that PDS if it isn't running. `reference` when left out. Naming one puts the account on the reference engine. */
+  readonly pds?: string | undefined;
+}
+
+/** A reference PDS as callers see it: where it is, and what it vouches for. */
+export interface ReferencePds {
+  readonly name: string;
+  /** Where every account on it is, as their DID documents name it: `https://<name>.terrarium.test`. */
+  readonly endpoint: string;
+  /** Its own DID, which service auth addressed to it names: `did:web:<name>.terrarium.test`. */
+  readonly did: string;
+  /** The domain its accounts' handles are under, which it vouches for itself: `<name>.test`. */
+  readonly handleDomain: string;
+  /** The same PDS on a local port, when the sandbox runs as a server: for clients nothing intercepts, such as `curl`. */
+  readonly local?: string;
 }
 
 /** A record to put in an account's repo. `$type` defaults to the collection. */
@@ -407,6 +428,10 @@ export interface Terrarium extends AsyncDisposable {
   ): Promise<Response>;
   /** A WebSocket to Jetstream without a socket, for clients that take a `connect` function. */
   connect(url: string): SocketLike;
+  /** The sandbox's reference PDSes, in the order they were first started, whether or not any account is on them. */
+  referencePdses(): readonly ReferencePds[];
+  /** Start a reference PDS, `reference` unless it's given another name, with no accounts on it yet, as an app's sign-up flow finds a hosting provider's: or answer the one running. Its name is lowercase letters, digits and dashes, and not an account's or a group host's, since its host and handle domain are made from it as theirs are. With a state directory, it starts again with the sandbox. */
+  startReferencePds(name?: string): Promise<ReferencePds>;
   accounts(): readonly Account[];
   account(name: string): Account | undefined;
   createAccount(account: NewAccount): Promise<Account>;
@@ -591,17 +616,27 @@ const readState = async (file: string): Promise<State> => {
     );
   }
 
-  return parsed.output;
+  const { reference, ...read } = parsed.output;
+
+  // A Terrarium with a single reference PDS kept it as `reference`, and started it with the sandbox only for an account on it. One with accounts is that PDS, by the name it has always had; one without is left as it was, unstarted, and its secrets are taken up when it's next started.
+  return reference === undefined ||
+    !read.accounts.some(({ engine }) => engine === "reference")
+    ? parsed.output
+    : {
+        ...read,
+        references: { [DEFAULT_REFERENCE_PDS]: reference, ...read.references }
+      };
 };
 
 const sessionSchema = v.object({ accessJwt: v.string() });
 const createdSchema = v.object({ did: v.string() });
 
-/** What the event log calls the reference PDS. */
-const REFERENCE_COMPONENT = "pds:reference";
+/** What the event log calls a reference PDS: `pds:reference` for the default one, beside each Cirrus account's `pds:<name>`, whose names it shares. */
+const referenceComponent = (name: string): string => `pds:${name}`;
 
-/** The reference PDS as an engine: one process for every account on it. Writes are made as the account, signed in with its password, since the reference PDS has no bearer token of its own for that. Loaded when it's first started, with `ws`, which a sandbox without it never needs. */
+/** A reference PDS as an engine: one process for every account on it. Writes are made as the account, signed in with its password, since the reference PDS has no bearer token of its own for that. Loaded when one is first started, with `ws`, which a sandbox without it never needs. */
 const referenceEngine = async (
+  component: string,
   ...options: Parameters<typeof startReference>
 ): Promise<Engine> => {
   const { startReference } = await import("./engines/reference");
@@ -609,7 +644,7 @@ const referenceEngine = async (
 
   return {
     ...engine,
-    component: REFERENCE_COMPONENT,
+    component,
     async authorization(account) {
       const response = await engine.fetch(
         new Request(
@@ -710,18 +745,27 @@ export const createTerrarium = async ({
   state.groups ??= [];
 
   const storedGroups = state.groups;
+  /** Each reference PDS the sandbox has started, by name, in the order they were first asked for: kept in the state file as `references`. */
+  const storedReferences = new Map(Object.entries(state.references ?? {}));
   /** The group hosts, by name, in the order they were given, once they've started. */
   const groupHosts = new Map<string, GroupHostRunning>();
   /** Each account's PDS, by the host its DID document names. The reference PDS is one, at one host, for every account on it. */
   const engines = new Map<string, Engine>();
-  /** The reference PDS, once an account needs it, and the private control API its interception forwards the sandbox's addresses to. */
-  let reference: Promise<{ engine: Engine; api: Listening }> | undefined;
+  /** Each reference PDS, by name, once something needs it, and the private control API its interception forwards the sandbox's addresses to. */
+  const references = new Map<
+    string,
+    Promise<{ engine: Engine; api: Listening }>
+  >();
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
   /** Ports given to PDSes still starting, which nothing asked for meanwhile may be given too. */
   const reserved = new Set<number>();
-  /** Accounts still being made, whose names and handles nothing asked for meanwhile may take too. */
-  const making: Array<{ readonly name: string; readonly handle: string }> = [];
+  /** Accounts still being made, whose names and handles nothing asked for meanwhile may take too, and the reference PDS each is being made on. */
+  const making: Array<{
+    readonly name: string;
+    readonly handle: string;
+    readonly pds?: string | undefined;
+  }> = [];
   /** When each account and group was asked for. */
   const turns = new WeakMap<object, number>();
   let asked = 0;
@@ -790,6 +834,10 @@ export const createTerrarium = async ({
   const localOf = (account: StoredAccount): string | undefined =>
     listen ? `http://${host}:${String(account.port)}` : undefined;
 
+  /** The name of the reference PDS an account on one is on: the first label of the host its `endpoint` names. */
+  const pdsOf = (account: StoredAccount): string =>
+    new URL(account.endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length);
+
   const publicView = (account: StoredAccount): Account => {
     const alias = localOf(account);
 
@@ -798,6 +846,7 @@ export const createTerrarium = async ({
       did: account.did,
       handle: account.handle,
       engine: account.engine ?? "cirrus",
+      ...(account.engine === "reference" && { pds: pdsOf(account) }),
       endpoint: account.endpoint,
       ...(alias !== undefined && { local: alias }),
       password: account.password
@@ -873,7 +922,20 @@ export const createTerrarium = async ({
       return;
     }
 
-    await replaceFile(stateFile, () => JSON.stringify(state, null, 2));
+    await replaceFile(stateFile, () =>
+      JSON.stringify(
+        {
+          ...state,
+          // Left out when there's none, as a Terrarium before them left it out.
+          references:
+            storedReferences.size > 0
+              ? Object.fromEntries(storedReferences)
+              : undefined
+        },
+        null,
+        2
+      )
+    );
   };
 
   const byHandle = (handle: string): StoredAccount | undefined =>
@@ -889,6 +951,16 @@ export const createTerrarium = async ({
       name.toLowerCase().endsWith(`.${names.handleDomain}`)
     );
 
+  /** The running reference PDS whose handle domain a name is under, which vouches for the handles there, as it answers their `/.well-known/atproto-did`, whether or not the sandbox made the account: one an app signed up there itself, say. */
+  const referenceOfHandle = (name: string): Engine | undefined => {
+    const lower = name.toLowerCase();
+    const vouching = [...storedReferences.keys()]
+      .map((each) => referencePdsNames(each))
+      .find(({ handleDomain }) => lower.endsWith(`.${handleDomain}`));
+
+    return vouching && engines.get(vouching.host);
+  };
+
   /**
    * The DID a handle names: an account's, or whatever the group host whose domain it's under says, as it answers the handle's `/.well-known/atproto-did`. A group's handle is its host's to vouch for, whether the group was made through `createGroup` or on the host directly, and whether the DID it names still names it back is the DID document's to say, as on the network: a group that moved to another host has the new host's handle in its document, and the old one no longer verifies.
    */
@@ -899,9 +971,9 @@ export const createTerrarium = async ({
       return account.did;
     }
 
-    const answer = await handleHostOf(handle)?.engine.fetch(
-      new Request(`https://${handle}/.well-known/atproto-did`)
-    );
+    const answer = await (
+      handleHostOf(handle)?.engine ?? referenceOfHandle(handle)
+    )?.fetch(new Request(`https://${handle}/.well-known/atproto-did`));
     const did = answer?.ok ? (await answer.text()).trim() : "";
 
     return did.startsWith("did:") ? did : undefined;
@@ -928,7 +1000,9 @@ export const createTerrarium = async ({
       url.hostname === CDN_HOST ||
       isSandboxHost(url.hostname) ||
       (doh !== undefined &&
-        (byHandle(doh) !== undefined || handleHostOf(doh) !== undefined)) ||
+        (byHandle(doh) !== undefined ||
+          handleHostOf(doh) !== undefined ||
+          referenceOfHandle(doh) !== undefined)) ||
       (authority !== undefined && lexiconPublisher(authority) !== undefined) ||
       // An account at a real domain owns that domain's handle lookup, and only that.
       (isWellKnownDid(url) && byHandle(url.hostname) !== undefined)
@@ -1067,6 +1141,15 @@ export const createTerrarium = async ({
       });
     }
 
+    // A handle under a reference PDS's domain that the sandbox didn't make, such as one an app signed up there itself, which that PDS answers for, as bsky.social does for its own.
+    const vouching = referenceOfHandle(url.hostname);
+
+    if (vouching) {
+      trace.to = vouching.component;
+
+      return vouching.fetch(request);
+    }
+
     const doh = dohHandle(url);
 
     if (doh !== undefined) {
@@ -1148,8 +1231,11 @@ export const createTerrarium = async ({
     return kemKey;
   };
 
-  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, or the last given to one still starting, past the reference PDS's. */
+  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, or the last given to one still starting, past the reference PDSes'. */
   const nextPdsPort = (): number => {
+    const referencePorts = new Set(
+      [...storedReferences.values()].map((kept) => kept.port)
+    );
     let port =
       Math.max(
         ports.pds - 1,
@@ -1159,50 +1245,108 @@ export const createTerrarium = async ({
         ...reserved
       ) + 1;
 
-    while (port === state.reference?.port) {
+    while (referencePorts.has(port)) {
       port += 1;
     }
 
     return port;
   };
 
-  /** The reference PDS, started the first time an account needs it. Its interception reaches the sandbox through a control API of its own on a loopback port, so it works whether or not this sandbox is listening. */
-  const startReferencePds = async (): Promise<{
+  /** A reference PDS as callers see it. */
+  const referenceView = (name: string): ReferencePds => {
+    const { host: at, handleDomain } = referencePdsNames(name);
+    const port = storedReferences.get(name)?.port;
+
+    return {
+      name,
+      endpoint: `https://${at}`,
+      did: `did:web:${at}`,
+      handleDomain,
+      ...(listen &&
+        port !== undefined && { local: `http://${host}:${String(port)}` })
+    };
+  };
+
+  /** Why a new reference PDS can't be called `name`, if it can't: an account or a group host has the name, whose PDS or host would be at the same address, or an account not being made on it has a handle under the domain it would vouch for. */
+  const referenceClash = (name: string): string | undefined => {
+    const { host: at, handleDomain } = referencePdsNames(name);
+    const accounts = [...stored, ...making];
+    // An account being made on it now has its handle there, as it should.
+    const under = [
+      ...stored,
+      ...making.filter((claim) => claim.pds !== name)
+    ].find(
+      ({ handle }) =>
+        handle === handleDomain || handle.endsWith(`.${handleDomain}`)
+    );
+
+    if (accounts.some((account) => account.name === name)) {
+      return `${name} is an account's name, and an account on Cirrus has its PDS at https://${at}`;
+    }
+
+    if (groupHosts.has(name)) {
+      return `${name} is a group host's name, at https://${at}`;
+    }
+
+    return (
+      under &&
+      `${under.name} has the handle ${under.handle}, under ${handleDomain}, which that PDS would vouch for itself`
+    );
+  };
+
+  /** A reference PDS, started the first time something needs it: an account on it, or a caller asking for it. Its interception reaches the sandbox through a control API of its own on a loopback port, so it works whether or not this sandbox is listening. */
+  const startReferencePds = async (
+    name: string
+  ): Promise<{
     engine: Engine;
     api: Listening;
   }> => {
-    if (!state.reference) {
-      // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
-      const port = listen ? nextPdsPort() : await freePort();
+    const names = referencePdsNames(name);
+    const component = referenceComponent(name);
+    /** What a Terrarium with a single reference PDS kept of it, if it never started it with the sandbox. */
+    const legacy = name === DEFAULT_REFERENCE_PDS ? state.reference : undefined;
+    let kept = storedReferences.get(name);
+    /** Whether this is its first start, which the state file keeps only if it gets as far as ready. */
+    const fresh = kept === undefined;
 
-      if (listen) {
-        reserved.add(port);
+    if (kept === undefined) {
+      if (legacy) {
+        kept = legacy;
+        delete state.reference;
+      } else {
+        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
+        const port = listen ? nextPdsPort() : await freePort();
+
+        if (listen) {
+          reserved.add(port);
+        }
+
+        try {
+          kept = {
+            jwtSecret: randomBytes(32).toString("hex"),
+            adminPassword: randomBytes(16).toString("hex"),
+            rotationKey: await newKey(),
+            port
+          };
+        } finally {
+          reserved.delete(port);
+        }
       }
 
-      try {
-        state.reference = {
-          jwtSecret: randomBytes(32).toString("hex"),
-          adminPassword: randomBytes(16).toString("hex"),
-          rotationKey: await newKey(),
-          port
-        };
-      } finally {
-        reserved.delete(port);
-      }
-
+      storedReferences.set(name, kept);
       await save();
     }
 
-    const { port, ...secrets } = state.reference;
-    const report = reporter(events, REFERENCE_COMPONENT);
+    const { port, ...secrets } = kept;
+    const report = reporter(events, component);
 
     try {
       // Let go, last first, if it isn't followed in the end: put at its host, its process, its control API.
       await using starting = new AsyncDisposableStack();
       const { serve } = await import("./serve");
       const api = starting.use(
-        // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts the reference PDS only once it exists.
-        await serve(control(terrarium, { from: REFERENCE_COMPONENT }), {
+        // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts a reference PDS only once it exists.
+        await serve(control(terrarium, { from: component }), {
           host: "127.0.0.1",
           port: await freePort()
         })
@@ -1210,13 +1354,20 @@ export const createTerrarium = async ({
 
       report({ kind: "lifecycle", data: { state: "starting" } });
 
-      const engine = await referenceEngine({
+      const engine = await referenceEngine(component, {
         secrets,
+        names,
         // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
         host: listen ? host : DEFAULT_HOST,
         port,
         control: api.url,
-        dir: dir === undefined ? undefined : resolve(dir, "reference"),
+        // The default one's where a sandbox with one reference PDS has always kept it.
+        dir:
+          dir === undefined
+            ? undefined
+            : name === DEFAULT_REFERENCE_PDS
+              ? resolve(dir, "reference")
+              : resolve(dir, "reference-pdses", name),
         report
       });
 
@@ -1225,35 +1376,67 @@ export const createTerrarium = async ({
         kind: "lifecycle",
         data: { state: "ready", url: engine.runtime }
       });
-      register(REFERENCE_HOST, engine);
+      register(names.host, engine);
       starting.defer(() => {
-        unregister(REFERENCE_HOST, engine);
+        unregister(names.host, engine);
       });
-      await follow(engine, `https://${REFERENCE_HOST}`);
+      await follow(engine, `https://${names.host}`);
       // Followed: the sandbox stops it, and closes its control API, when it's disposed.
       starting.move();
 
       return { engine, api };
     } catch (error) {
-      throw notStarted(REFERENCE_COMPONENT, error);
+      // One that never got as far as ready on its first start isn't started again with the sandbox: what was kept of it before is put back.
+      if (fresh) {
+        storedReferences.delete(name);
+
+        if (legacy) {
+          state.reference = legacy;
+        }
+
+        await save();
+      }
+
+      throw notStarted(component, error);
     }
   };
 
-  const referencePds = async (): Promise<Engine> => {
-    reference ??= track(startReferencePds());
+  /** The reference PDS called `name`, started if it isn't yet. A new one's name is checked before anything starts. */
+  const referencePds = async (name: string): Promise<Engine> => {
+    let starting = references.get(name);
+
+    if (starting === undefined) {
+      if (!storedReferences.has(name)) {
+        v.parse(nameSchema, name);
+
+        const clash = referenceClash(name);
+
+        if (clash !== undefined) {
+          throw new Error(
+            `There can't be a reference PDS called ${name}: ${clash}.`
+          );
+        }
+      }
+
+      starting = track(startReferencePds(name));
+      references.set(name, starting);
+    }
 
     try {
-      return (await reference).engine;
+      return (await starting).engine;
     } catch (error) {
       // Not left broken: the next account to need it tries again.
-      reference = undefined;
+      if (references.get(name) === starting) {
+        references.delete(name);
+      }
+
       throw error;
     }
   };
 
   const start = async (account: StoredAccount): Promise<void> => {
     if (account.engine === "reference") {
-      await referencePds();
+      await referencePds(pdsOf(account));
 
       return;
     }
@@ -1464,14 +1647,17 @@ export const createTerrarium = async ({
     return found;
   };
 
-  /** The group hosts' names, checked before anything starts, since they start together: each its own, and none an account's or the reference PDS's, as each account's PDS is at `<name>.terrarium.test`, as the reference PDS is at `reference.terrarium.test`, and `atgrp`'s is made beside them. */
+  /** The group hosts' names, checked before anything starts, since they start together: each its own, and none an account's or a reference PDS's, as each account's PDS is at `<name>.terrarium.test`, as each reference PDS is at its own, `reference.terrarium.test` for the default one, and `atgrp`'s is made beside them. */
   const groupHostNamesOf = (
     configs: readonly GroupHostConfig[]
   ): readonly string[] => {
     const taken = new Set([
       REFERENCE_HOST,
       groupHostNames(ATGRP_ACCOUNT.name).host,
-      ...stored.map(({ endpoint }) => new URL(endpoint).host)
+      ...stored.map(({ endpoint }) => new URL(endpoint).host),
+      ...[...storedReferences.keys()].map(
+        (name) => referencePdsNames(name).host
+      )
     ]);
 
     return configs.map((config) => {
@@ -1601,7 +1787,11 @@ export const createTerrarium = async ({
       })
     );
     engines.clear();
-    await (await reference?.catch(() => undefined))?.api.close();
+    await Promise.all(
+      [...references.values()].map(async (starting) =>
+        (await starting.catch(() => undefined))?.api.close()
+      )
+    );
     lifecycle = "disposed";
     note({
       kind: "lifecycle",
@@ -1666,11 +1856,19 @@ export const createTerrarium = async ({
 
       return found && publicView(found);
     },
+    referencePdses: () => [...storedReferences.keys()].map(referenceView),
+    async startReferencePds(name = DEFAULT_REFERENCE_PDS) {
+      alive(`start the reference PDS ${name}`);
+      await referencePds(name);
+
+      return referenceView(name);
+    },
     async createAccount({
       name,
       handle,
       password = DEFAULT_PASSWORD,
-      engine: on = "cirrus"
+      pds,
+      engine: on = pds === undefined ? "cirrus" : "reference"
     }) {
       alive(`make ${name}`);
       // Where it's listed, and the port it's given, are this call's turn, whichever account asked for meanwhile is ready first.
@@ -1680,6 +1878,17 @@ export const createTerrarium = async ({
 
       v.parse(nameSchema, name);
 
+      if (on === "cirrus" && pds !== undefined) {
+        throw new Error(
+          `${name} can't be on Cirrus and on the reference PDS ${pds}: a pds names a reference PDS, so leave out engine, or make it "reference".`
+        );
+      }
+
+      /** The reference PDS it's on, if it's on one. */
+      const onPds =
+        on === "reference"
+          ? v.parse(nameSchema, pds ?? DEFAULT_REFERENCE_PDS)
+          : undefined;
       /** Every account there is or is being made, whose names and handles are taken. */
       const taken = [...stored, ...making];
 
@@ -1687,10 +1896,19 @@ export const createTerrarium = async ({
         throw new Error(`There's already an account called ${name}.`);
       }
 
+      /** Every reference PDS there is or is starting, whose names and handle domains are taken. */
+      const pdses = new Set([...storedReferences.keys(), ...references.keys()]);
+
+      if (pdses.has(name)) {
+        throw new Error(
+          `${name} is a reference PDS's name, at https://${referencePdsNames(name).host}: accounts and reference PDSes share names, since a Cirrus account's PDS is at https://<name>.${PDS_DOMAIN}.`
+        );
+      }
+
       const accountHandle = v.parse(
         handleSchema,
         handle ??
-          `${name}.${on === "reference" ? REFERENCE_HANDLE_DOMAIN : "test"}`
+          `${name}.${onPds === undefined ? "test" : referencePdsNames(onPds).handleDomain}`
       );
       const holder = taken.find((account) => account.handle === accountHandle);
 
@@ -1700,40 +1918,55 @@ export const createTerrarium = async ({
         );
       }
 
-      const claim = { name, handle: accountHandle };
+      /** Another reference PDS whose domain the handle is under, which vouches for every handle there itself. */
+      const vouching = [...pdses]
+        .filter((each) => each !== onPds)
+        .map((each) => referencePdsNames(each))
+        .find(
+          ({ handleDomain }) =>
+            accountHandle === handleDomain ||
+            accountHandle.endsWith(`.${handleDomain}`)
+        );
+
+      if (vouching) {
+        throw new Error(
+          `${accountHandle} is under ${vouching.handleDomain}, which the reference PDS at https://${vouching.host} vouches for itself: make the account there, or give it a handle elsewhere.`
+        );
+      }
+
+      const claim = { name, handle: accountHandle, pds: onPds };
       /** Its PDS's port, once it's given one of its own. */
       let port: number | undefined;
 
       making.push(claim);
 
       try {
-        if (on === "reference") {
-          // The reference PDS checks a handle resolves to the account before it takes it, which only one under its own domain can before the account exists.
-          if (!accountHandle.endsWith(`.${REFERENCE_HANDLE_DOMAIN}`)) {
+        if (onPds !== undefined) {
+          const { host: at, handleDomain } = referencePdsNames(onPds);
+
+          // A reference PDS checks a handle resolves to the account before it takes it, which only one under its own domain can before the account exists.
+          if (!accountHandle.endsWith(`.${handleDomain}`)) {
             throw new Error(
-              `An account on the reference PDS has a handle under .${REFERENCE_HANDLE_DOMAIN}, which that PDS vouches for itself: ${accountHandle} isn't one.`
+              `An account on the reference PDS ${onPds} has a handle under .${handleDomain}, which that PDS vouches for itself: ${accountHandle} isn't one.`
             );
           }
 
-          const pds = await referencePds();
-          const created = await pds.fetch(
-            new Request(
-              `https://${REFERENCE_HOST}/xrpc/com.atproto.server.createAccount`,
-              {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({
-                  handle: accountHandle,
-                  email: `${name}@${PDS_DOMAIN}`,
-                  password
-                })
-              }
-            )
+          const engine = await referencePds(onPds);
+          const created = await engine.fetch(
+            new Request(`https://${at}/xrpc/com.atproto.server.createAccount`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                handle: accountHandle,
+                email: `${name}@${PDS_DOMAIN}`,
+                password
+              })
+            })
           );
 
           if (!created.ok) {
             throw new Error(
-              `The reference PDS refused ${name}: ${await created.text()}`
+              `The reference PDS ${onPds} refused ${name}: ${await created.text()}`
             );
           }
 
@@ -1741,8 +1974,8 @@ export const createTerrarium = async ({
             name,
             did: v.parse(createdSchema, await created.json()).did,
             handle: accountHandle,
-            endpoint: `https://${REFERENCE_HOST}`,
-            port: state.reference?.port ?? 0,
+            endpoint: `https://${at}`,
+            port: storedReferences.get(onPds)?.port ?? 0,
             password,
             engine: "reference"
           };
@@ -2103,7 +2336,7 @@ export const createTerrarium = async ({
 
   const groupHostConfigs = groupHost === undefined ? [] : [groupHost].flat();
 
-  // Everything at once, since none needs another to start: the PLC directory each needs is already up, and each PDS's port is in the state file. Atmosphere Groups' lexicons wait for `atgrp`'s PDS only. If one can't start, the rest finish starting and are stopped with the sandbox.
+  // Everything at once, since none needs another to start: the PLC directory each needs is already up, and each PDS's port is in the state file, each reference PDS's too. Atmosphere Groups' lexicons wait for `atgrp`'s PDS only. If one can't start, the rest finish starting and are stopped with the sandbox.
   {
     await using startup = new AsyncDisposableStack();
 
@@ -2116,6 +2349,10 @@ export const createTerrarium = async ({
 
     await together([
       ...starting.values(),
+      // Every reference PDS, the starts of the accounts on one waiting on the same start: one with none of the sandbox's accounts too, such as one an app signs people up on.
+      ...[...storedReferences.keys()].map(async (name) => {
+        await referencePds(name);
+      }),
       ...groupHostConfigs.map(async (config, at) =>
         startGroupHostNamed(config, names[at] ?? DEFAULT_GROUP_HOST)
       ),

@@ -11,10 +11,14 @@ import * as v from "valibot";
 import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
 import { once } from "../lifetime";
-import { REFERENCE_HANDLE_DOMAIN, REFERENCE_HOST } from "./reference-names";
+import {
+  DEFAULT_REFERENCE_PDS,
+  referencePdsNames,
+  type ReferencePdsNames
+} from "./reference-names";
 
 /**
- * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs.
+ * The reference PDS, `@atproto/pds`, as a second engine: the same code bsky.social runs, for accounts that must behave exactly as theirs do, and for testing atproto spaces between two implementations. Unlike Cirrus it's multi-user, so every account on it shares one host, `https://reference.terrarium.test`, as bsky.social's accounts share theirs. A sandbox can run several, each a process of its own with its own host, keys and data, as two hosting providers' servers are.
  *
  * It runs on Node with SQLite, in a process of its own preloaded with `@saeris/terrarium/register`: that keeps its requests, and the interception that catches them, out of the process the sandbox is in. Optional: install `@atproto/pds` (`^0.6.1`, the spaces beta) to use it.
  */
@@ -46,6 +50,8 @@ export interface ReferenceSecrets {
 
 export interface ReferenceOptions {
   readonly secrets: ReferenceSecrets;
+  /** Where it is and the domain its accounts' handles are under: the default one's, `reference.terrarium.test` and `reference.test`, when left out. */
+  readonly names?: ReferencePdsNames | undefined;
   /** The host it listens on: this machine's loopback, unless the sandbox is serving a LAN. */
   readonly host: string;
   /** The port it listens on. It also answers there for clients nothing intercepts. */
@@ -179,6 +185,7 @@ const hasMsw = (): boolean => {
 
 export const startReference = async ({
   secrets,
+  names = referencePdsNames(DEFAULT_REFERENCE_PDS),
   host,
   port,
   control,
@@ -221,7 +228,7 @@ export const startReference = async ({
         TERRARIUM_URL: control,
         // Nothing it does leaves the sandbox: a request to anywhere else is refused, and says so on stderr.
         TERRARIUM_UNOWNED: "refuse",
-        PDS_HOSTNAME: REFERENCE_HOST,
+        PDS_HOSTNAME: names.host,
         // The PDS has no setting for the host it listens on, so the child sets it.
         TERRARIUM_REFERENCE_HOST: host,
         PDS_PORT: String(port),
@@ -231,7 +238,7 @@ export const startReference = async ({
         PDS_ADMIN_PASSWORD: secrets.adminPassword,
         PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX: secrets.rotationKey,
         PDS_DID_PLC_URL: "https://plc.directory",
-        PDS_SERVICE_HANDLE_DOMAINS: `.${REFERENCE_HANDLE_DOMAIN}`,
+        PDS_SERVICE_HANDLE_DOMAINS: `.${names.handleDomain}`,
         PDS_INVITE_REQUIRED: "false",
         PDS_DEV_MODE: "true",
         // Its requests never reach the network, so there's nothing to protect, and the sandbox's addresses would look private.
