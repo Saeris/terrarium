@@ -152,35 +152,55 @@ If the PDS won't let the account through, `signIn` throws with what the page say
 
 ### In tests, with atcute
 
+An account is a client in a line, signed in or not:
+
 ```ts
 import { Client } from "@atcute/client";
-import { oauthSession, passwordSession } from "@saeris/terrarium/atcute";
 
 const alice = await terrarium.createAccount({ name: "alice" });
 
-await using session = await passwordSession(terrarium, alice);
-const rpc = new Client({ handler: session });
+// Signed in with her password.
+const rpc = new Client({ handler: await alice.handler() });
+// An app signed in as her over OAuth, granted that scope.
+const app = new Client({
+  handler: await alice.handler({ scope: "atproto repo:com.example.note" })
+});
+// Nobody signed in, at her PDS.
+const anyone = new Client({ handler: terrarium.handler(alice) });
+// Nobody signed in, at any address the sandbox answers.
+const appview = new Client({
+  handler: terrarium.handler("https://public.api.bsky.app")
+});
 
 await rpc.post("com.atproto.repo.createRecord", {
   input: { repo: alice.did, collection: "com.example.note", record }
 });
 ```
 
-`passwordSession` signs an account in with its password, and `oauthSession` signs an app in as it over OAuth with the scope the app asks for. Each hands back atcute's own session, a `PasswordSession` or an `OAuthSession`, for `new Client({ handler })` or for code under test that takes one. The app `oauthSession` signs in is atproto's loopback client, which has no metadata for the PDS to fetch, so nothing has to be put inside the sandbox, and its sign-in is approved without a browser, on either engine. The PDS grants what it would grant an app, and refuses the rest as it would on the network:
+`alice.handler()` signs her in with her password, as a bot or a script signs in. Given a `scope`, it signs an app in as her over OAuth, asking for that scope. The app is atproto's loopback client, which has no metadata for the PDS to fetch, so nothing has to be put inside the sandbox, and its sign-in is approved without a browser, on either engine. The PDS grants what it would grant an app, and refuses the rest as it would on the network: a write to any other collection gets a 403, `InsufficientScope` on Cirrus and `ScopeMissingError` on the reference PDS. `terrarium.handler` is `terrarium.fetch` at an account's or a group's `endpoint`, or at an address, with nobody signed in.
+
+A session made inline is never signed out, and needn't be: it holds nothing open, and the test process ends once its sandbox is disposed. One held by `await using` is signed out at the end of its scope, once however often it's let go. The reference PDS revokes an OAuth session's tokens then; Cirrus names no revocation endpoint, so a token it gave lasts until it expires, as it does on the network.
 
 ```ts
+await using app = await alice.handler({
+  scope: "atproto repo:com.example.note"
+});
+```
+
+`handler` is beside an account's data, not part of it: the account is still equal to its data, and serialised and cloned as that alone. The same sessions, as atcute's own `PasswordSession` and `OAuthSession`, come from `@saeris/terrarium/atcute`, for code under test that takes one, or for an account from a sandbox in another process: `alice.handler()` is `passwordSession(terrarium, alice)`, and `alice.handler({ scope })` is `oauthSession(terrarium, alice, { scope })`.
+
+```ts
+import { oauthSession, passwordSession } from "@saeris/terrarium/atcute";
+
+await using session = await passwordSession(terrarium, alice);
 await using app = await oauthSession(terrarium, alice, {
   scope: "atproto repo:com.example.note"
 });
-const rpc = new Client({ handler: app });
-// Any other collection: a 403, InsufficientScope on Cirrus, ScopeMissingError on the reference PDS.
 ```
-
-The end of an `await using` scope signs a session out, once however often it's let go. The reference PDS revokes an OAuth session's tokens then; Cirrus names no revocation endpoint, so a token it gave lasts until it expires, as it does on the network.
 
 `actorResolver(terrarium)` is the sandbox's identity as atcute resolves it, for code that takes a resolver: a handle by its `/.well-known/atproto-did` and DNS over HTTPS, a real domain's included, and a DID from the PLC directory, or from its own host for a `did:web`. `terrarium.fetch` takes what `fetch` takes, so it's handed as it is to anything else that accepts one. Code that reads Jetstream with `@atcute/jetstream` needs nothing more: under the [Mock Service Worker handlers](#in-tests-with-mock-service-worker), `subscribeEvents` at Bluesky's address reads the sandbox's.
 
-Each helper loads its atcute package when it's first called, and they're optional peer dependencies: install `@atcute/password-session` for `passwordSession`, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession` and `actorResolver`.
+Each helper loads its atcute package when it's first called, and they're optional peer dependencies: install `@atcute/password-session` for `passwordSession` and a handler without a scope, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession`, a handler with a scope, and `actorResolver`. `terrarium.handler` needs none.
 
 An app's own OAuth client, such as one whose session store a test reads afterwards, has its sign-in approved the same way, with `approve`:
 
@@ -197,7 +217,7 @@ const { session } = await app.callback(
 
 `approve` does over HTTP what `signIn` does in a page: on Cirrus, its consent form with the account's password; on the reference PDS, the API its sign-in page calls. It ticks the "I understand" box Cirrus makes a person tick before a broad grant, such as `space:*?authority=*`, as `signIn` does; the reference PDS's box is its page's alone, and its API grants without it. It resolves to where the PDS sends the browser back: the app's callback with a code, or with the error the PDS sends back instead, as the reference PDS does for a request approved already. When the PDS shows a refusal on its page, such as a wrong password, it throws with what the page says. The reference PDS's API isn't public, so its errors name the step that failed, what the PDS answered and the version of `@atproto/pds` it runs, and `signIn` approves through the page itself. As for `signIn`, the app's client must be inside the sandbox for the PDS to fetch its metadata.
 
-In a process pointed at a sandbox elsewhere with [`@saeris/terrarium/register`](#in-another-node-process), pass that process's own `fetch`, with an account as `GET /accounts/:name` gives it: `passwordSession({ fetch }, account)`. Both sessions work there on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
+In a process pointed at a sandbox elsewhere with [`@saeris/terrarium/register`](#in-another-node-process), an account as `GET /accounts/:name` gives it is its data alone, with no `handler`: pass that process's own `fetch` instead, `passwordSession({ fetch }, account)`. Both sessions work there on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
 
 ### In another Node process
 
