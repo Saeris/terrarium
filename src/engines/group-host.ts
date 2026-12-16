@@ -71,11 +71,18 @@ const inWsl = (command: readonly string[]): boolean =>
   process.platform === "win32" &&
   /^wsl(?:\.exe)?$/iu.test(basename(command[0] ?? ""));
 
-/** The address Windows has on the WSL network, which a Linux process in WSL reaches it at, and nothing on the LAN does. */
-const wslAddress = (): string => {
+/** Windows' adapter on the WSL network, and the address it has there, which a Linux process in WSL reaches it at, and nothing on the LAN does. */
+const wslAdapter = (): { readonly name: string; readonly address: string } => {
   const found = Object.entries(networkInterfaces())
     .filter(([name]) => name.startsWith("vEthernet (WSL"))
-    .flatMap(([, addresses]) => addresses ?? [])
+    .flatMap(([name, addresses]) =>
+      (addresses ?? []).map(({ address, family, internal }) => ({
+        name,
+        address,
+        family,
+        internal
+      }))
+    )
     .find(({ family, internal }) => family === "IPv4" && !internal);
 
   if (found === undefined) {
@@ -84,7 +91,75 @@ const wslAddress = (): string => {
     );
   }
 
-  return found.address;
+  return { name: found.name, address: found.address };
+};
+
+/** wsl.exe's options that take a value: which distribution, as whom, and where. */
+const WSL_VALUED = new Set(["-d", "--distribution", "-u", "--user", "--cd"]);
+
+/** The part of a command in WSL that picks where it runs, `wsl -d Ubuntu`: wsl.exe and its options, up to what it runs (`-e`, `--exec`, `--`, or the first word that isn't an option), so a probe runs in the same distribution, as the same user, as the host. */
+export const wslLauncher = (command: readonly string[]): string[] => {
+  const launcher = command.slice(0, 1);
+
+  for (let at = 1; at < command.length; at++) {
+    const arg = command[at] ?? "";
+
+    if (
+      arg === "-e" ||
+      arg === "--exec" ||
+      arg === "--" ||
+      !arg.startsWith("-")
+    ) {
+      break;
+    }
+
+    launcher.push(arg);
+
+    if (WSL_VALUED.has(arg)) {
+      at += 1;
+      launcher.push(command[at] ?? "");
+    }
+  }
+
+  return launcher;
+};
+
+/** How long the probe from WSL waits for Windows to answer, in seconds. A firewall drops the connection rather than refusing it, so silence is the sign. */
+const PROBE_SECONDS = 3;
+
+/**
+ * Whether a process in WSL reaches Windows at `address`:`port`, where the host's proxy listens, asked from the distribution `command` runs in. Windows' firewall drops what WSL sends it unless a rule lets it in, and a host that can't reach its proxy fails later and far from the cause: every lookup it makes falls through to the network, which the sandbox refuses, after a timeout each. So it's asked first, with bash's `/dev/tcp`; a distribution with no bash or no `timeout` isn't asked, and the host starts as it would have.
+ */
+const reachesWindows = async (
+  command: readonly string[],
+  { name, address }: { readonly name: string; readonly address: string },
+  port: string
+): Promise<void> => {
+  const [file = "", ...args] = wslLauncher(command);
+  const probe = spawn(
+    file,
+    [
+      ...args,
+      "-e",
+      "bash",
+      "-c",
+      `timeout ${String(PROBE_SECONDS)} bash -c '</dev/tcp/${address}/${port}'`
+    ],
+    { stdio: "ignore", windowsHide: true }
+  );
+  const code = await new Promise<number | null>((resolve) => {
+    probe.once("exit", resolve);
+    probe.once("error", () => {
+      resolve(null);
+    });
+  });
+
+  // 124 is `timeout`'s own: nothing answered.
+  if (code === 124) {
+    throw new Error(
+      `The group host, in WSL, can't reach Terrarium at ${address}:${port}, on Windows' WSL network adapter (${name}): nothing answered from WSL in ${String(PROBE_SECONDS)} seconds, which is Windows' firewall dropping what WSL sends it. Allow inbound connections on that adapter, then try again; from an elevated PowerShell, for example:\n\n    New-NetFirewallRule -DisplayName "WSL" -Direction Inbound -InterfaceAlias "${name}" -Action Allow`
+    );
+  }
 };
 
 /** A process Terrarium starts and stops. It's asked to stop by closing its input, which a wrapper in WSL can hear where a signal to `wsl.exe` never reaches the Linux process, then by a signal once `grace` milliseconds have passed, then killed. */
@@ -264,14 +339,14 @@ const startCommandHost = async (
   }
 
   const hostPort = port ?? (await freePort());
-  const wsl = inWsl(command);
+  const adapter = inWsl(command) ? wslAdapter() : undefined;
   const report = reporter(terrarium.events, component);
   // Loaded here: a Worker host reaches the sandbox through Miniflare, and never needs the proxy's certificates (node-forge).
   const { startProxy } = await import("../proxy");
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
   const proxy: Proxy = starting.use(
     await startProxy(terrarium, {
-      host: wsl ? wslAddress() : "127.0.0.1",
+      host: adapter?.address ?? "127.0.0.1",
       port: proxyPort,
       unowned: "refuse",
       from: component,
@@ -280,6 +355,10 @@ const startCommandHost = async (
       }
     })
   );
+  if (adapter !== undefined) {
+    await reachesWindows(command, adapter, new URL(proxy.url).port);
+  }
+
   const ca = join(data, "terrarium-ca.pem");
 
   await mkdir(data, { recursive: true });
