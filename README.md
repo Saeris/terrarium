@@ -66,7 +66,7 @@ server.events.on("request:start", ({ request }) => {
 });
 ```
 
-A sandbox takes seconds to start, so give the hook that starts it a timeout of its own. Measured on a 16-thread Windows machine: each Cirrus account takes about a second to start (two on a machine whose CPU is saturated); a [group host that's a Worker](#a-group-host-thats-a-worker) adds one to three seconds, since the sandbox also starts the PDS that publishes Atmosphere Groups' lexicons; and the [reference PDS](#the-reference-pds) takes four seconds or more for its first account, nearly all of it Node loading `@atproto/pds`'s 3,800 modules, which took from 12 to 80 seconds on a saturated machine. A config's accounts, and a sandbox's PDSes as it starts again from its directory, start together, at most four Cirrus at a time, so the slowest sets the pace: a sandbox with the reference PDS, eight Cirrus accounts, a Worker group host and four groups took 7.6 seconds to make from its config and 5.7 to start again, where one after another took 15.4 and 11.3. `dispose()` takes a few tenths of a second, up to two seconds on a saturated machine, well inside Vitest's ten for a hook.
+A sandbox takes seconds to start, so give the hook that starts it a timeout of its own. Measured on a 16-thread Windows machine: each Cirrus account takes about a second to start (two on a machine whose CPU is saturated); a [group host that's a Worker](#a-group-host-thats-a-worker) adds one to three seconds, since the sandbox also starts the PDS that publishes Atmosphere Groups' lexicons; and the [reference PDS](#the-reference-pds) takes four seconds or more for its first account, nearly all of it Node loading `@atproto/pds`'s 3,800 modules, which took from 12 to 80 seconds on a saturated machine. [Several reference PDSes](#several-reference-pdses) start at once, each a process of its own: two took 3.7 to 5.0 seconds and three 4.6 to 4.9, from nothing and again from a state directory alike, where one took 3.5 to 5.0 and three one after another 12.3 to 13.4. A config's accounts, and a sandbox's PDSes as it starts again from its directory, start together, at most four Cirrus at a time, so the slowest sets the pace: a sandbox with the reference PDS, eight Cirrus accounts, a Worker group host and four groups took 7.6 seconds to make from its config and 5.7 to start again, where one after another took 15.4 and 11.3. `dispose()` takes a few tenths of a second, up to two seconds on a saturated machine, well inside Vitest's ten for a hook.
 
 A sandbox lives until it's disposed. One that a single test uses is let go with `await using`, at the end of its scope however the test ends:
 
@@ -275,6 +275,7 @@ Then, from another shell, make accounts as you need them and fill them with reco
 ```bash
 terrarium accounts create alice       # alice.test, password "password"
 terrarium accounts create bob --handle bob.example.test --password hunter2
+terrarium accounts create eve --pds east   # on a reference PDS of its own, eve.east.test
 terrarium seed alice fixtures.json    # or pipe them in: terrarium seed alice -
 terrarium lexicons alice ./lexicons   # publish lexicons from alice: a file, or every .json under a directory
 terrarium accounts                    # DIDs, handles, PDS URLs and passwords
@@ -377,6 +378,39 @@ Its native `better-sqlite3` has to be built at install: allow it in your package
 The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its own port is on the sandbox's host, as each Cirrus account's is: this machine's loopback unless the sandbox is serving a LAN. It's the next of the PDS ports (from `ports.pds`) when its first account is made, and kept after that. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
 
 Run as it is, it differs from Cirrus where it does on the network: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
+
+#### Several reference PDSes
+
+Most people on the network are on a multi-user PDS run by someone else, and two people are often on two different ones, as they would be at two hosting providers. A sandbox can run several reference PDSes for that: an account names the one it's on, and an app's cross-server paths, such as a guest on another server reading a private event with a space credential, run against the code bsky.social runs at both ends.
+
+```ts
+const bob = await terrarium.createAccount({ name: "bob", engine: "reference" }); // bob.reference.test, at https://reference.terrarium.test
+const eve = await terrarium.createAccount({ name: "eve", pds: "east" }); // eve.east.test, at https://east.terrarium.test
+const west = await terrarium.startReferencePds("west"); // no accounts on it yet, for an app's sign-up flow
+
+terrarium.referencePdses(); // [{ name, endpoint, did, handleDomain, local? }] for reference, east and west
+```
+
+```bash
+terrarium accounts create eve --pds east       # --pds puts it on the reference engine
+terrarium reference-pdses start west           # one with no accounts yet
+terrarium reference-pdses                      # each one's name, URL, DID, handle domain and local port
+```
+
+Or in the [Vite plugin](#in-a-vite-dev-server), started before the config's accounts if they aren't running:
+
+```ts
+terrarium({
+  referencePdses: ["west"],
+  accounts: { bob: { engine: "reference" }, eve: { pds: "east" } }
+});
+```
+
+Each is made from its name as the one reference PDS is from `reference`, which is still the one an account is on when it names none, at the same address, with the same data: `east` is at `https://east.terrarium.test`, its DID is `did:web:east.terrarium.test`, and it vouches for handles under `.east.test`. Each is a process of its own, with its own secrets and rotation key, its own database and blobs (in the state directory's `reference-pdses/east` folder), and its own port, the next of the PDS ports when it's first started, kept after that. Nothing is shared between them but the sandbox's PLC directory and network, so an account on one can't sign in at another, and each finds the other's accounts by their handles, as any server on the network would. The event log calls each by its name, `pds:east`, beside `pds:reference`.
+
+One is started when an account first names it, or when `startReferencePds` asks for it, as `POST /reference-pdses`, `terrarium reference-pdses start` and the MCP tool `start_reference_pds` do; the control API's `/health` lists them too, and so the MCP tool `status`. With a state directory it starts again with the sandbox, with the rest, whether or not any account is on it. An account an app makes on one over XRPC, as a sign-up flow does, is that PDS's alone: its handle resolves, by its own host and by DNS, since the PDS answers for its own domain, and its writes reach Jetstream, but the sandbox doesn't list it among `accounts()`, as it lists only the groups it made.
+
+A reference PDS's name is lowercase letters, digits and dashes, and shares the names of accounts and group hosts: a Cirrus account called `east` would have its PDS at `https://east.terrarium.test` too, and its handle, `east.test`, would be beside the domain the PDS vouches for. So a reference PDS can't be called after an account or a group host, nor an account after a reference PDS, and an account whose handle is under one's domain has to be on it. Each refusal comes before anything starts, and says what clashed.
 
 ### Atmosphere Groups
 
@@ -554,10 +588,12 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | Request                                                                                 | Does                                                        |
 | --------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | `GET /accounts`                                                                         | Every account                                               |
-| `POST /accounts` `{ name, handle?, password?, engine? }`, or a list, made at once       | A new account, on its own Cirrus or the reference PDS       |
+| `POST /accounts` `{ name, handle?, password?, engine?, pds? }`, or a list, made at once | A new account, on its own Cirrus or a reference PDS         |
 | `GET /accounts/:name`                                                                   | One account                                                 |
 | `POST /accounts/:name/records`                                                          | Seed records, as in a seed file                             |
 | `POST /accounts/:name/lexicons` `[{ lexicon, id, defs }]`                               | Publish lexicons from the account                           |
+| `GET /reference-pdses`, `POST /reference-pdses` `{ name? }`, or a list, started at once | The reference PDSes, and a new one with no accounts yet     |
+| `GET /reference-pdses/:name`                                                            | One reference PDS                                           |
 | `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` | The group hosts' groups, and a new one, or several at once  |
 | `GET /groups/:name`                                                                     | One group                                                   |
 | `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`                 | An account asks to join, then its founder lets it in        |
@@ -651,6 +687,7 @@ Or, for any MCP client, in its config (Claude Code's is `.mcp.json`):
 | `events_summary`, `events`, `event`                                      | The event log: a summary with what's in flight (start here, since a mark), a filtered list, one event in full |
 | `status`, `accounts`, `groups`                                           | What's running: URLs and ports, accounts, groups                                                              |
 | `mark`, `create_account`, `seed_records`, `create_group`, `group_member` | Drop a mark; make accounts and fill them; start groups, and join, admit and confirm members                   |
+| `start_reference_pds`                                                    | Start a reference PDS with no accounts yet, as for an app's sign-up flow                                      |
 | `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                                  |
 
 The first six only read, and say so in their annotations, so a client can allow them without asking. Answers are the event log's lines, not JSON dumps, and a list says when there's more and how to ask for it, so a diagnosis (a summary since a mark, then one failure in full) is a couple of thousand characters. Nothing secret is shown beyond what the event log keeps: `accounts` leaves passwords out unless asked for them with `passwords: true`, and an account made through `create_account` comes back without one.
@@ -722,9 +759,10 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | Control API port                     | `port`            | `--port`            | `2580`                                                         |
 | PLC directory port                   | `ports.plc`       |                     | `2582`                                                         |
 | Jetstream port                       | `ports.jetstream` |                     | `2584`                                                         |
-| First PDS port                       | `ports.pds`       |                     | `2600`, then one more per Cirrus account and the reference PDS |
+| First PDS port                       | `ports.pds`       |                     | `2600`, then one more per Cirrus account and reference PDS     |
 | Proxy for browsers' port             | `ports.proxy`     |                     | Six above the control API's: `2586`                            |
 | Accounts, their records and lexicons | `accounts`        |                     | None                                                           |
+| Reference PDSes with no accounts yet | `referencePdses`  |                     | None: each starts when an account names it                     |
 | Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
 | The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                          |
 | A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
@@ -746,6 +784,7 @@ Every service the atmosphere has, what the sandbox runs for each, and where it d
 - **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
 - **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).
 - **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets: it's given Durable Objects, R2 buckets, secrets, variables and the reference host's settings.
+- **Reference PDSes at different versions**: [several](#several-reference-pdses) run side by side, but every one runs the `@atproto/pds` installed beside Terrarium.
 
 ## 🤝 Contributing
 
