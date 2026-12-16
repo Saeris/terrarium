@@ -345,13 +345,17 @@ export const createGroup = async (
   return { did };
 };
 
-/** Ask to join `group` as `person`, as their app does: `admitted` at once, or `pending` until a member admits them. */
+/** Ask to join `group` as `person`, as their app does: `admitted` at once, or `pending` until a member admits them. With `invite`, the URI of one the group wrote in their inbox, they're let in whatever the group's join policy, with its default roles. */
 export const requestJoin = async (
   client: GroupHostClient,
   person: Person,
-  group: string
+  group: string,
+  invite?: string
 ): Promise<"admitted" | "pending"> => {
-  const asked = await call(client, person, "org.atgrp.requestJoin", { group });
+  const asked = await call(client, person, "org.atgrp.requestJoin", {
+    group,
+    invite
+  });
 
   if (!asked.ok) {
     throw await refused(
@@ -438,6 +442,65 @@ export const admit = async (
       }
     }
   ]);
+};
+
+/** Someone's inbox, the space under their own DID where groups write their invites to them. */
+export const inboxOf = (did: string): string =>
+  `at:space/${did}/org.atgrp.inbox/self`;
+
+const SORTABLE = "234567abcdefghijklmnopqrstuvwxyz";
+let lastTid = 0n;
+
+/** A TID, as a record key: microseconds since 1970 and a clock ID, in sortable base32. Never the same twice in one process. */
+const tid = (): string => {
+  const micros = BigInt(Date.now()) * 1000n;
+
+  lastTid = micros > lastTid ? micros : lastTid + 1n;
+
+  let n = (lastTid << 10n) | BigInt(Math.floor(Math.random() * 1024));
+  let key = "";
+
+  for (let i = 0; i < 13; i++) {
+    key = SORTABLE[Number(n & 31n)] + key;
+    n >>= 5n;
+  }
+
+  return key;
+};
+
+/**
+ * Invite `invitee` to `group`, as `inviter` writes it as the group: an `org.atgrp.invite` in the group's repo, in the invitee's inbox. Answers its URI, which the invitee's `requestJoin` redeems, whatever the group's join policy.
+ */
+export const invite = async (
+  client: GroupHostClient,
+  inviter: Person,
+  group: string,
+  invitee: string,
+  {
+    message,
+    expiresAt
+  }: { readonly message?: string; readonly expiresAt?: Date } = {}
+): Promise<string> => {
+  const inbox = inboxOf(invitee);
+  const rkey = tid();
+
+  await writeAsGroup(client, inviter, group, inbox, [
+    {
+      action: "create",
+      collection: "org.atgrp.invite",
+      rkey,
+      value: {
+        $type: "org.atgrp.invite",
+        createdAt: new Date().toISOString(),
+        ...(message === undefined ? {} : { message }),
+        ...(expiresAt === undefined
+          ? {}
+          : { expiresAt: expiresAt.toISOString() })
+      }
+    }
+  ]);
+
+  return `${inbox}/${group}/org.atgrp.invite/${rkey}`;
 };
 
 /**
