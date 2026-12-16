@@ -1296,7 +1296,8 @@ export const createTerrarium = async ({
 
   /** A reference PDS, started the first time something needs it: an account on it, or a caller asking for it. Its interception reaches the sandbox through a control API of its own on a loopback port, so it works whether or not this sandbox is listening. */
   const startReferencePds = async (
-    name: string
+    name: string,
+    turn: number
   ): Promise<{
     engine: Engine;
     api: Listening;
@@ -1333,7 +1334,19 @@ export const createTerrarium = async ({
         }
       }
 
-      storedReferences.set(name, kept);
+      // Listed, and kept, in the order they were asked for, whichever got its keys first, as accounts are. What the state file held was asked for before any of it.
+      turns.set(kept, turn);
+
+      const listed = [...storedReferences, [name, kept] as const].toSorted(
+        ([, one], [, other]) => (turns.get(one) ?? 0) - (turns.get(other) ?? 0)
+      );
+
+      storedReferences.clear();
+
+      for (const [each, secrets] of listed) {
+        storedReferences.set(each, secrets);
+      }
+
       await save();
     }
 
@@ -1418,7 +1431,8 @@ export const createTerrarium = async ({
         }
       }
 
-      starting = track(startReferencePds(name));
+      asked += 1;
+      starting = track(startReferencePds(name, asked));
       references.set(name, starting);
     }
 
@@ -1666,7 +1680,7 @@ export const createTerrarium = async ({
 
       if (taken.has(at)) {
         throw new Error(
-          `There's already a host at ${at}: give each group host a \`name\` of its own, and none an account's.`
+          `There's already a host at ${at}: give each group host a \`name\` of its own, and none an account's or a reference PDS's.`
         );
       }
 
