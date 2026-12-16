@@ -34,6 +34,8 @@ export {
   DEFAULT_PASSWORD,
   DEFAULT_PORTS,
   type Account,
+  type AccountSession,
+  type InProcessAccount,
   type EngineName,
   type Group,
   type GroupHostConfig,

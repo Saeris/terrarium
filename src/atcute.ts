@@ -8,6 +8,9 @@ import type { OAuthSession } from "@atcute/oauth-node-client";
 import type { PasswordSession } from "@atcute/password-session";
 import { once } from "./lifetime";
 import { approve, type Reach, type Signer } from "./oauth";
+import type { OAuthSessionOptions } from "./terrarium";
+
+export type { OAuthSessionOptions } from "./terrarium";
 
 /**
  * Terrarium for apps and tests written with atcute: a session as an account, by its password or over OAuth with the scope an app asks for, and the sandbox's identity as atcute resolves it. Each takes the sandbox to reach, a Terrarium in this process or `{ fetch }` in one pointed at a sandbox elsewhere, and hands back atcute's own objects, for `new Client({ handler })` or for code that takes them.
@@ -99,11 +102,6 @@ export const passwordSession = async (
 
 /** Where atproto's loopback client is sent back to: never followed, since `approve` answers where a browser would be sent. */
 const LOOPBACK = "http://127.0.0.1/callback";
-
-export interface OAuthSessionOptions {
-  /** What the app asks for, as atcute's client metadata takes it: `atproto repo:com.example.note`, or a list such as atcute's `scope` helpers make. */
-  readonly scope: string | readonly string[];
-}
 
 /**
  * An app signed in as `account` over OAuth, asking for `scope`: atcute's own `OAuthSession`, with DPoP-bound tokens for what the account's PDS granted, as an app gets one, for code that takes a session or for `new Client({ handler })`. The app is atproto's loopback client (`http://localhost`), which has no metadata document to serve, so nothing has to be put inside the sandbox; the sign-in is approved without a browser, as `approve` from `@saeris/terrarium/oauth` does it. The end of an `await using` scope signs it out, once however often it's let go, revoking its tokens where the PDS offers a way to: the reference PDS does, and Cirrus names no revocation endpoint, so a token it gave lasts until it expires, as on the network.

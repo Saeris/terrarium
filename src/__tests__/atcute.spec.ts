@@ -10,12 +10,19 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // com.atproto's lexicons, for typed calls, as an app registers them.
 import "@atcute/atproto";
 import { Client, ok } from "@atcute/client";
 import { subscribeEvents } from "@atcute/jetstream";
-import { isDid, type Did, type Nsid } from "@atcute/lexicons/syntax";
+import {
+  isDid,
+  isHandle,
+  type Did,
+  type Handle,
+  type Nsid
+} from "@atcute/lexicons/syntax";
 import { MemoryStore } from "@atcute/oauth-node-client";
 import { setupServer } from "msw/node";
 import * as v from "valibot";
@@ -31,7 +38,13 @@ import {
 import { actorResolver, oauthSession, passwordSession } from "../atcute";
 import { handlers } from "../msw";
 import { startServer, type Server } from "../server";
-import type { Account, EngineName, Terrarium } from "../terrarium";
+import type {
+  Account,
+  EngineName,
+  InProcessAccount,
+  Terrarium
+} from "../terrarium";
+import manifest from "../../package.json" with { type: "json" };
 import { PROCESS_HOOK_MS } from "./hooks";
 import { sandboxPorts } from "./ports";
 
@@ -52,6 +65,20 @@ const didOf = ({ did }: Account): Did => {
 
   return did;
 };
+
+/** An account's handle, as atcute's types have one. */
+const handleOf = ({ handle }: Account): Handle => {
+  if (!isHandle(handle)) {
+    throw new Error(`${handle} isn't a handle.`);
+  }
+
+  return handle;
+};
+
+/** The atcute packages Terrarium leaves to a test to install, which nothing may load before it's asked for what needs one. */
+const PEERS = Object.keys(manifest.peerDependencies)
+  .filter((name) => name.startsWith("@atcute/"))
+  .toSorted();
 
 /** A stored OAuth session, as atcute keeps one: its tokens, and the key they're bound to. */
 const storedSchema = v.object({
@@ -135,14 +162,47 @@ try {
 console.log(JSON.stringify(said));
 `;
 
+/** A test process as the README's short form leaves it: a sandbox of its own, through the built package, and a session of each kind made inline and never let go. It writes with each, disposes the sandbox, says what it saw and which atcute packages had loaded before and after it asked for a session, and does nothing more, so it ends only once nothing holds it open. */
+const INLINE = `
+import { registerHooks } from "node:module";
+const loaded = new Set();
+registerHooks({
+  load(url, context, next) {
+    const name = /\\/node_modules\\/(@atcute\\/[^/]+)\\//.exec(url)?.[1];
+    if (name !== undefined) loaded.add(name);
+    return next(url, context);
+  }
+});
+const [entry] = process.argv.slice(2);
+const { createTerrarium } = await import(entry);
+const terrarium = await createTerrarium();
+const alice = await terrarium.createAccount({ name: "alice" });
+const before = [...loaded];
+const write = async (handler, collection) =>
+  (await handler.handle("/xrpc/com.atproto.repo.createRecord", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ repo: alice.did, collection, record: { $type: collection, text: "inline" } })
+  })).status;
+const said = {
+  password: await write(await alice.handler(), "${OTHER}"),
+  oauth: await write(await alice.handler({ scope: "atproto repo:${NOTE}" }), "${NOTE}")
+};
+await terrarium.dispose();
+console.log(JSON.stringify({ ...said, before, after: [...loaded] }));
+`;
+
+/** How long a process may take to end once it has nothing left to do: far longer than it takes, far shorter than the minute a cache's timer once held one open. */
+const ENDS_WITHIN_MS = 10_000;
+
 describe("atcute, acting as accounts in the sandbox", () => {
   let server: Server;
   let terrarium: Terrarium;
   let dir: string;
-  const accounts = new Map<EngineName, Account>();
+  const accounts = new Map<EngineName, InProcessAccount>();
 
   /** The account on `engine`. */
-  const on = (engine: EngineName): Account => {
+  const on = (engine: EngineName): InProcessAccount => {
     const found = accounts.get(engine);
 
     if (found === undefined) {
@@ -153,7 +213,7 @@ describe("atcute, acting as accounts in the sandbox", () => {
   };
 
   beforeAll(async () => {
-    for (const entry of ["atcute", "register", "reference-child"]) {
+    for (const entry of ["index", "atcute", "register", "reference-child"]) {
       if (!existsSync(built(entry))) {
         throw new Error(
           `${built(entry)} is missing: build with \`vp pack\` before testing atcute.`
@@ -163,6 +223,7 @@ describe("atcute, acting as accounts in the sandbox", () => {
 
     dir = await mkdtemp(join(tmpdir(), "terrarium-atcute-"));
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
+    await writeFile(join(dir, "inline.mjs"), INLINE);
     // Listening, so a process elsewhere can reach it too.
     server = await startServer(await sandboxPorts());
     ({ terrarium } = server);
@@ -316,7 +377,163 @@ describe("atcute, acting as accounts in the sandbox", () => {
         await expect(ask()).resolves.toBe(200);
       }
     }, 60_000);
+
+    // The short form a test reaches for first: a client signed in as an account, and one with nobody signed in, a line each and nothing to let go. The anonymous one must reach the same PDS and carry no one's credentials, or a test of what the public sees would pass on what only the account sees.
+    it("writes as an account through its handler, and reads it back at its PDS with nobody signed in", async () => {
+      const account = on(engine);
+      const rpc = new Client({ handler: await account.handler() });
+      const anyone = new Client({ handler: terrarium.handler(account) });
+      const record = (text: string) => ({
+        repo: didOf(account),
+        collection: OTHER,
+        record: { $type: OTHER, text }
+      });
+      const created = await ok(
+        rpc.post("com.atproto.repo.createRecord", {
+          input: record("by handler")
+        })
+      );
+
+      await expect(
+        ok(
+          anyone.get("com.atproto.repo.getRecord", {
+            params: {
+              repo: didOf(account),
+              collection: OTHER,
+              rkey: created.uri.split("/").at(-1) ?? ""
+            }
+          })
+        )
+      ).resolves.toMatchObject({
+        uri: created.uri,
+        value: { text: "by handler" }
+      });
+      await expect(
+        anyone.post("com.atproto.repo.createRecord", {
+          input: record("by nobody")
+        })
+      ).resolves.toMatchObject({ ok: false, status: 401 });
+    }, 60_000);
+
+    // Given a scope, the handler is an app's OAuth session, which the PDS holds to that scope as `oauthSession`'s: a test of a scoped app sees the refusal the real app would.
+    it("signs an app in with the scope its handler is given, and the PDS refuses it the rest", async () => {
+      const account = on(engine);
+
+      await using app = await account.handler({
+        scope: `atproto repo:${NOTE}`
+      });
+      const rpc = new Client({ handler: app });
+      const write = async (collection: Nsid) =>
+        rpc.post("com.atproto.repo.createRecord", {
+          input: {
+            repo: didOf(account),
+            collection,
+            record: { $type: collection, text: "scoped" }
+          }
+        });
+
+      await expect(write(NOTE)).resolves.toMatchObject({ ok: true });
+      await expect(write(OTHER)).resolves.toMatchObject({
+        ok: false,
+        status: 403
+      });
+    }, 60_000);
   });
+
+  // An account is data that crosses processes: the state file, the control API's JSON, Vitest's `provide`, a structured clone. Its handler sits beside that data, not in it, so each still carries the account as it did, and a structured clone doesn't throw on a function.
+  it("hands out accounts that are still their data: equal to it, serialised and cloned as it", () => {
+    const account = on("cirrus");
+    const data = { ...account };
+
+    expect(Object.keys(account)).not.toContain("handler");
+    // oxlint-disable-next-line unicorn/prefer-structured-clone -- JSON is what the control API and the state file carry, apart from a clone.
+    expect(JSON.parse(JSON.stringify(account))).toStrictEqual(data);
+    expect(structuredClone(account)).toStrictEqual(data);
+    // However the sandbox hands it out, it's the same data, with a handler beside it.
+    expect(terrarium.account(account.name)).toStrictEqual(data);
+    expect(terrarium.accounts()).toContainEqual(data);
+    expect(
+      [
+        account,
+        terrarium.account(account.name),
+        ...terrarium.accounts()
+      ].filter((each) => typeof each?.handler !== "function")
+    ).toEqual([]);
+  });
+
+  // Anywhere the sandbox answers, not only a PDS: Bluesky's AppView, where an app resolves a handle.
+  it("reads with nobody signed in at any address the sandbox answers", async () => {
+    const account = on("cirrus");
+    const appview = new Client({
+      handler: terrarium.handler("https://public.api.bsky.app")
+    });
+
+    await expect(
+      ok(
+        appview.get("com.atproto.identity.resolveHandle", {
+          params: { handle: handleOf(account) }
+        })
+      )
+    ).resolves.toEqual({ did: account.did });
+  });
+
+  // A session made inline is never let go. It must hold nothing that keeps the test process running once its sandbox is disposed, as atcute's default caches once did for a minute, and nothing that fails then; and the sandbox, built as it's published, must load no atcute package until a session is asked for, since each is an optional peer.
+  it("leaves nothing open of sessions made inline, and loads atcute only for them", async () => {
+    const child = spawn(process.execPath, [
+      join(dir, "inline.mjs"),
+      pathToFileURL(built("index")).href
+    ]);
+    let stdout = "";
+    let stderr = "";
+    /** What the process said once it was done: its last line. Cirrus's `workerd` prints a line of its own on stdout after a write, about an RPC stub it wasn't handed to dispose of, which isn't the session's. */
+    const said = (): string | undefined => /^\{.*\}$/mu.exec(stdout)?.[0];
+    const printed = Promise.withResolvers<undefined>();
+    const ended = new Promise<number | null>((resolve) => {
+      child.on("close", resolve);
+    });
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+
+      if (said() !== undefined) {
+        printed.resolve(undefined);
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+
+    try {
+      await Promise.race([printed.promise, ended]);
+
+      // From when it has nothing left to do.
+      const exit = await Promise.race([
+        ended,
+        sleep(ENDS_WITHIN_MS, "still running" as const, { ref: false })
+      ]);
+
+      expect(stderr).toBe("");
+      expect(exit).toBe(0);
+    } finally {
+      child.kill();
+    }
+
+    const { before, after, ...wrote } = v.parse(
+      v.object({
+        password: v.number(),
+        oauth: v.number(),
+        before: v.array(v.string()),
+        after: v.array(v.string())
+      }),
+      JSON.parse(said() ?? stdout)
+    );
+
+    expect(wrote).toEqual({ password: 200, oauth: 200 });
+    expect(before.filter((name) => PEERS.includes(name))).toEqual([]);
+    expect(after.filter((name) => PEERS.includes(name)).toSorted()).toEqual(
+      PEERS
+    );
+  }, 60_000);
 
   describe("the sandbox's identity, as atcute resolves it", () => {
     // Resolving a DID checks the handle its document claims, both ways, as an OAuth client resolves the account it signs in.
