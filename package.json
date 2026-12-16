@@ -59,6 +59,10 @@
       "types": "./dist/vitest.d.mts",
       "default": "./dist/vitest.mjs"
     },
+    "./oauth": {
+      "types": "./dist/oauth.d.mts",
+      "default": "./dist/oauth.mjs"
+    },
     "./worker": {
       "types": "./dist/worker.d.mts",
       "default": "./dist/worker.mjs"
