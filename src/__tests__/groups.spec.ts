@@ -22,7 +22,7 @@ import {
 } from "@getcirrus/space-conformance";
 import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { provision } from "../config";
+import { provision, type GroupConfig } from "../config";
 import { serviceAuth } from "../groups";
 import { route, signIn, signInAsGroup } from "../playwright";
 import { startServer, type Server } from "../server";
@@ -59,6 +59,20 @@ const REFERENCE_BUILT = existsSync(
 const COMMAND = parse("TERRARIUM_GROUP_HOST") as string[] | undefined;
 const WORKER = parse("TERRARIUM_GROUP_WORKER") as GroupHostWorker | undefined;
 const CONSOLE = parse("TERRARIUM_GROUP_CONSOLE") as string[] | undefined;
+
+/** A config's group whose menu, a record naming the group, is called `name`. */
+const groupsWith = (name: string): Record<string, GroupConfig> => ({
+  venue: {
+    founder: "carol",
+    records: (group) => [
+      {
+        collection: "com.example.menu",
+        rkey: "self",
+        record: { name, venue: group.did }
+      }
+    ]
+  }
+});
 
 /** A kind of group host: how this suite starts it, where it's given, and how to give it where it isn't. */
 interface HostKind {
@@ -394,6 +408,37 @@ for (const host of KINDS) {
             }
           ]);
           expect(alice.did).toMatch(/^did:plc:/u);
+        });
+
+        // What an app publishes as a group, such as a business's menu, is in the group's public repo, which no space's group token reaches: a fixture is written there as the founder's app would write it, signed in as the group.
+        it("is seeded in its public repo as its founder's app writes it, replacing a record already there", async () => {
+          const [seeded] = await terrarium.seedGroup("club", [
+            {
+              collection: "com.example.menu",
+              rkey: "self",
+              record: { name: "Spring" }
+            }
+          ]);
+
+          expect(seeded?.uri).toBe(`at://${club.did}/com.example.menu/self`);
+          // Again, changed, as a config's records are written every time a sandbox starts.
+          await terrarium.seedGroup("club", [
+            {
+              collection: "com.example.menu",
+              rkey: "self",
+              record: { name: "Summer" }
+            }
+          ]);
+
+          const read = await terrarium.fetch(
+            new Request(
+              `${club.endpoint}/xrpc/com.atproto.repo.getRecord?repo=${club.did}&collection=com.example.menu&rkey=self`
+            )
+          );
+
+          await expect(read.json()).resolves.toMatchObject({
+            value: { name: "Summer" }
+          });
         });
 
         it("carries its public repo's commits on Jetstream, as a relay carries a group's", async () => {
@@ -1956,6 +2001,26 @@ for (const host of KINDS) {
           ).resolves.toMatchObject({
             groupHost: "https://groups.terrarium.test",
             groups: 1
+          });
+        }, 120_000);
+
+        // A demo business's menu is a config group's records: what the config says is what its public repo holds, each time the dev server starts.
+        it("writes a config group's records every time it starts, given the group, so they can name it", async () => {
+          const accounts = { carol: {} };
+
+          await provision(server.url, accounts, groupsWith("Spring"));
+          // Again, changed, as a restarted dev server does with an edited config.
+          await provision(server.url, accounts, groupsWith("Summer"));
+
+          const venue = server.terrarium.group("venue");
+          const read = await server.terrarium.fetch(
+            new Request(
+              `${venue?.endpoint ?? ""}/xrpc/com.atproto.repo.getRecord?repo=${venue?.did ?? ""}&collection=com.example.menu&rkey=self`
+            )
+          );
+
+          await expect(read.json()).resolves.toMatchObject({
+            value: { name: "Summer", venue: venue?.did }
           });
         }, 120_000);
       });

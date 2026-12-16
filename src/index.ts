@@ -48,11 +48,13 @@ export {
 } from "./terrarium";
 export type { GroupHostWorker } from "./engines/group-host-worker";
 export {
+  groupSession,
   membersSpace,
   serviceAuth,
   writeAsGroup,
   type GroupHostClient,
   type GroupRole,
+  type GroupSession,
   type JoinPolicy,
   type Person,
   type SpaceWrite

@@ -132,20 +132,21 @@ const call = async (
 const b64 = (bytes: Buffer | string): string =>
   Buffer.from(bytes).toString("base64url");
 
-/** A DPoP key, and the proofs it signs for requests to the host. */
-const prover = (
-  resource: string
-): ((htu: string, nonce?: string, token?: string) => string) => {
+/** A DPoP key, and the proofs it signs for POSTs to the host, each at `htu`, the URL as the host names it. */
+const prover = (): ((
+  htu: string,
+  nonce?: string,
+  token?: string
+) => string) => {
   const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const jwk = keys.publicKey.export({ format: "jwk" });
 
-  return (nsid, nonce, token) => {
+  return (htu, nonce, token) => {
     const header = { typ: "dpop+jwt", alg: "ES256", jwk };
     const claims = {
       jti: b64(randomBytes(12)),
       htm: "POST",
-      // As the host names itself.
-      htu: `${resource}/xrpc/${nsid}`,
+      htu,
       iat: Math.floor(Date.now() / 1000),
       ...(nonce !== undefined && { nonce }),
       ...(token !== undefined && {
@@ -192,7 +193,7 @@ export const writeAsGroup = async (
       )
     ).json()
   );
-  const proof = prover(resource);
+  const proof = prover();
   let nonce: string | undefined;
   /** A POST with a fresh proof, once more with the host's nonce if it asks for one. */
   const post = async (
@@ -209,7 +210,8 @@ export const writeAsGroup = async (
           headers: {
             "content-type": "application/json",
             authorization,
-            dpop: proof(nsid, nonce, token)
+            // As the host names itself.
+            dpop: proof(`${resource}/xrpc/${nsid}`, nonce, token)
           },
           body: JSON.stringify(body)
         })
@@ -271,6 +273,210 @@ export const writeAsGroup = async (
       applied
     );
   }
+};
+
+const serverSchema = v.object({
+  pushed_authorization_request_endpoint: v.string(),
+  token_endpoint: v.string(),
+  revocation_endpoint: v.string()
+});
+const pushedSchema = v.object({ request_uri: v.string() });
+const approvedSchema = v.object({ redirectUrl: v.string() });
+const accessSchema = v.object({ access_token: v.string() });
+
+/** A session as a group, from the host's OAuth: its methods, called with the session's token, as an app signed in as the group calls them. */
+export interface GroupSession extends AsyncDisposable {
+  /** POST `input` to the host's method `nsid`, as the group. */
+  call(nsid: string, input: unknown): Promise<Response>;
+  /** Sign the session out, as `await using` does at the end of its scope. */
+  end(): Promise<void>;
+}
+
+/** An OAuth request's body. */
+const form = (fields: Record<string, string>): string =>
+  new URLSearchParams(fields).toString();
+
+/** The atproto loopback client's redirect: never followed, since the host's approval answers the URL it would send a browser to. */
+const LOOPBACK_REDIRECT = "http://127.0.0.1/";
+
+/**
+ * Sign in as `group` over the host's OAuth, as an app does, with `person` approving it as they would at the host's console: by their own service auth, which is how the console knows them. The app is atproto's loopback client (`http://localhost`), which needs no metadata document anyone has to serve, asking for `scope`; it gets what `person`'s roles let them grant of it, and the host checks those roles again at every call. The way into the group's public repo, which no group token from `getGroupAuth` reaches: a space's token is for that space alone.
+ *
+ *     await using session = await groupSession(client, alice, club.did, "atproto repo:com.example.post");
+ *     await session.call("com.atproto.repo.createRecord", { repo: club.did, collection: "com.example.post", record });
+ */
+export const groupSession = async (
+  client: GroupHostClient,
+  person: Person,
+  group: string,
+  scope: string
+): Promise<GroupSession> => {
+  const read = async (path: string): Promise<unknown> =>
+    (await client.fetch(new Request(`${client.host}${path}`))).json();
+  const server = v.parse(
+    serverSchema,
+    await read("/.well-known/oauth-authorization-server")
+  );
+  const { resource } = v.parse(
+    resourceSchema,
+    await read("/.well-known/oauth-protected-resource")
+  );
+  const proof = prover();
+  let nonce: string | undefined;
+  /** A POST to `url` with a fresh proof, once more with the host's nonce if it asks for one: its authorization server as OAuth asks (a 400, `use_dpop_nonce`), its methods as a resource does (a 401 saying so). */
+  const post = async (
+    url: string,
+    body: string,
+    type: string,
+    token?: string
+  ): Promise<Response> => {
+    for (let tries = 0; ; tries++) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- a retry needs the nonce the first answer gave.
+      const response = await client.fetch(
+        new Request(url, {
+          method: "POST",
+          headers: {
+            "content-type": type,
+            dpop: proof(url, nonce, token),
+            ...(token !== undefined && { authorization: `DPoP ${token}` })
+          },
+          body
+        })
+      );
+      const given = response.headers.get("dpop-nonce");
+
+      nonce = given ?? nonce;
+
+      const asked =
+        (response.headers.get("www-authenticate") ?? "").includes(
+          "use_dpop_nonce"
+        ) ||
+        (response.status === 400 &&
+          // oxlint-disable-next-line eslint/no-await-in-loop -- read only to see whether to retry.
+          (await response.clone().text()).includes("use_dpop_nonce"));
+
+      if (tries > 0 || given === null || !asked) {
+        return response;
+      }
+    }
+  };
+  const FORM = "application/x-www-form-urlencoded";
+  const clientId = `http://localhost?${form({ redirect_uri: LOOPBACK_REDIRECT, scope })}`;
+  const verifier = b64(randomBytes(32));
+  const pushed = await post(
+    server.pushed_authorization_request_endpoint,
+    form({
+      client_id: clientId,
+      response_type: "code",
+      redirect_uri: LOOPBACK_REDIRECT,
+      scope,
+      state: b64(randomBytes(12)),
+      code_challenge: b64(createHash("sha256").update(verifier).digest()),
+      code_challenge_method: "S256",
+      login_hint: group
+    }),
+    FORM
+  );
+
+  if (!pushed.ok) {
+    throw await refused(
+      `The group host refused an app's request to sign in as ${group}`,
+      pushed
+    );
+  }
+
+  const approved = await call(
+    client,
+    person,
+    "org.atgrp.internal.approveAuthorization",
+    {
+      requestUri: v.parse(pushedSchema, await pushed.json()).request_uri,
+      group
+    }
+  );
+
+  if (!approved.ok) {
+    throw await refused(
+      `The group host refused ${person.handle}'s approval of an app signing in as ${group}`,
+      approved
+    );
+  }
+
+  const code = new URL(
+    v.parse(approvedSchema, await approved.json()).redirectUrl
+  ).searchParams.get("code");
+
+  if (code === null) {
+    throw new Error(
+      `The group host approved ${person.handle}'s sign-in as ${group} without a code.`
+    );
+  }
+
+  const tokens = await post(
+    server.token_endpoint,
+    form({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: LOOPBACK_REDIRECT,
+      client_id: clientId,
+      code_verifier: verifier
+    }),
+    FORM
+  );
+
+  if (!tokens.ok) {
+    throw await refused(`The group host gave no token for ${group}`, tokens);
+  }
+
+  const token = v.parse(accessSchema, await tokens.json()).access_token;
+  let ended: Promise<void> | undefined;
+  const end = async (): Promise<void> => {
+    ended ??= (async (): Promise<void> => {
+      // Done with: it's no longer among the group's sessions.
+      await post(
+        server.revocation_endpoint,
+        form({ token, client_id: clientId }),
+        FORM
+      );
+    })();
+
+    return ended;
+  };
+
+  return {
+    async call(nsid, input) {
+      // At the host, as the sandbox reaches it; proved for the URL as the host names itself.
+      const proved = `${resource}/xrpc/${nsid}`;
+
+      for (let tries = 0; ; tries++) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- a retry needs the nonce the first answer gave.
+        const response = await client.fetch(
+          new Request(`${client.host}/xrpc/${nsid}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `DPoP ${token}`,
+              dpop: proof(proved, nonce, token)
+            },
+            body: JSON.stringify(input)
+          })
+        );
+
+        nonce = response.headers.get("dpop-nonce") ?? nonce;
+
+        if (
+          tries > 0 ||
+          !(response.headers.get("www-authenticate") ?? "").includes(
+            "use_dpop_nonce"
+          )
+        ) {
+          return response;
+        }
+      }
+    },
+    end,
+    [Symbol.asyncDispose]: end
+  };
 };
 
 /** A group's members space, where its roles and memberships are. */
