@@ -66,8 +66,7 @@ describe.each<EngineName>(["cirrus", "reference"])(
       terrarium = await createTerrarium();
       alice = await terrarium.createAccount({ name: "alice", engine });
 
-      const sandboxFetch: typeof fetch = async (input, init) =>
-        terrarium.fetch(new Request(input, init));
+      const sandboxFetch: typeof fetch = terrarium.fetch;
       const identities = new KeypairIdentityProvider((role, didKey) => {
         const host = hostFor(role);
         const did = `did:web:${host}`;

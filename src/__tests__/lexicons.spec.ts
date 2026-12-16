@@ -138,8 +138,7 @@ describe("lexicons published in the sandbox", () => {
       const account = members[engine]!;
       const host = `rooms-${engine}.example.internal`;
       const origin = `https://${host}`;
-      const sandboxFetch: typeof fetch = async (input, init) =>
-        terrarium.fetch(new Request(input, init));
+      const sandboxFetch: typeof fetch = terrarium.fetch;
       const client = new OAuthClient({
         metadata: {
           client_id: `${origin}/client-metadata.json`,

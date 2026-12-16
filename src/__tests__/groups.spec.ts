@@ -1176,7 +1176,7 @@ for (const host of KINDS) {
           };
 
           const sandboxFetch: typeof fetch = async (input, init) =>
-            terrarium.fetch(new Request(input, init));
+            terrarium.fetch(input, init);
 
           /** The conformance suite's view of the server at `origin`, for its credential calls. */
           const at = (origin: string): CheckContext => ({

@@ -400,11 +400,11 @@ export interface Terrarium extends AsyncDisposable {
     host: string,
     handler: (request: Request) => Promise<Response>
   ): (() => void) & Disposable;
-  /** Any request to any service in the sandbox, routed by its host. Anything else is refused, never sent to the network. `from` names what sent it, in the event log. */
-  fetch(
-    request: Request,
-    options?: { readonly from?: string | undefined }
-  ): Promise<Response>;
+  /** Any request to any service in the sandbox, routed by its host. Anything else is refused, never sent to the network. It takes what `fetch` takes, so it can be handed as it is to a client that accepts a custom `fetch`, which calls it unbound. `from`, beside the request's options, names what sent it, in the event log. */
+  readonly fetch: (
+    input: string | URL | Request,
+    init?: RequestInit & { readonly from?: string | undefined }
+  ) => Promise<Response>;
   /** A WebSocket to Jetstream without a socket, for clients that take a `connect` function. */
   connect(url: string): SocketLike;
   accounts(): readonly Account[];
@@ -1653,11 +1653,18 @@ export const createTerrarium = async ({
         }
       });
     },
-    async fetch(request, options) {
+    async fetch(input, options) {
+      const { from, ...init } = options ?? {};
+      // A request with nothing to change is handed on as it is: making another of it would take its body.
+      const request =
+        input instanceof Request && Object.keys(init).length === 0
+          ? input
+          : new Request(input, init);
+
       // Still owned once it's disposed, so a request to it is told why it isn't answered, rather than sent to the network.
       alive(`answer ${request.method} ${request.url}`);
 
-      return route(request, options?.from);
+      return route(request, from);
     },
     connect,
     accounts: () => stored.map(publicView),
