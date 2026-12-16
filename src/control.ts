@@ -161,10 +161,10 @@ const jetstream = (
   return problem(`Jetstream has no ${String(action)}.`, 404);
 };
 
-/** One reference PDS to start, or several at once. */
+/** Several reference PDSes to start at once, or one. A list first, since a list is an object too, and every key of one is optional. */
 const newReferencePdsesSchema = v.union([
-  v.object({ name: v.optional(v.string()) }),
-  v.array(v.object({ name: v.optional(v.string()) }))
+  v.array(v.object({ name: v.optional(v.string()) })),
+  v.object({ name: v.optional(v.string()) })
 ]);
 
 /** The sandbox's reference PDSes, listed and started, each as `shown` gives it. */
