@@ -31,7 +31,7 @@ const loads = async (entry: string): Promise<string[]> => {
 const HEAVY = /\/node_modules\/(?:miniflare|node-forge|ws)\//u;
 
 describe("what importing a test helper loads", () => {
-  it.each(["playwright", "vitest", "msw", "oauth"])(
+  it.each(["playwright", "vitest", "msw", "oauth", "atcute"])(
     "/%s loads no Miniflare, node-forge or group host engine",
     async (entry) => {
       expect((await loads(entry)).filter((url) => HEAVY.test(url))).toEqual([]);
@@ -41,5 +41,14 @@ describe("what importing a test helper loads", () => {
   // Without this, a hook that saw nothing would pass the test above.
   it("sees them where they're needed: the sandbox loads Miniflare", async () => {
     expect((await loads("index")).some((url) => HEAVY.test(url))).toBe(true);
+  });
+
+  // Each atcute package is an optional peer: a test that uses passwordSession alone mustn't need the OAuth client installed, nor anything else it doesn't call.
+  it("/atcute loads no atcute package until a helper asks for its own", async () => {
+    expect(
+      (await loads("atcute")).filter((url) =>
+        url.includes("/node_modules/@atcute/")
+      )
+    ).toEqual([]);
   });
 });

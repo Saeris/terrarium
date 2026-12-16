@@ -33,6 +33,7 @@ export default defineConfig({
       "src/vite.ts",
       "src/vitest.ts",
       "src/oauth.ts",
+      "src/atcute.ts",
       // Loaded by a Worker, in workerd: nothing of Node's.
       "src/worker.ts",
       // Not imported: started as a process of its own by the reference PDS engine.
