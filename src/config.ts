@@ -7,6 +7,7 @@ import type { ServerOptions } from "./server";
 import type {
   Account,
   EngineName,
+  Group,
   LexiconDocument,
   NewGroup,
   SeedRecord
@@ -36,8 +37,17 @@ export interface AccountConfig {
   readonly lexicons?: readonly LexiconDocument[];
 }
 
-/** A group, as `createGroup` takes it, but for its name: its founder, join policy, roles and members. Used when the group is made. */
-export type GroupConfig = Omit<NewGroup, "name">;
+/** A group, as `createGroup` takes it, but for its name: its founder, join policy, roles and members, used when the group is made; and its records. */
+export interface GroupConfig extends Omit<NewGroup, "name"> {
+  /**
+   * Written to its public repo, as its founder's app writes them as the group, every time the sandbox starts, so the config is what's there: a record whose rkey is already there is replaced. Each needs an rkey, as an account's records do. A function is given the group, for records that name it.
+   */
+  readonly records?:
+    | readonly SeedRecord[]
+    | ((
+        group: Group
+      ) => readonly SeedRecord[] | Promise<readonly SeedRecord[]>);
+}
 
 export interface TerrariumConfig extends ServerOptions {
   /** Accounts by name, made if they aren't there yet. */
@@ -62,6 +72,14 @@ const accountSchema = v.object({
   endpoint: v.string(),
   local: v.exactOptional(v.string()),
   password: v.string()
+});
+
+const groupSchema = v.object({
+  name: v.string(),
+  did: v.string(),
+  handle: v.string(),
+  endpoint: v.string(),
+  founder: v.string()
 });
 
 const call = async (
@@ -122,6 +140,17 @@ const accountsOn = async (
   });
 };
 
+/** The records each needs an rkey for: written every time the sandbox starts, replacing the ones already there by rkey, so one without would be added again each time. */
+const keyed = (owner: string, seed: readonly SeedRecord[]): void => {
+  const unkeyed = seed.find(({ rkey }) => rkey === undefined);
+
+  if (unkeyed) {
+    throw new Error(
+      `${owner}'s ${unkeyed.collection} record has no rkey. The config's records are written every time the sandbox starts, replacing the ones already there by rkey, so one without would be added again each time.`
+    );
+  }
+};
+
 /** One of the config's accounts' records, written to its repo. */
 const writeRecords = async (
   url: string,
@@ -130,16 +159,42 @@ const writeRecords = async (
 ): Promise<void> => {
   const { name } = ready;
   const seed = typeof records === "function" ? await records(ready) : records;
-  const unkeyed = seed.find(({ rkey }) => rkey === undefined);
 
-  if (unkeyed) {
-    throw new Error(
-      `${name}'s ${unkeyed.collection} record has no rkey. The config's records are written every time the sandbox starts, replacing the ones already there by rkey, so one without would be added again each time.`
-    );
-  }
+  keyed(name, seed);
 
   if (seed.length > 0) {
     const seeded = await call(url, `/accounts/${name}/records`, seed);
+
+    if (!seeded.ok) {
+      throw new Error(
+        `Terrarium refused ${name}'s records: ${await seeded.text()}`
+      );
+    }
+  }
+};
+
+/** One of the config's groups' records, written to its public repo. */
+const writeGroupRecords = async (
+  url: string,
+  name: string,
+  records: NonNullable<GroupConfig["records"]>
+): Promise<void> => {
+  const group = async (): Promise<Group> => {
+    const found = await call(url, `/groups/${name}`);
+
+    if (!found.ok) {
+      throw new Error(`There's no group called ${name}: ${await found.text()}`);
+    }
+
+    return v.parse(groupSchema, await found.json());
+  };
+  const seed =
+    typeof records === "function" ? await records(await group()) : records;
+
+  keyed(name, seed);
+
+  if (seed.length > 0) {
+    const seeded = await call(url, `/groups/${name}/records`, seed);
 
     if (!seeded.ok) {
       throw new Error(
@@ -183,7 +238,7 @@ const makeGroups = async (
   const made = await call(
     url,
     "/groups",
-    missing.map(([name, group]) => ({ name, ...group }))
+    missing.map(([name, { records: _, ...group }]) => ({ name, ...group }))
   );
 
   if (!made.ok) {
@@ -216,6 +271,12 @@ export const provision = async (
 
   // Only once every account is there, since a group is made as its founder and joined by its members.
   await makeGroups(url, Object.entries(groups));
+  // Each into a repo of its own, so all at once.
+  await Promise.all(
+    Object.entries(groups).map(async ([name, { records = [] }]) =>
+      writeGroupRecords(url, name, records)
+    )
+  );
 
   return provisioned;
 };

@@ -36,6 +36,7 @@ import {
   invite as inviteToGroup,
   confirm,
   createGroup as createOnHost,
+  groupSession,
   requestJoin,
   type GroupHostClient,
   type GroupRole,
@@ -411,6 +412,8 @@ export interface Terrarium extends AsyncDisposable {
   createAccount(account: NewAccount): Promise<Account>;
   /** Write records to an account's repo, as the account. A record whose `rkey` is already there is replaced. */
   seed(name: string, records: readonly SeedRecord[]): Promise<Seeded[]>;
+  /** Write records to a group's public repo, as its founder's app writes them as the group: signed in over the host's OAuth for their collections, the founder approving it as they would at the host's console, so the host checks their roles as it checks any app's. A record whose `rkey` is already there is replaced. */
+  seedGroup(name: string, records: readonly SeedRecord[]): Promise<Seeded[]>;
   /**
    * Publish lexicons from an account, as the network finds them: each a `com.atproto.lexicon.schema` record in its repo, under the lexicon's NSID, and its domain's `_lexicon` TXT record naming the account's DID, over DNS-over-HTTPS and through a preloaded process's `node:dns`. What a PDS needs of a space type's lexicon to show its title when an app asks for it, and to grant its declared collections to a scope that names none. A lexicon already there is replaced.
    *
@@ -511,8 +514,8 @@ const listedSchema = v.object({
 
 /** Which of these collections' records the account already has, as `collection/rkey`, so a seed knows what it replaces. */
 const existingKeys = async (
-  engine: Engine,
-  account: StoredAccount,
+  engine: Pick<Engine, "fetch">,
+  account: Pick<StoredAccount, "endpoint" | "did">,
   collections: ReadonlySet<string>
 ): Promise<Set<string>> => {
   const keys = new Set<string>();
@@ -548,6 +551,29 @@ const existingKeys = async (
 
   return keys;
 };
+
+/** Records as `com.atproto.repo.applyWrites` takes them: each one whose rkey is already there replaced, so a fixture can be applied again, or changed and re-applied. */
+const seedWrites = (
+  records: readonly SeedRecord[],
+  existing: ReadonlySet<string>
+): Array<Record<string, unknown>> =>
+  records.map(({ collection, rkey, record }) => ({
+    $type:
+      rkey !== undefined && existing.has(`${collection}/${rkey}`)
+        ? "com.atproto.repo.applyWrites#update"
+        : "com.atproto.repo.applyWrites#create",
+    collection,
+    ...(rkey !== undefined && { rkey }),
+    value: { $type: collection, ...record }
+  }));
+
+/** The collections of `records` that name their rkeys: those a seed may replace records in. */
+const keyedCollections = (records: readonly SeedRecord[]): Set<string> =>
+  new Set(
+    records
+      .filter(({ rkey }) => rkey !== undefined)
+      .map(({ collection }) => collection)
+  );
 
 const readState = async (file: string): Promise<State> => {
   const text = await readFile(file, "utf8").catch(() => undefined);
@@ -1815,11 +1841,7 @@ export const createTerrarium = async ({
       const existing = await existingKeys(
         engine,
         account,
-        new Set(
-          records
-            .filter(({ rkey }) => rkey !== undefined)
-            .map(({ collection }) => collection)
-        )
+        keyedCollections(records)
       );
       const authorization = await engine.authorization(account);
       /** One batch of the seed, in one commit. */
@@ -1833,16 +1855,7 @@ export const createTerrarium = async ({
             },
             body: JSON.stringify({
               repo: account.did,
-              writes: batch.map(({ collection, rkey, record }) => ({
-                // A record that's already there is replaced, so a fixture can be applied again, or changed and re-applied.
-                $type:
-                  rkey !== undefined && existing.has(`${collection}/${rkey}`)
-                    ? "com.atproto.repo.applyWrites#update"
-                    : "com.atproto.repo.applyWrites#create",
-                collection,
-                ...(rkey !== undefined && { rkey }),
-                value: { $type: collection, ...record }
-              }))
+              writes: seedWrites(batch, existing)
             })
           })
         );
@@ -1859,6 +1872,54 @@ export const createTerrarium = async ({
       for (let at = 0; at < records.length; at += BATCH) {
         // oxlint-disable-next-line eslint/no-await-in-loop -- the batches go in order, each a commit on the one before, and stop at the first the PDS refuses.
         seeded.push(...(await write(records.slice(at, at + BATCH))));
+      }
+
+      return seeded;
+    },
+    async seedGroup(name, records) {
+      alive(`seed ${name}'s repo`);
+      needGroupHost();
+
+      const group = storedGroup(name);
+      const { client } = hostOfGroup(group);
+      const existing = await existingKeys(
+        client,
+        { endpoint: client.host, did: group.did },
+        keyedCollections(records)
+      );
+      const collections = [
+        ...new Set(records.map(({ collection }) => collection))
+      ];
+
+      if (collections.length === 0) {
+        return [];
+      }
+
+      // As the founder's app writes it as the group: signed in over the host's OAuth for these collections alone.
+      await using session = await groupSession(
+        client,
+        person(group.founder),
+        group.did,
+        ["atproto", ...collections.map((each) => `repo:${each}`)].join(" ")
+      );
+      const seeded: Seeded[] = [];
+
+      for (let at = 0; at < records.length; at += BATCH) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the batches go in order, each a commit on the one before, and stop at the first the host refuses.
+        const response = await session.call("com.atproto.repo.applyWrites", {
+          repo: group.did,
+          writes: seedWrites(records.slice(at, at + BATCH), existing)
+        });
+
+        if (!response.ok) {
+          throw new Error(
+            // oxlint-disable-next-line eslint/no-await-in-loop -- the refusal ends the loop.
+            `The group host refused ${group.handle}'s seed: ${await response.text()}`
+          );
+        }
+
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the batch just written.
+        seeded.push(...v.parse(appliedSchema, await response.json()).results);
       }
 
       return seeded;

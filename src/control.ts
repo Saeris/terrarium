@@ -22,6 +22,7 @@ import { together } from "./together";
  * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` or a list of them, made at once and listed in the order given, `GET /groups/:name`: groups on the sandbox's group hosts.
  * - `POST /groups/:name/join` `{ account }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, and the group's founder lets it in.
  * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
+ * - `POST /groups/:name/records` `[{ collection, rkey?, record }]`: write records to its public repo, as its founder's app writes them as the group.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
@@ -187,6 +188,16 @@ const groups = async (
 
   if (!group) {
     return problem(`There's no group called ${name}.`, 404);
+  }
+
+  if (request.method === "POST" && action === "records") {
+    return json(
+      await terrarium.seedGroup(
+        name,
+        v.parse(seedSchema, await request.json())
+      ),
+      201
+    );
   }
 
   if (
