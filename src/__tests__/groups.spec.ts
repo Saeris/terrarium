@@ -637,6 +637,40 @@ for (const host of KINDS) {
           ).toEqual(["member", "poster"]);
         });
 
+        // An invite-only group refuses anyone asking to join, and a host takes a membership only for someone who asked, so its members get in by the group inviting them and redeeming it. A business's staff group is made this way: nobody walks in.
+        it("makes an invite-only group with its members' roles, each let in by an invite", async () => {
+          const staff = await terrarium.createGroup({
+            name: "staff",
+            founder: "alice",
+            joinPolicy: "invite",
+            roles: [{ id: "bartender", canAssign: [] }],
+            members: { bob: ["bartender"], carol: [] }
+          });
+          // Read as the founder, for the same reason as above.
+          const listed = await asPerson<{
+            members: { actor: { did: string }; roles: { role: string }[] }[];
+          }>(alice, "org.atgrp.internal.listMembers", { group: staff.did });
+          const rolesOf = (account: Account): string[] | undefined =>
+            listed.members
+              .find(({ actor }) => actor.did === account.did)
+              ?.roles.map(({ role }) => role)
+              .toSorted();
+
+          expect(rolesOf(bob)).toEqual(["bartender", "member"]);
+          expect(rolesOf(carol)).toEqual(["member"]);
+          // Still closed to anyone else.
+          await terrarium.createAccount({ name: "outsider" });
+          await expect(
+            terrarium.joinGroup("staff", "outsider")
+          ).rejects.toThrow(/JoinClosed/u);
+          // Until the group invites them: an invite is the way in, whatever the policy.
+          const invited = await terrarium.invite("staff", "outsider");
+
+          await expect(
+            terrarium.joinGroup("staff", "outsider", invited)
+          ).resolves.toBe("admitted");
+        });
+
         // A membership is two records: the group's, and the member's own confirmation in their own repo, which only their app can write. An admin who admits someone writes the first alone, so an app under test that writes the second once someone's in has to find it missing.
         it("admits a member with the group's side of their membership alone, leaving their own side for their app to write", async () => {
           const circle = await terrarium.createGroup({
