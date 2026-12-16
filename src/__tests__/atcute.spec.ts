@@ -205,12 +205,29 @@ describe("atcute, acting as accounts in the sandbox", () => {
     }, 60_000);
 
     it("signs a password session out once, however often it's let go", async () => {
-      const session = await passwordSession(terrarium, on(engine));
+      const signOuts: string[] = [];
+      const session = await passwordSession(
+        {
+          fetch: async (input, init) => {
+            const request = new Request(input, init);
+
+            if (request.url.endsWith("/com.atproto.server.deleteSession")) {
+              signOuts.push(request.url);
+            }
+
+            return terrarium.fetch(request);
+          }
+        },
+        on(engine)
+      );
 
       await session[Symbol.asyncDispose]();
       await session[Symbol.asyncDispose]();
 
       expect(session.destroyed).toBe(true);
+      expect(signOuts).toEqual([
+        `${on(engine).endpoint}/xrpc/com.atproto.server.deleteSession`
+      ]);
     }, 60_000);
 
     it("signs in over OAuth with the scope asked for, and the PDS holds the session to it", async () => {
