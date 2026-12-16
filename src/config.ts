@@ -25,6 +25,8 @@ export interface AccountConfig {
   readonly password?: string;
   /** Its PDS: `"cirrus"` (the default) or `"reference"`, the reference PDS (`@atproto/pds`, which must be installed). Used when the account is made. */
   readonly engine?: EngineName;
+  /** Which reference PDS it's on, such as one of `referencePdses`: `reference` when left out. Naming one puts it on the reference engine. Used when the account is made. */
+  readonly pds?: string;
   /**
    * Written to its repo, as the account, every time the sandbox starts, so the config is what's there: a record whose rkey is already there is replaced. Each needs an rkey, since one without would be added again every time. A function is given the account, for records that name it, such as an at:// URI with its DID.
    */
@@ -52,6 +54,8 @@ export interface GroupConfig extends Omit<NewGroup, "name"> {
 export interface TerrariumConfig extends ServerOptions {
   /** Accounts by name, made if they aren't there yet. */
   readonly accounts?: Readonly<Record<string, AccountConfig>>;
+  /** Reference PDSes by name, started with no accounts on them if they aren't there yet, beside the accounts: one an app's sign-up flow can be pointed at, say. One an account names is started anyway. */
+  readonly referencePdses?: readonly string[];
   /** Groups by name, made on the sandbox's group host (`groupHost`) if they aren't there yet, once the accounts are. One that's already there is left as it is. */
   readonly groups?: Readonly<Record<string, GroupConfig>>;
   /** What the dev server's requests to addresses the sandbox doesn't own do: `"network"` (the default) or `"refuse"`. */
@@ -69,6 +73,7 @@ const accountSchema = v.object({
   did: v.string(),
   handle: v.string(),
   engine: v.optional(v.picklist(["cirrus", "reference"]), "cirrus"),
+  pds: v.exactOptional(v.string()),
   endpoint: v.string(),
   local: v.exactOptional(v.string()),
   password: v.string()
@@ -94,6 +99,28 @@ const call = async (
       body: JSON.stringify(body)
     })
   });
+
+/** The config's reference PDSes on the sandbox at `url`: started at once, in the config's order, which is the order the sandbox lists them in and gives them ports by. Those already there are left as they are. */
+const referencePdsesOn = async (
+  url: string,
+  names: readonly string[]
+): Promise<void> => {
+  if (names.length === 0) {
+    return;
+  }
+
+  const started = await call(
+    url,
+    "/reference-pdses",
+    names.map((name) => ({ name }))
+  );
+
+  if (!started.ok) {
+    throw new Error(
+      `Terrarium couldn't start the reference PDS${names.length > 1 ? "es" : ""} ${names.join(", ")}: ${await started.text()}`
+    );
+  }
+};
 
 /** The config's accounts, as the sandbox at `url` has them: each found, or made if it's missing. Those missing are made at once, asked for in the config's order, which is the order the sandbox lists them in and gives them ports by, as it would one after another. */
 const accountsOn = async (
@@ -248,13 +275,18 @@ const makeGroups = async (
   }
 };
 
-/** The config's accounts on the sandbox at `url`: each made if it's missing, then given its records and lexicons. Then its groups, each made if it's missing. */
+/** The config's reference PDSes on the sandbox at `url`, each started if it isn't, and its accounts, each made if it's missing, then given its records and lexicons. Then its groups, each made if it's missing. */
 export const provision = async (
   url: string,
   accounts: TerrariumConfig["accounts"] = {},
-  groups: TerrariumConfig["groups"] = {}
+  groups: TerrariumConfig["groups"] = {},
+  referencePdses: TerrariumConfig["referencePdses"] = []
 ): Promise<Account[]> => {
   const configs = Object.entries(accounts);
+
+  // Before the accounts, not beside them, so which takes which port doesn't depend on which request arrives first: a reference PDS is given the next of the PDS ports as it's first asked for, as a Cirrus account is. With a state directory, everything starts together when the sandbox starts again.
+  await referencePdsesOn(url, referencePdses);
+
   const provisioned = await accountsOn(url, configs);
 
   // Each into a repo of its own, so all at once.

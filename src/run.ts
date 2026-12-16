@@ -22,6 +22,7 @@ export const run = async ({
   unowned,
   accounts,
   groups,
+  referencePdses,
   register = new URL("./register.mjs", import.meta.url),
   ...options
 }: RunOptions): Promise<number> => {
@@ -31,7 +32,7 @@ export const run = async ({
     : await startServer(options);
   const control = started?.url ?? url;
 
-  await provision(control, accounts, groups);
+  await provision(control, accounts, groups, referencePdses);
 
   // stdout is the command's: what Terrarium says goes to stderr.
   console.error(

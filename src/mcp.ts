@@ -65,9 +65,18 @@ const accountSchema = v.object({
   did: v.string(),
   handle: v.string(),
   engine: v.string(),
+  pds: v.exactOptional(v.string()),
   endpoint: v.string(),
   local: v.exactOptional(v.string()),
   password: v.string()
+});
+
+const referencePdsSchema = v.object({
+  name: v.string(),
+  endpoint: v.string(),
+  did: v.string(),
+  handleDomain: v.string(),
+  local: v.exactOptional(v.string())
 });
 
 const groupSchema = v.object({
@@ -110,6 +119,7 @@ const accountLine = (
     account.endpoint,
     ...(account.local === undefined ? [] : [`local=${account.local}`]),
     account.engine,
+    ...(account.pds === undefined ? [] : [`pds=${account.pds}`]),
     ...(password ? [`password=${account.password}`] : [])
   ].join(" ");
 
@@ -262,7 +272,7 @@ const createMcpServer = (url: string): McpServer => {
     "status",
     {
       description:
-        "Whether a sandbox is running, and where: its PLC directory's and Jetstream's URLs and local ports, how many accounts it has, and its group host and how many groups, if it has one. Every other tool says so too when none is running.",
+        "Whether a sandbox is running, and where: its PLC directory's and Jetstream's URLs and local ports, how many accounts it has, its reference PDSes and where each is, if it has any, and its group host and how many groups, if it has one. Every other tool says so too when none is running.",
       annotations: READS
     },
     async () => said(await ask(url, "/health"))
@@ -272,7 +282,7 @@ const createMcpServer = (url: string): McpServer => {
     "accounts",
     {
       description:
-        'The sandbox\'s accounts, a line each: name (what the other tools take), handle, DID, PDS URL, its local port, and its PDS engine. Passwords are left out: pass { "passwords": true } only when you need one to sign in as an account.',
+        'The sandbox\'s accounts, a line each: name (what the other tools take), handle, DID, PDS URL, its local port, and its PDS engine, with which reference PDS (pds=) for one on the reference engine. Passwords are left out: pass { "passwords": true } only when you need one to sign in as an account.',
       inputSchema: input<{ readonly passwords?: boolean }>({
         passwords: {
           type: "boolean",
@@ -338,6 +348,7 @@ const createMcpServer = (url: string): McpServer => {
         readonly handle?: string;
         readonly password?: string;
         readonly engine?: "cirrus" | "reference";
+        readonly pds?: string;
       }>(
         {
           name: named('A short name, such as "alice".'),
@@ -349,7 +360,10 @@ const createMcpServer = (url: string): McpServer => {
             enum: ["cirrus", "reference"],
             description:
               'Its PDS: "cirrus" (the default), or "reference", Bluesky\'s reference PDS every account on it shares, if the project has @atproto/pds installed.'
-          }
+          },
+          pds: named(
+            'Which reference PDS it\'s on, started if it isn\'t running: "east" puts it at https://east.terrarium.test as <name>.east.test. "reference" when left out. Naming one puts it on the reference engine.'
+          )
         },
         ["name"]
       ),
@@ -362,6 +376,34 @@ const createMcpServer = (url: string): McpServer => {
           false
         )
       )
+  );
+
+  server.registerTool(
+    "start_reference_pds",
+    {
+      description:
+        "Start a reference PDS (Bluesky's, if the project has @atproto/pds installed) with no accounts on it yet, as a second hosting provider: \"east\" is at https://east.terrarium.test and vouches for handles under .east.test, so an app's sign-up flow can make accounts there. Answers with its name, URL, DID, handle domain and local port. One already running is left as it is.",
+      inputSchema: input<{ readonly name?: string }>({
+        name: named('A short name, such as "east". "reference" when left out.')
+      }),
+      annotations: { ...ACTS, idempotentHint: true }
+    },
+    async (body) => {
+      const pds = v.parse(
+        referencePdsSchema,
+        JSON.parse(await ask(url, "/reference-pdses", body))
+      );
+
+      return said(
+        [
+          pds.name,
+          pds.endpoint,
+          pds.did,
+          `handles=.${pds.handleDomain}`,
+          ...(pds.local === undefined ? [] : [`local=${pds.local}`])
+        ].join(" ")
+      );
+    }
   );
 
   server.registerTool(
