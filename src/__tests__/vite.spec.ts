@@ -1,7 +1,17 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  CompositeDidDocumentResolver,
+  LocalActorResolver,
+  PlcDidDocumentResolver,
+  WellKnownHandleResolver
+} from "@atcute/identity-resolver";
+import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
+import { chromium } from "playwright-core";
 import {
   createServer,
   type Plugin,
@@ -10,8 +20,9 @@ import {
 } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { loadConfig, provision, type TerrariumConfig } from "../config";
+import { signIn } from "../playwright";
 import { isRunning, startServer, type Server } from "../server";
-import type { Account } from "../terrarium";
+import type { Account, EngineName } from "../terrarium";
 import { terrarium } from "../vite";
 import { freePorts, sandboxPorts } from "./ports";
 import { PROCESS_HOOK_MS } from "./hooks";
@@ -72,6 +83,102 @@ const browse = async (
       .on("error", reject)
       .end();
   });
+
+const REFERENCE_BUILT = existsSync(
+  fileURLToPath(new URL("../../dist/reference-child.mjs", import.meta.url))
+);
+
+/** The page of the app below, which signs in from its own script. */
+const SCRIPTED_PAGE = `<!doctype html><html><head><title>Example</title></head><body><button onclick="fetch('/sign-in', { method: 'POST' }).then((answer) => answer.json()).then(({ url }) => { window.location.href = url; })">Sign in</button></body></html>`;
+
+/** Whichever `fetch` the process has when it's called: the plugin points it at the sandbox only once the dev server is made. */
+const networkFetch: typeof fetch = async (input, init) => fetch(input, init);
+
+/** An app at `host` whose page starts its sign-in from a script, as `@svelte-atproto/oauth`'s `oauthLogin` does: it posts to the app's server, which answers with the account's authorize URL rather than a redirect, and the page goes there itself. Its OAuth client runs in the dev server's own process, and reaches the sandbox at the network's addresses, as the app's server code does under the plugin. */
+const scriptedSignIn = (host: string, account: () => Account): Plugin => {
+  const origin = `https://${host}`;
+  const client = new OAuthClient({
+    metadata: {
+      client_id: `${origin}/client-metadata.json`,
+      client_name: "Example",
+      redirect_uris: [`${origin}/callback`],
+      scope: "atproto"
+    },
+    actorResolver: new LocalActorResolver({
+      handleResolver: new WellKnownHandleResolver({ fetch: networkFetch }),
+      didDocumentResolver: new CompositeDidDocumentResolver({
+        methods: { plc: new PlcDidDocumentResolver({ fetch: networkFetch }) }
+      })
+    }),
+    stores: { sessions: new MemoryStore(), states: new MemoryStore() },
+    fetch: networkFetch
+  });
+
+  return {
+    name: "a-scripted-sign-in",
+    configureServer({ middlewares }) {
+      middlewares.use((request, response, next) => {
+        const url = new URL(request.url ?? "/", origin);
+
+        const route = async (): Promise<void> => {
+          switch (`${request.method ?? "GET"} ${url.pathname}`) {
+            case "GET /": {
+              response
+                .writeHead(200, { "content-type": "text/html" })
+                .end(SCRIPTED_PAGE);
+
+              return;
+            }
+            case "GET /client-metadata.json": {
+              response
+                .writeHead(200, { "content-type": "application/json" })
+                .end(JSON.stringify(client.metadata));
+
+              return;
+            }
+            case "POST /sign-in": {
+              const { url: authorize } = await client.authorize({
+                target: {
+                  type: "account",
+                  identifier: account().handle as `${string}.${string}`
+                }
+              });
+
+              response
+                .writeHead(200, { "content-type": "application/json" })
+                .end(JSON.stringify({ url: authorize.href }));
+
+              return;
+            }
+            case "GET /callback": {
+              const { session } = await client.callback(url.searchParams);
+
+              response
+                .writeHead(200, { "content-type": "text/plain" })
+                .end(`Signed in as ${session.did}`);
+
+              return;
+            }
+            default: {
+              next();
+            }
+          }
+        };
+
+        // What went wrong in the app, said where the test will see it.
+        void (async (): Promise<void> => {
+          try {
+            await route();
+          } catch (error) {
+            response
+              .writeHead(500, { "content-type": "text/plain" })
+              .end(error instanceof Error ? error.message : String(error));
+          }
+        })();
+      });
+    }
+  };
+};
 
 /** A dev server, as `vite dev` makes one: outside Vitest, which this file runs in. Without a port of its own unless it's given `server` options. */
 const develop = async (
@@ -349,6 +456,71 @@ describe("the Vite plugin", () => {
         await server.close();
       }
     }, 60_000);
+
+    // Not every sign-in is a redirect. An app's page may ask its server for the account's authorize URL and go there itself, as `@svelte-atproto/oauth`'s `oauthLogin` does, and the reference PDS's page goes on to its own address the same way once it's given consent. A browser outside the sandbox can't open either address, so the door has the page go where it would have been redirected to instead, and the sign-in ends where it began, at the dev server's own address, on either PDS.
+    it.each<EngineName>(["cirrus", "reference"])(
+      "takes any browser through a sign-in that a page's script starts, on %s",
+      async (engine) => {
+        if (engine === "reference" && !REFERENCE_BUILT) {
+          throw new Error(
+            "dist/reference-child.mjs is missing: build with `vp pack` before testing the reference PDS."
+          );
+        }
+
+        const name = `${engine}-scripted`;
+        const account =
+          running.terrarium.account(name) ??
+          (await running.terrarium.createAccount({
+            name,
+            ...(engine === "reference" && { engine })
+          }));
+        const devPort = await freePorts();
+        const server = await develop(
+          root,
+          { port, app: "web.internal" },
+          { host: "127.0.0.1", port: devPort, strictPort: true },
+          [scriptedSignIn("web.internal", () => account)]
+        );
+        // An ordinary browser, on no proxy: the sandbox's addresses mean nothing to it.
+        const browser = await chromium.launch();
+
+        await server.listen();
+        await vi.waitFor(() => {
+          expect(running.apps.list()).toHaveLength(1);
+        });
+
+        try {
+          const local = `localhost:${String(devPort)}`;
+          const page = await browser.newPage();
+
+          await page.goto(`http://${local}/`);
+          await page.getByRole("button", { name: "Sign in" }).click();
+          // Her PDS's own page, at the name the dev server answers for it under.
+          await signIn(page, {
+            ...account,
+            endpoint: `http://${new URL(account.endpoint).hostname}.${local}`
+          });
+
+          expect(new URL(page.url()).host).toBe(local);
+          await expect(page.locator("body").innerText()).resolves.toBe(
+            `Signed in as ${account.did}`
+          );
+
+          // A browser on the sandbox's proxy asks for the app by its sandbox host, where those addresses are real: its page is the app's own, untouched.
+          await expect(
+            (
+              await running.terrarium.fetch(
+                new Request("https://web.internal/")
+              )
+            ).text()
+          ).resolves.toBe(SCRIPTED_PAGE);
+        } finally {
+          await browser.close();
+          await server.close();
+        }
+      },
+      120_000
+    );
 
     // A Worker's requests are made in workerd, which nothing the plugin does to the dev server's own process reaches. So the Worker's entry, as `@cloudflare/vite-plugin` writes it, is made to point the Worker's `fetch` at the sandbox before the Worker's own code runs.
     it("points a Worker under @cloudflare/vite-plugin at the sandbox, first thing in its entry", async () => {

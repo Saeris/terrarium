@@ -120,13 +120,14 @@ export const refuse = (url: string | URL): string => {
   return message;
 };
 
+/** The reserved TLDs whose hosts are the sandbox's, as `isSandboxHost` says. */
+export const SANDBOX_TLDS: readonly string[] = ["test", "internal"];
+
 /**
  * Hosts under the reserved `.test` and `.internal` TLDs are always Terrarium's: they can't exist on the public internet, so nothing aimed at the sandbox can leak. Apps mount under either; `.internal` is the one OAuth clients accept for themselves, since atproto's OAuth libraries treat `.test` as a local hostname.
  */
 export const isSandboxHost = (hostname: string): boolean =>
-  ["test", "internal"].some(
-    (tld) => hostname === tld || hostname.endsWith(`.${tld}`)
-  );
+  SANDBOX_TLDS.some((tld) => hostname === tld || hostname.endsWith(`.${tld}`));
 
 /**
  * Whether an address is the sandbox's, without asking a running sandbox: what an interceptor in another process decides by. A DNS-over-HTTPS lookup counts when the handle or lexicon authority it asks about is at a sandbox host.
