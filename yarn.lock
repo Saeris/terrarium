@@ -160,6 +160,22 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@atcute/firehose@npm:^2.0.0":
+  version: 2.0.0
+  resolution: "@atcute/firehose@npm:2.0.0"
+  dependencies:
+    "@atcute/cbor": "npm:^2.3.8"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@atcute/uint8array": "npm:^1.2.1"
+    "@mary-ext/event-iterator": "npm:^1.1.1"
+    "@mary-ext/simple-event-emitter": "npm:^1.1.0"
+    partysocket: "npm:^1.3.0"
+  peerDependencies:
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/b36a9fb0e7bb9dc25d6c1e39c3a6576491160fd3622c699926e483d83f7eaa651902192352460a9f35e63a5ca68fabe43ff0861066d2d1674d47b124bfcb06c0
+  languageName: node
+  linkType: hard
+
 "@atcute/identity-resolver@npm:^1.1.3, @atcute/identity-resolver@npm:^1.2.2":
   version: 1.2.3
   resolution: "@atcute/identity-resolver@npm:1.2.3"
@@ -209,6 +225,23 @@ __metadata:
   peerDependencies:
     "@atcute/lexicons": ^3.0.0
   checksum: 10/f9da59905ec20398fc75dd0550521460c072df37dcc3926e8f0c97e7f21153dac4ed8c575585feee8579487091f8a8caa1071043b5e568bcf3249e98963e97f8
+  languageName: node
+  linkType: hard
+
+"@atcute/jetstream@npm:^3.0.0":
+  version: 3.0.0
+  resolution: "@atcute/jetstream@npm:3.0.0"
+  dependencies:
+    "@atcute/atproto": "npm:^5.0.0"
+    "@atcute/firehose": "npm:^2.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+    "@mary-ext/event-iterator": "npm:^1.1.1"
+    "@mary-ext/simple-event-emitter": "npm:^1.1.0"
+    partysocket: "npm:^1.3.0"
+    valibot: "npm:^1.5.0"
+  peerDependencies:
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/d83e19752a189cb78ad1b3d03c771f4dd0c1a6d057cfb567c6063e645bb11999f1c6d65b4bd2b54cbc508530b048b7dde5b706ed969ea399d83124ad1028030b
   languageName: node
   linkType: hard
 
@@ -345,6 +378,20 @@ __metadata:
     "@atcute/oauth-keyset": "npm:^0.1.3"
     valibot: "npm:^1.5.0"
   checksum: 10/ca029b30625d5b43abee6158980e2b600e739d0660c44de50f6e26f9f3e5c1e44166cfa9fe5310b423343a3822a040dd97a7706c16059016ba3012394811c6f4
+  languageName: node
+  linkType: hard
+
+"@atcute/password-session@npm:^2.0.0":
+  version: 2.0.0
+  resolution: "@atcute/password-session@npm:2.0.0"
+  dependencies:
+    "@atcute/client": "npm:^6.0.0"
+    "@atcute/identity": "npm:^3.0.0"
+    "@atcute/lexicons": "npm:^3.0.0"
+  peerDependencies:
+    "@atcute/identity": ^3.0.0
+    "@atcute/lexicons": ^3.0.0
+  checksum: 10/d67505b370e3446d963161a885b8d93dde608786394bd7a5d4cc3a990ad767e8f9611db0f1a7628fb0e3a25eb5b8f2bc652bcb55b59d95a72fa8f0c650b4dde7
   languageName: node
   linkType: hard
 
@@ -2891,6 +2938,29 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@mary-ext/ds-queue@npm:^0.1.0":
+  version: 0.1.0
+  resolution: "@mary-ext/ds-queue@npm:0.1.0"
+  checksum: 10/e54062f7d2c5a07c41c62b6323863052c3dcde3d090b963d630e9df1a1833f8d1c9ec6d8d4c9800959a4f6c9a4b6757a743d43c2300dd03d9c7f63e5293ff1a4
+  languageName: node
+  linkType: hard
+
+"@mary-ext/event-iterator@npm:^1.1.1":
+  version: 1.1.1
+  resolution: "@mary-ext/event-iterator@npm:1.1.1"
+  dependencies:
+    "@mary-ext/ds-queue": "npm:^0.1.0"
+  checksum: 10/9d43f76570d7b09b67b971436941cd34322bb0be5044ddd788e4f6516dbcfddb8099bea288c57fa3b7c719ceaa081312fac7b63fa7d67c30d8eb39505f4b5e20
+  languageName: node
+  linkType: hard
+
+"@mary-ext/simple-event-emitter@npm:^1.1.0":
+  version: 1.1.0
+  resolution: "@mary-ext/simple-event-emitter@npm:1.1.0"
+  checksum: 10/53c573ee32ca4c0364b1ae6fb44a7c2d482d9d34896e0221045da3eb9147b5c4a78cdfbc7dc09a98f58498ef01cddfcbc016c31b378a7e1155f99cd209d5e9d7
+  languageName: node
+  linkType: hard
+
 "@modelcontextprotocol/client@npm:2.4.0":
   version: 2.4.0
   resolution: "@modelcontextprotocol/client@npm:2.4.0"
@@ -4008,6 +4078,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@saeris/terrarium@workspace:."
   dependencies:
+    "@atcute/atproto": "npm:^5.0.0"
     "@atcute/car": "npm:6.1.1"
     "@atcute/cbor": "npm:^2.3.8"
     "@atcute/cid": "npm:^2.5.0"
@@ -4016,8 +4087,10 @@ __metadata:
     "@atcute/did-plc": "npm:2.0.0"
     "@atcute/identity": "npm:^3.0.0"
     "@atcute/identity-resolver": "npm:^3.0.0"
+    "@atcute/jetstream": "npm:^3.0.0"
     "@atcute/lexicons": "npm:^3.0.0"
     "@atcute/oauth-node-client": "npm:^3.0.0"
+    "@atcute/password-session": "npm:^2.0.0"
     "@atcute/space-client": "npm:^0.1.0"
     "@atproto/pds": "npm:0.6.1"
     "@bomb.sh/router": "npm:0.8.0"
@@ -4046,6 +4119,9 @@ __metadata:
     wrangler: "npm:4.136.1"
     ws: "npm:^8.23.0"
   peerDependencies:
+    "@atcute/identity-resolver": ^3.0.0
+    "@atcute/oauth-node-client": ^3.0.0
+    "@atcute/password-session": ^2.0.0
     "@atproto/pds": ^0.6.1
     "@modelcontextprotocol/server": ^2.4.0
     msw: ^3.0.0
@@ -4057,6 +4133,12 @@ __metadata:
     better-sqlite3:
       built: true
   peerDependenciesMeta:
+    "@atcute/identity-resolver":
+      optional: true
+    "@atcute/oauth-node-client":
+      optional: true
+    "@atcute/password-session":
+      optional: true
     "@atproto/pds":
       optional: true
     "@modelcontextprotocol/server":
@@ -5525,6 +5607,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"event-target-polyfill@npm:^0.0.4":
+  version: 0.0.4
+  resolution: "event-target-polyfill@npm:0.0.4"
+  checksum: 10/465f7abfc7d4716365cae732f6940732b0c48315358b228df80d13c85d1b55f2ff8c02c6c98bd1d474fe9e21119d40ff4d907dffe8387ae89ee8a09608365bf9
+  languageName: node
+  linkType: hard
+
 "event-target-shim@npm:^5.0.0":
   version: 5.0.1
   resolution: "event-target-shim@npm:5.0.1"
@@ -6869,6 +6958,20 @@ __metadata:
   version: 1.3.3
   resolution: "parseurl@npm:1.3.3"
   checksum: 10/407cee8e0a3a4c5cd472559bca8b6a45b82c124e9a4703302326e9ab60fc1081442ada4e02628efef1eb16197ddc7f8822f5a91fd7d7c86b51f530aedb17dfa2
+  languageName: node
+  linkType: hard
+
+"partysocket@npm:^1.3.0":
+  version: 1.3.0
+  resolution: "partysocket@npm:1.3.0"
+  dependencies:
+    event-target-polyfill: "npm:^0.0.4"
+  peerDependencies:
+    react: ">=17"
+  peerDependenciesMeta:
+    react:
+      optional: true
+  checksum: 10/9e5566a87377b4337b2554d55c2a6586b5810bbf3db53de2196fc3f8132fe86253e2d3d16f90237f377f9ec24bde59b511798e80e3a5bfde12c2604d006684fe
   languageName: node
   linkType: hard
 

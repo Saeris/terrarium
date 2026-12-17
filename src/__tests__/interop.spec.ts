@@ -43,7 +43,7 @@ describe.each<[EngineName, EngineName]>([
   const tokens = new Map<string, string>();
 
   const sandboxFetch: typeof fetch = async (input, init) =>
-    terrarium.fetch(new Request(input, init));
+    terrarium.fetch(input, init);
 
   const call = async (
     account: Account,

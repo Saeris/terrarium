@@ -1176,7 +1176,7 @@ for (const host of KINDS) {
           };
 
           const sandboxFetch: typeof fetch = async (input, init) =>
-            terrarium.fetch(new Request(input, init));
+            terrarium.fetch(input, init);
 
           /** The conformance suite's view of the server at `origin`, for its credential calls. */
           const at = (origin: string): CheckContext => ({
@@ -1524,7 +1524,8 @@ for (const host of KINDS) {
             await terrarium.publishLexicons("lexicons", LEXICONS);
             [alice, bob, carol, dave, erin, frank, gina] = (await Promise.all(
               ["alice", "bob", "carol", "dave", "erin", "frank", "gina"].map(
-                async (name) => terrarium.createAccount({ name })
+                async (name): Promise<Account> =>
+                  terrarium.createAccount({ name })
               )
             )) as [
               Account,

@@ -65,8 +65,7 @@ describe("terrarium inside a Playwright browser", () => {
     sandbox: Terrarium = terrarium
   ): OAuthClient => {
     const origin = `https://${host}`;
-    const sandboxFetch: typeof fetch = async (input, init) =>
-      sandbox.fetch(new Request(input, init));
+    const sandboxFetch: typeof fetch = sandbox.fetch;
     const made = new OAuthClient({
       metadata: {
         client_id: `${origin}/client-metadata.json`,

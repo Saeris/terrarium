@@ -150,6 +150,75 @@ Its pages reach the sandbox through the proxy as [`terrarium browser`](#on-a-lan
 
 If the PDS won't let the account through, `signIn` throws with what the page says, such as `alice.test's PDS refused the sign-in: Invalid password` (or `Wrong identifier or password`, on the reference PDS), rather than leaving the test to time out. The app's OAuth client must be inside the sandbox, at a `.internal` host, so the PDS can fetch its client metadata: see [On Cloudflare Workers](#on-cloudflare-workers-with-miniflare) for an app on Workers, the [Vite plugin](#in-a-vite-dev-server)'s `app` for a dev server, or `terrarium.mount` for one in the test's own process.
 
+### In tests, with atcute
+
+An account is a client in a line, signed in or not:
+
+```ts
+import { Client } from "@atcute/client";
+
+const alice = await terrarium.createAccount({ name: "alice" });
+
+// Signed in with her password.
+const rpc = new Client({ handler: await alice.handler() });
+// An app signed in as her over OAuth, granted that scope.
+const app = new Client({
+  handler: await alice.handler({ scope: "atproto repo:com.example.note" })
+});
+// Nobody signed in, at her PDS.
+const anyone = new Client({ handler: terrarium.handler(alice) });
+// Nobody signed in, at any address the sandbox answers.
+const appview = new Client({
+  handler: terrarium.handler("https://public.api.bsky.app")
+});
+
+await rpc.post("com.atproto.repo.createRecord", {
+  input: { repo: alice.did, collection: "com.example.note", record }
+});
+```
+
+`alice.handler()` signs her in with her password, as a bot or a script signs in. Given a `scope`, it signs an app in as her over OAuth, asking for that scope. The app is atproto's loopback client, which has no metadata for the PDS to fetch, so nothing has to be put inside the sandbox, and its sign-in is approved without a browser, on either engine. The PDS grants what it would grant an app, and refuses the rest as it would on the network: a write to any other collection gets a 403, `InsufficientScope` on Cirrus and `ScopeMissingError` on the reference PDS. `terrarium.handler` is `terrarium.fetch` at an account's or a group's `endpoint`, or at an address, with nobody signed in.
+
+A session made inline is never signed out, and needn't be: it holds nothing open, and the test process ends once its sandbox is disposed. One held by `await using` is signed out at the end of its scope, once however often it's let go. The reference PDS revokes an OAuth session's tokens then; Cirrus names no revocation endpoint, so a token it gave lasts until it expires, as it does on the network.
+
+```ts
+await using app = await alice.handler({
+  scope: "atproto repo:com.example.note"
+});
+```
+
+`handler` is beside an account's data, not part of it: the account is still equal to its data, and serialised and cloned as that alone. The same sessions, as atcute's own `PasswordSession` and `OAuthSession`, come from `@saeris/terrarium/atcute`, for code under test that takes one, or for an account from a sandbox in another process: `alice.handler()` is `passwordSession(terrarium, alice)`, and `alice.handler({ scope })` is `oauthSession(terrarium, alice, { scope })`.
+
+```ts
+import { oauthSession, passwordSession } from "@saeris/terrarium/atcute";
+
+await using session = await passwordSession(terrarium, alice);
+await using app = await oauthSession(terrarium, alice, {
+  scope: "atproto repo:com.example.note"
+});
+```
+
+`actorResolver(terrarium)` is the sandbox's identity as atcute resolves it, for code that takes a resolver: a handle by its `/.well-known/atproto-did` and DNS over HTTPS, a real domain's included, and a DID from the PLC directory, or from its own host for a `did:web`. `terrarium.fetch` takes what `fetch` takes, so it's handed as it is to anything else that accepts one. Code that reads Jetstream with `@atcute/jetstream` needs nothing more: under the [Mock Service Worker handlers](#in-tests-with-mock-service-worker), `subscribeEvents` at Bluesky's address reads the sandbox's.
+
+Each helper loads its atcute package when it's first called, and they're optional peer dependencies: install `@atcute/password-session` for `passwordSession` and a handler without a scope, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession`, a handler with a scope, and `actorResolver`. `terrarium.handler` needs none.
+
+An app's own OAuth client, such as one whose session store a test reads afterwards, has its sign-in approved the same way, with `approve`:
+
+```ts
+import { approve } from "@saeris/terrarium/oauth";
+
+const { url } = await app.authorize({
+  target: { type: "account", identifier: alice.did }
+});
+const { session } = await app.callback(
+  (await approve(terrarium, alice, url)).searchParams
+);
+```
+
+`approve` does over HTTP what `signIn` does in a page: on Cirrus, its consent form with the account's password; on the reference PDS, the API its sign-in page calls. It ticks the "I understand" box Cirrus makes a person tick before a broad grant, such as `space:*?authority=*`, as `signIn` does; the reference PDS's box is its page's alone, and its API grants without it. It resolves to where the PDS sends the browser back: the app's callback with a code, or with the error the PDS sends back instead, as the reference PDS does for a request approved already. When the PDS shows a refusal on its page, such as a wrong password, it throws with what the page says. The reference PDS's API isn't public, so its errors name the step that failed, what the PDS answered and the version of `@atproto/pds` it runs, and `signIn` approves through the page itself. As for `signIn`, the app's client must be inside the sandbox for the PDS to fetch its metadata.
+
+In a process pointed at a sandbox elsewhere with [`@saeris/terrarium/register`](#in-another-node-process), an account as `GET /accounts/:name` gives it is its data alone, with no `handler`: pass that process's own `fetch` instead, `passwordSession({ fetch }, account)`. Both sessions work there on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
+
 ### In another Node process
 
 An app’s dev server, or any script, can use a running sandbox (`terrarium start`) without a line of it changing: preload the interceptor.
@@ -746,6 +815,8 @@ Every service the atmosphere has, what the sandbox runs for each, and where it d
 - **A page's own requests at the dev server's address**: the Vite plugin translates where a browser is sent, not what a page's script asks a PDS for, and not for a browser that doesn't take `.localhost` names to be this machine.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
+- **An OAuth session as a group through atcute**: `oauthSession` signs an app in as an account, and `approve` approves on an account's own PDS, not on a group host's console. Under Playwright, `signInAsGroup` approves there.
+- **Approving an OAuth sign-in on the reference PDS from another Node process**: `approve` and `oauthSession` work there on Cirrus alone, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, which the reference PDS's sign-in page refuses.
 - **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
 - **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).
 - **Other bindings for a group host that's a Worker**, such as KV, D1, queues, service bindings or static assets: it's given Durable Objects, R2 buckets, secrets, variables and the reference host's settings.
