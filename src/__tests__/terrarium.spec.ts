@@ -143,6 +143,28 @@ describe("the sandbox", () => {
     expect((await get("https://bsky.social/xrpc/_health")).status).toBe(502);
   });
 
+  it("is a fetch a client can be handed as it is: called unbound with a URL and options, its sender still in the log", async () => {
+    // As a client that takes a custom fetch keeps it and calls it, detached from the sandbox.
+    const { fetch } = terrarium;
+    const url = `${alice.endpoint}/xrpc/com.atproto.repo.describeRepo?repo=${alice.did}`;
+    const sentBy = async (from: string): Promise<number> =>
+      (await terrarium.events.list({ kinds: ["request"], limit: 200 })).filter(
+        (event) => event.from === from
+      ).length;
+
+    expect((await fetch(url)).status).toBe(200);
+    expect(
+      (await fetch(url, { method: "GET", from: "test:unbound" })).status
+    ).toBe(200);
+    // And the shape the interceptors already call it with: a request, and who sent it.
+    expect(
+      (await terrarium.fetch(new Request(url), { from: "test:request" })).status
+    ).toBe(200);
+
+    await expect(sentBy("test:unbound")).resolves.toBe(1);
+    await expect(sentBy("test:request")).resolves.toBe(1);
+  });
+
   it("won't make two accounts with one name", async () => {
     await expect(terrarium.createAccount({ name: "alice" })).rejects.toThrow(
       /already/u

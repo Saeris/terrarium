@@ -59,6 +59,14 @@
       "types": "./dist/vitest.d.mts",
       "default": "./dist/vitest.mjs"
     },
+    "./oauth": {
+      "types": "./dist/oauth.d.mts",
+      "default": "./dist/oauth.mjs"
+    },
+    "./atcute": {
+      "types": "./dist/atcute.d.mts",
+      "default": "./dist/atcute.mjs"
+    },
     "./worker": {
       "types": "./dist/worker.d.mts",
       "default": "./dist/worker.mjs"
@@ -75,11 +83,14 @@
     "publish": true
   },
   "devDependencies": {
+    "@atcute/atproto": "^5.0.0",
     "@atcute/client": "^6.0.0",
     "@atcute/identity": "^3.0.0",
     "@atcute/identity-resolver": "^3.0.0",
+    "@atcute/jetstream": "^3.0.0",
     "@atcute/lexicons": "^3.0.0",
     "@atcute/oauth-node-client": "^3.0.0",
+    "@atcute/password-session": "^2.0.0",
     "@atcute/space-client": "^0.1.0",
     "@atproto/pds": "0.6.1",
     "@did-plc/lib": "1.0.0",
@@ -129,6 +140,9 @@
   },
   "bin": "./dist/cli.mjs",
   "peerDependencies": {
+    "@atcute/identity-resolver": "^3.0.0",
+    "@atcute/oauth-node-client": "^3.0.0",
+    "@atcute/password-session": "^2.0.0",
     "@atproto/pds": "^0.6.1",
     "@modelcontextprotocol/server": "^2.4.0",
     "msw": "^3.0.0",
@@ -138,6 +152,15 @@
     "wrangler": "^4.130.0"
   },
   "peerDependenciesMeta": {
+    "@atcute/identity-resolver": {
+      "optional": true
+    },
+    "@atcute/oauth-node-client": {
+      "optional": true
+    },
+    "@atcute/password-session": {
+      "optional": true
+    },
     "@atproto/pds": {
       "optional": true
     },

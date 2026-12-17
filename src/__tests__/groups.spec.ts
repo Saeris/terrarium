@@ -1176,7 +1176,7 @@ for (const host of KINDS) {
           };
 
           const sandboxFetch: typeof fetch = async (input, init) =>
-            terrarium.fetch(new Request(input, init));
+            terrarium.fetch(input, init);
 
           /** The conformance suite's view of the server at `origin`, for its credential calls. */
           const at = (origin: string): CheckContext => ({
@@ -1524,7 +1524,8 @@ for (const host of KINDS) {
             await terrarium.publishLexicons("lexicons", LEXICONS);
             [alice, bob, carol, dave, erin, frank, gina] = (await Promise.all(
               ["alice", "bob", "carol", "dave", "erin", "frank", "gina"].map(
-                async (name) => terrarium.createAccount({ name })
+                async (name): Promise<Account> =>
+                  terrarium.createAccount({ name })
               )
             )) as [
               Account,
@@ -2002,6 +2003,34 @@ for (const host of KINDS) {
             groupHost: "https://groups.terrarium.test",
             groups: 1
           });
+        }, 120_000);
+
+        // The CLI and the MCP server invite and join through the control API, so an invite-only group can be joined from a shell or by an agent.
+        it("invites an account to an invite-only group and lets it join with the invite, over the control API", async () => {
+          await provision(
+            server.url,
+            { dave: {}, erin: {} },
+            { crew: { founder: "dave", joinPolicy: "invite" } }
+          );
+
+          const post = async (path: string, body: unknown): Promise<Response> =>
+            fetch(`${server.url}${path}`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body)
+            });
+
+          expect(
+            (await post("/groups/crew/join", { account: "erin" })).ok
+          ).toBe(false);
+
+          const { invite } = await json<{ invite: string }>(
+            await post("/groups/crew/invite", { account: "erin" })
+          );
+
+          await expect(
+            json(await post("/groups/crew/join", { account: "erin", invite }))
+          ).resolves.toEqual({ status: "admitted" });
         }, 120_000);
 
         // A demo business's menu is a config group's records: what the config says is what its public repo holds, each time the dev server starts.

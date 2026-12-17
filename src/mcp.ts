@@ -480,17 +480,21 @@ const createMcpServer = (url: string): McpServer => {
     "group_member",
     {
       description:
-        'One step of an account joining a group, as the apps involved would take it: "join", the account asks (let in at once if the group is open); "admit", the founder lets it in, or changes its roles; "confirm", the account writes its own side of the membership, as its app does once it\'s in.',
+        'One step of an account joining a group, as the apps involved would take it: "invite", the founder invites it (answers the invite\'s URI); "join", the account asks (let in at once if the group is open, or with an invite\'s URI under any policy); "admit", the founder lets it in, or changes its roles; "confirm", the account writes its own side of the membership, as its app does once it\'s in.',
       inputSchema: input<{
         readonly group: string;
         readonly account: string;
-        readonly step: "join" | "admit" | "confirm";
+        readonly step: "invite" | "join" | "admit" | "confirm";
         readonly roles?: readonly string[];
+        readonly invite?: string;
       }>(
         {
           group: named("The group's name."),
           account: named("The account's name."),
-          step: { enum: ["join", "admit", "confirm"] },
+          step: { enum: ["invite", "join", "admit", "confirm"] },
+          invite: named(
+            'For "join": the URI of an invite to redeem, as "invite" answered it.'
+          ),
           roles: {
             type: "array",
             items: { type: "string" },
@@ -504,6 +508,46 @@ const createMcpServer = (url: string): McpServer => {
     },
     async ({ group, step, ...body }) =>
       said(await ask(url, `/groups/${encodeURIComponent(group)}/${step}`, body))
+  );
+
+  server.registerTool(
+    "seed_group_records",
+    {
+      description:
+        "Write records to a group's public repo, as its founder's app writes them as the group, signed in over the group host's OAuth. $type defaults to the collection, and a record without an rkey gets a TID; one whose rkey is already there is replaced. Answers with each record's URI and CID.",
+      inputSchema: input<{
+        readonly group: string;
+        readonly records: ReadonlyArray<{
+          readonly collection: string;
+          readonly rkey?: string;
+          readonly record: Readonly<Record<string, unknown>>;
+        }>;
+      }>(
+        {
+          group: named("The group's name."),
+          records: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              properties: {
+                collection: named('Its NSID, such as "com.example.menu".'),
+                rkey: named("Its record key."),
+                record: { type: "object", description: "The record." }
+              },
+              required: ["collection", "record"],
+              additionalProperties: false
+            }
+          }
+        },
+        ["group", "records"]
+      ),
+      annotations: { ...ACTS, destructiveHint: true }
+    },
+    async ({ group, records }) =>
+      said(
+        await ask(url, `/groups/${encodeURIComponent(group)}/records`, records)
+      )
   );
 
   server.registerTool(

@@ -254,6 +254,30 @@ export interface Account {
   readonly password: string;
 }
 
+/** What an app asks for when it signs in as an account over OAuth. */
+export interface OAuthSessionOptions {
+  /** What the app asks for, as atcute's client metadata takes it: `atproto repo:com.example.note`, or a list such as atcute's `scope` helpers make. */
+  readonly scope: string | readonly string[];
+}
+
+/** A session as atcute's `new Client({ handler })` takes one, which the end of an `await using` scope signs out: atcute's own `PasswordSession` or `OAuthSession`, typed by what it does, so the sandbox's types need no atcute package installed. */
+export interface AccountSession extends AsyncDisposable {
+  handle(pathname: string, init: RequestInit): Promise<Response>;
+}
+
+/**
+ * An account as a sandbox in this process hands it out: its data, and `handler`. `handler` isn't one of its enumerable properties, so the account is still equal to its data, and copied and serialised as that alone: in JSON, by a structured clone, through Vitest's `provide`. An account from a sandbox in another process, read from its control API, is that data, with no `handler`: `passwordSession({ fetch }, account)` from `@saeris/terrarium/atcute` signs it in there.
+ */
+export interface InProcessAccount extends Account {
+  /**
+   * Signed in as the account, for `new Client({ handler })`: with its password, as `passwordSession` from `@saeris/terrarium/atcute` does, or, given a `scope`, as an app over OAuth that the account's PDS granted that scope, as `oauthSession` does. Loads the atcute package it needs when it's called. A session made inline and never let go holds nothing open; the end of an `await using` scope signs it out.
+   *
+   *     const rpc = new Client({ handler: await alice.handler() });
+   *     const app = new Client({ handler: await alice.handler({ scope: "atproto repo:com.example.note" }) });
+   */
+  handler(options?: OAuthSessionOptions): Promise<AccountSession>;
+}
+
 export interface TerrariumOptions {
   /** Where to keep accounts, the PLC log and each PDS's data. In memory when left out. */
   readonly dir?: string;
@@ -421,20 +445,28 @@ export interface Terrarium extends AsyncDisposable {
     host: string,
     handler: (request: Request) => Promise<Response>
   ): (() => void) & Disposable;
-  /** Any request to any service in the sandbox, routed by its host. Anything else is refused, never sent to the network. `from` names what sent it, in the event log. */
-  fetch(
-    request: Request,
-    options?: { readonly from?: string | undefined }
-  ): Promise<Response>;
+  /** Any request to any service in the sandbox, routed by its host. Anything else is refused, never sent to the network. It takes what `fetch` takes, so it can be handed as it is to a client that accepts a custom `fetch`, which calls it unbound. `from`, beside the request's options, names what sent it, in the event log. */
+  readonly fetch: (
+    input: string | URL | Request,
+    init?: RequestInit & { readonly from?: string | undefined }
+  ) => Promise<Response>;
+  /**
+   * Nobody signed in, for `new Client({ handler })`: `fetch` at the service `at` names, an account's or a group's `endpoint`, or any address the sandbox answers, such as `https://public.api.bsky.app`. Needs no atcute package.
+   *
+   *     const anyone = new Client({ handler: terrarium.handler(alice) });
+   */
+  handler(
+    at: { readonly endpoint: string } | string
+  ): (pathname: string, init?: RequestInit) => Promise<Response>;
   /** A WebSocket to Jetstream without a socket, for clients that take a `connect` function. */
   connect(url: string): SocketLike;
   /** The sandbox's reference PDSes, in the order they were first started, whether or not any account is on them. */
   referencePdses(): readonly ReferencePds[];
   /** Start a reference PDS, `reference` unless it's given another name, with no accounts on it yet, as an app's sign-up flow finds a hosting provider's: or answer the one running. Its name is lowercase letters, digits and dashes, and not an account's or a group host's, since its host and handle domain are made from it as theirs are. With a state directory, it starts again with the sandbox. */
   startReferencePds(name?: string): Promise<ReferencePds>;
-  accounts(): readonly Account[];
-  account(name: string): Account | undefined;
-  createAccount(account: NewAccount): Promise<Account>;
+  accounts(): readonly InProcessAccount[];
+  account(name: string): InProcessAccount | undefined;
+  createAccount(account: NewAccount): Promise<InProcessAccount>;
   /** Write records to an account's repo, as the account. A record whose `rkey` is already there is replaced. */
   seed(name: string, records: readonly SeedRecord[]): Promise<Seeded[]>;
   /** Write records to a group's public repo, as its founder's app writes them as the group: signed in over the host's OAuth for their collections, the founder approving it as they would at the host's console, so the host checks their roles as it checks any app's. A record whose `rkey` is already there is replaced. */
@@ -838,7 +870,7 @@ export const createTerrarium = async ({
   const pdsOf = (account: StoredAccount): string =>
     new URL(account.endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length);
 
-  const publicView = (account: StoredAccount): Account => {
+  const dataOf = (account: StoredAccount): Account => {
     const alias = localOf(account);
 
     return {
@@ -851,6 +883,27 @@ export const createTerrarium = async ({
       ...(alias !== undefined && { local: alias }),
       password: account.password
     };
+  };
+
+  /** An account as callers in this process see it: its data, and `handler`, which isn't enumerable, so the account is still equal to its data, and copied and serialised as that alone. */
+  const publicView = (account: StoredAccount): InProcessAccount => {
+    const data = dataOf(account);
+    const view: InProcessAccount = {
+      ...data,
+      async handler(options) {
+        const { oauthSession, passwordSession } = await import("./atcute");
+        // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks.
+        const sandbox = terrarium;
+
+        return options === undefined
+          ? passwordSession(sandbox, data)
+          : oauthSession(sandbox, data, options);
+      }
+    };
+
+    Object.defineProperty(view, "handler", { enumerable: false });
+
+    return view;
   };
 
   /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
@@ -1857,11 +1910,24 @@ export const createTerrarium = async ({
         }
       });
     },
-    async fetch(request, options) {
+    async fetch(input, options) {
+      const { from, ...init } = options ?? {};
+      // A request with nothing to change is handed on as it is: making another of it would take its body.
+      const request =
+        input instanceof Request && Object.keys(init).length === 0
+          ? input
+          : new Request(input, init);
+
       // Still owned once it's disposed, so a request to it is told why it isn't answered, rather than sent to the network.
       alive(`answer ${request.method} ${request.url}`);
 
-      return route(request, options?.from);
+      return route(request, from);
+    },
+    handler(at) {
+      const service = new URL(typeof at === "string" ? at : at.endpoint);
+
+      return async (pathname, init) =>
+        terrarium.fetch(new URL(pathname, service), init);
     },
     connect,
     accounts: () => stored.map(publicView),

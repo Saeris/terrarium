@@ -43,6 +43,7 @@ const ACTING_TOOLS = [
   "seed_records",
   "create_group",
   "group_member",
+  "seed_group_records",
   "jetstream"
 ];
 
@@ -350,6 +351,10 @@ describe("terrarium mcp without a sandbox", () => {
       },
       create_group: { name: "x", founder: "x" },
       group_member: { group: "x", account: "x", step: "join" },
+      seed_group_records: {
+        group: "x",
+        records: [{ collection: "x", record: {} }]
+      },
       jetstream: { action: "pause" }
     };
 

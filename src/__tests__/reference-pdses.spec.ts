@@ -21,7 +21,13 @@ import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { freePort } from "../free-port";
 import { keyFrom, newKey } from "../keys";
-import { createTerrarium, type Account, type Terrarium } from "../terrarium";
+import {
+  createTerrarium,
+  type Account,
+  type AccountSession,
+  type InProcessAccount,
+  type Terrarium
+} from "../terrarium";
 import { PROCESS_HOOK_MS } from "./hooks";
 import { sandboxPorts } from "./ports";
 
@@ -112,8 +118,8 @@ const plcData = async (
 describe("two reference PDSes in one sandbox", () => {
   let processes: ReturnType<typeof referenceProcesses>;
   let terrarium: Terrarium;
-  let bob: Account;
-  let eve: Account;
+  let bob: InProcessAccount;
+  let eve: InProcessAccount;
 
   beforeAll(async () => {
     if (!BUILT) {
@@ -183,6 +189,54 @@ describe("two reference PDSes in one sandbox", () => {
     expect(v.parse(errorSchema, bobsAtEast).error).toBe("RepoNotFound");
     expect(v.parse(errorSchema, evesAtReference).error).toBe("RepoNotFound");
   });
+
+  // A test's guest on another server gets a client in the same line as anyone else, so its password sign-in, its OAuth approval and a read with nobody signed in must each go to its own PDS: sent to the default one, which has no such account, none of them would work.
+  it("signs an account on a named PDS in through its handler, by password and over OAuth, at its own server", async () => {
+    const collection = "com.example.note";
+    const write = async (
+      session: AccountSession,
+      text: string
+    ): Promise<number> => {
+      const { status } = await session.handle(
+        "/xrpc/com.atproto.repo.createRecord",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            repo: eve.did,
+            collection,
+            record: { $type: collection, text }
+          })
+        }
+      );
+
+      return status;
+    };
+
+    await using app = await eve.handler({
+      scope: `atproto repo:${collection}`
+    });
+
+    await expect(write(await eve.handler(), "by password")).resolves.toBe(200);
+    await expect(write(app, "by an app")).resolves.toBe(200);
+
+    const listed: unknown = await (
+      await terrarium.handler(eve)(
+        `/xrpc/com.atproto.repo.listRecords?repo=${eve.did}&collection=${collection}`
+      )
+    ).json();
+
+    expect(listed).toMatchObject({
+      records: expect.arrayContaining([
+        expect.objectContaining({
+          value: { $type: collection, text: "by password" }
+        }),
+        expect.objectContaining({
+          value: { $type: collection, text: "by an app" }
+        })
+      ])
+    });
+  }, 60_000);
 
   // An app reads `availableUserDomains` to offer a sign-up its handles, and service auth names the PDS by its DID: two operators' servers differ in both.
   it("describes each as a server of its own, offering only its own handle domain", async () => {

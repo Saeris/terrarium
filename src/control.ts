@@ -21,7 +21,8 @@ import { together } from "./together";
  * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
  * - `GET /reference-pdses`, `POST /reference-pdses` `{ name? }` or a list of them, started at once, `GET /reference-pdses/:name`: the sandbox's reference PDSes, and one started with no accounts on it yet, `reference` unless it's given another name.
  * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` or a list of them, made at once and listed in the order given, `GET /groups/:name`: groups on the sandbox's group hosts.
- * - `POST /groups/:name/join` `{ account }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, and the group's founder lets it in.
+ * - `POST /groups/:name/join` `{ account, invite? }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, with an invite's URI to redeem or without, and the group's founder lets it in.
+ * - `POST /groups/:name/invite` `{ account }`: the group's founder invites an account, `{ invite }` the URI its join redeems.
  * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
  * - `POST /groups/:name/records` `[{ collection, rkey?, record }]`: write records to its public repo, as its founder's app writes them as the group.
  * - `GET /jetstream`: whether it's paused, and which accounts it ignores.
@@ -100,7 +101,8 @@ const newGroupsSchema = v.union([newGroupSchema, v.array(newGroupSchema)]);
 
 const memberSchema = v.object({
   account: v.string(),
-  roles: v.optional(v.array(v.string()))
+  roles: v.optional(v.array(v.string())),
+  invite: v.optional(v.string())
 });
 
 /** Lexicon documents, whose ids the sandbox checks when it publishes them. */
@@ -244,12 +246,24 @@ const groups = async (
 
   if (
     request.method === "POST" &&
-    (action === "join" || action === "admit" || action === "confirm")
+    (action === "invite" ||
+      action === "join" ||
+      action === "admit" ||
+      action === "confirm")
   ) {
-    const { account, roles } = v.parse(memberSchema, await request.json());
+    const { account, roles, invite } = v.parse(
+      memberSchema,
+      await request.json()
+    );
+
+    if (action === "invite") {
+      return json({ invite: await terrarium.invite(name, account) }, 201);
+    }
 
     if (action === "join") {
-      return json({ status: await terrarium.joinGroup(name, account) });
+      return json({
+        status: await terrarium.joinGroup(name, account, invite)
+      });
     }
 
     if (action === "confirm") {

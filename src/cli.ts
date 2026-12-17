@@ -230,12 +230,35 @@ const app = command(
       url
     ),
     command(
-      name("join"),
+      name("invite"),
       description(
-        "Ask to join a group as an account, as its app would: admitted at once if it's open, or waiting"
+        "Invite an account to a group, as its founder's app would: an invite in the account's inbox, whose URI join --invite redeems"
       ),
       argument(name("group"), schema(v.string())),
       argument(name("account"), schema(v.string())),
+      url
+    ),
+    command(
+      name("join"),
+      description(
+        "Ask to join a group as an account, as its app would: admitted at once if it's open or with an invite, or waiting"
+      ),
+      argument(name("group"), schema(v.string())),
+      argument(name("account"), schema(v.string())),
+      option(
+        name("invite"),
+        description("The URI of an invite to redeem, as invite printed it"),
+        schema(v.optional(v.string()))
+      ),
+      url
+    ),
+    command(
+      name("seed"),
+      description(
+        "Write records to a group's public repo, as its founder's app writes them as the group, from a JSON file or \"-\" for stdin: [{ collection, rkey?, record }]"
+      ),
+      argument(name("group"), schema(v.string())),
+      argument(name("file"), schema(v.string())),
       url
     ),
     command(
@@ -640,15 +663,36 @@ if (!result.ok) {
       });
       break;
     }
-    case "/groups/join":
+    case "/groups/invite":
     case "/groups/confirm": {
       const { url: base, group, account } = result.model;
 
-      const action = result.route === "/groups/join" ? "join" : "confirm";
+      const action = result.route === "/groups/invite" ? "invite" : "confirm";
 
       await call(base, `/groups/${group}/${action}`, {
         method: "POST",
         body: JSON.stringify({ account })
+      });
+      break;
+    }
+    case "/groups/join": {
+      const { url: base, group, account, invite } = result.model;
+
+      await call(base, `/groups/${group}/join`, {
+        method: "POST",
+        body: JSON.stringify({ account, invite })
+      });
+      break;
+    }
+    case "/groups/seed": {
+      const { url: base, group, file } = result.model;
+
+      await call(base, `/groups/${group}/records`, {
+        method: "POST",
+        body:
+          file === "-"
+            ? await text(process.stdin)
+            : await readFile(file, "utf8")
       });
       break;
     }
