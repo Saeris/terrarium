@@ -148,7 +148,8 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       const accounts = await provision(
         sandbox.url,
         options.accounts,
-        options.groups
+        options.groups,
+        options.referencePdses
       );
 
       server.config.logger.info(

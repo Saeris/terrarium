@@ -42,6 +42,7 @@ export {
   type NewGroup,
   type LexiconDocument,
   type NewAccount,
+  type ReferencePds,
   type Seeded,
   type SeedRecord,
   type SocketLike,

@@ -80,7 +80,11 @@ vi.mock(import("../engines/reference"), async (original) => {
     ...real,
     startReference: async (
       ...options: Parameters<typeof real.startReference>
-    ) => through("pds:reference", async () => real.startReference(...options))
+    ) =>
+      through(
+        `pds:${options[0].names?.host.split(".")[0] ?? "reference"}`,
+        async () => real.startReference(...options)
+      )
   };
 });
 
@@ -322,6 +326,95 @@ describe("a sandbox whose PDSes start together", () => {
       await expect(profile.json()).resolves.toMatchObject({
         value: PROFILE.record
       });
+    },
+    REFERENCE_MS
+  );
+});
+
+describe("a sandbox with several reference PDSes", () => {
+  let dir: string;
+  let ports: SandboxPorts;
+  let server: Server | undefined;
+
+  const local = (offset: number): string =>
+    `http://127.0.0.1:${String(ports.ports.pds + offset)}`;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "terrarium-start-references-"));
+    ports = await sandboxPorts();
+  });
+
+  afterAll(async () => {
+    openGates();
+    await server?.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  }, PROCESS_HOOK_MS);
+
+  // Each reference PDS is a Node process loading thousands of modules, seconds each: a config's two starting one after the other would double what a dev server waits. And as with accounts, each takes the port the config's order gives it, whichever is ready first, before the accounts after them.
+  it(
+    "starts a config's reference PDSes at once, each on the port its place in the config gives it, before its accounts",
+    async () => {
+      server = await startServer({ dir, ...ports });
+
+      const { seq } = server.terrarium.events.mark("made");
+
+      hold("pds:east", "pds:west");
+
+      const provisioning = provision(
+        server.url,
+        { alice: {}, eve: { pds: "east" } },
+        {},
+        ["east", "west"]
+      );
+
+      await allBegan();
+      await release(["pds:west", "pds:east"]);
+      await provisioning;
+
+      await expect(readyOrder(server.terrarium, seq)).resolves.toEqual(
+        expect.arrayContaining(["pds:west", "pds:east"])
+      );
+      expect(
+        server.terrarium
+          .referencePdses()
+          .map(({ name, local: at }) => [name, at])
+      ).toEqual([
+        ["east", local(0)],
+        ["west", local(1)]
+      ]);
+      expect(
+        server.terrarium.accounts().map(({ name, local: at }) => [name, at])
+      ).toEqual([
+        ["alice", local(2)],
+        ["eve", local(0)]
+      ]);
+      await expectEachOnItsOwn(server.terrarium, server.terrarium.accounts());
+    },
+    REFERENCE_MS
+  );
+
+  // Started again, every reference PDS starts with the rest, an empty one too, none waiting for another to be ready.
+  it(
+    "starts every reference PDS beside the accounts when it starts again from its directory",
+    async () => {
+      const before = {
+        pdses: server?.terrarium.referencePdses(),
+        accounts: server?.terrarium.accounts()
+      };
+
+      await server?.close();
+      server = undefined;
+      hold("pds:east", "pds:west", "pds:alice");
+
+      const starting = startServer({ dir, ...ports });
+
+      await allBegan();
+      await release(["pds:alice", "pds:west", "pds:east"]);
+      server = await starting;
+
+      expect(server.terrarium.referencePdses()).toEqual(before.pdses);
+      expect(server.terrarium.accounts()).toEqual(before.accounts);
+      await expectEachOnItsOwn(server.terrarium, server.terrarium.accounts());
     },
     REFERENCE_MS
   );

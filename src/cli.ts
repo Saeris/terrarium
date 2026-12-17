@@ -160,6 +160,28 @@ const app = command(
         ),
         schema(v.optional(v.picklist(["cirrus", "reference"])))
       ),
+      option(
+        name("pds"),
+        description(
+          "Which reference PDS it's on (default reference), started if it isn't running: east puts it at https://east.terrarium.test as <name>.east.test. Implies --engine reference"
+        ),
+        schema(v.optional(v.string()))
+      ),
+      url
+    )
+  ),
+  command(
+    name("reference-pdses"),
+    description(
+      "List the reference PDSes: each one's name, URL, DID, handle domain and local port"
+    ),
+    url,
+    command(
+      name("start"),
+      description(
+        "Start a reference PDS with no accounts on it yet, such as one an app's sign-up flow is pointed at: <name> is at https://<name>.terrarium.test, its accounts' handles under <name>.test (install @atproto/pds to use it)"
+      ),
+      argument(name("name"), schema(v.optional(v.string()))),
       url
     )
   ),
@@ -460,6 +482,7 @@ const start = async (flags: Flags): Promise<void> => {
   const {
     accounts: wanted,
     groups,
+    referencePdses,
     unowned: _,
     ...options
   } = await configure(flags);
@@ -476,7 +499,7 @@ const start = async (flags: Flags): Promise<void> => {
   const server = await startServer(options);
 
   try {
-    await provision(server.url, wanted, groups);
+    await provision(server.url, wanted, groups, referencePdses);
   } catch (error) {
     await server.close();
     throw error;
@@ -576,6 +599,19 @@ if (!result.ok) {
       await call(base, "/accounts", {
         method: "POST",
         body: JSON.stringify(account)
+      });
+      break;
+    }
+    case "/reference-pdses": {
+      await call(result.model.url, "/reference-pdses");
+      break;
+    }
+    case "/reference-pdses/start": {
+      const { url: base, name: pds } = result.model;
+
+      await call(base, "/reference-pdses", {
+        method: "POST",
+        body: JSON.stringify(pds === undefined ? {} : { name: pds })
       });
       break;
     }

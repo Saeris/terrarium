@@ -39,6 +39,7 @@ const READ_TOOLS = [
 const ACTING_TOOLS = [
   "mark",
   "create_account",
+  "start_reference_pds",
   "seed_records",
   "create_group",
   "group_member",
