@@ -282,6 +282,9 @@ terrarium groups create club --founder alice --policy open   # with a group host
 terrarium groups join club bob        # bob asks to join, as his app would
 terrarium groups admit club bob --roles poster   # and alice lets him in, or changes his roles
 terrarium groups confirm club bob     # bob's own side of it, as his app writes it once he's in
+terrarium groups invite club carol    # alice invites carol: prints the invite's URI
+terrarium groups join club carol --invite <uri>   # carol redeems it, whatever the group's join policy
+terrarium groups seed club menu.json  # the group's public repo, as alice's app writes it as the group
 ```
 
 An account comes back as:
@@ -646,12 +649,12 @@ Or, for any MCP client, in its config (Claude Code's is `.mcp.json`):
 }
 ```
 
-| Tool                                                                     | Does                                                                                                          |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `events_summary`, `events`, `event`                                      | The event log: a summary with what's in flight (start here, since a mark), a filtered list, one event in full |
-| `status`, `accounts`, `groups`                                           | What's running: URLs and ports, accounts, groups                                                              |
-| `mark`, `create_account`, `seed_records`, `create_group`, `group_member` | Drop a mark; make accounts and fill them; start groups, and join, admit and confirm members                   |
-| `jetstream`                                                              | Pause, resume, ignore or heed, as on the CLI                                                                  |
+| Tool                                                                                           | Does                                                                                                                            |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `events_summary`, `events`, `event`                                                            | The event log: a summary with what's in flight (start here, since a mark), a filtered list, one event in full                   |
+| `status`, `accounts`, `groups`                                                                 | What's running: URLs and ports, accounts, groups                                                                                |
+| `mark`, `create_account`, `seed_records`, `create_group`, `group_member`, `seed_group_records` | Drop a mark; make accounts and fill them; start groups, invite, join, admit and confirm members, and fill a group's public repo |
+| `jetstream`                                                                                    | Pause, resume, ignore or heed, as on the CLI                                                                                    |
 
 The first six only read, and say so in their annotations, so a client can allow them without asking. Answers are the event log's lines, not JSON dumps, and a list says when there's more and how to ask for it, so a diagnosis (a summary since a mark, then one failure in full) is a couple of thousand characters. Nothing secret is shown beyond what the event log keeps: `accounts` leaves passwords out unless asked for them with `passwords: true`, and an account made through `create_account` comes back without one.
 
