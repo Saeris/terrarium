@@ -767,6 +767,112 @@ describe("the door", () => {
       );
     });
 
+    // The app is shown a request at the set's address as one at `http://localhost:<port>`, so a framework that makes a redirect whole from the request's URL, as SvelteKit's `redirect(303, new URL("/x", url))` does, names this machine: a browser on another device would go to its own.
+    it("never sends a browser on another device to its own machine when the app redirects to its own address here", async () => {
+      await throughTunnel(
+        [],
+        (request, response) => {
+          const port = (request.headers.host ?? "").replace(/^.*:/u, "");
+          const to = new Map([
+            ["/localhost", `http://localhost:${port}/x?y=1#z`],
+            ["/ipv4", `http://127.0.0.1:${port}/x`],
+            ["/ipv6", `http://[::1]:${port}/x`],
+            // Another server on this machine is the developer's own business.
+            ["/elsewhere", "http://localhost:1/x"]
+          ]).get(request.url ?? "");
+
+          response.writeHead(303, { location: to }).end();
+        },
+        async ({ tunnel }) => {
+          const app = `app.tunnel.example:${String(tunnel)}`;
+          const redirected = await Promise.all(
+            ["/localhost", "/ipv4", "/ipv6", "/elsewhere"].map(
+              async (path) =>
+                (await ask(tunnel, app, { path })).headers.location
+            )
+          );
+
+          expect(redirected).toEqual([
+            `http://${app}/x?y=1#z`,
+            `http://${app}/x`,
+            `http://${app}/x`,
+            "http://localhost:1/x"
+          ]);
+        }
+      );
+    });
+
+    // A `.localhost` name is this machine too, wherever it's opened: one an app or the sandbox names for a sandbox host has to become that host's address in the set, or a browser on another device would go to its own machine.
+    it("never sends a browser on another device to its own machine when a redirect names a sandbox host at its .localhost name", async () => {
+      let devPort = 0;
+
+      await throughTunnel(
+        ["alice.terrarium.test"],
+        (request, response) => {
+          response
+            .writeHead(302, {
+              location: `http://${request.url === "/later" ? "bob" : "alice"}.terrarium.test.localhost:${String(devPort)}/oauth/authorize?request_uri=1`
+            })
+            .end();
+        },
+        async ({ port, tunnel }) => {
+          devPort = port;
+
+          const app = `app.tunnel.example:${String(tunnel)}`;
+          const alice = `alice-terrarium-test.tunnel.example:${String(tunnel)}`;
+
+          await expect(ask(tunnel, app)).resolves.toMatchObject({
+            headers: {
+              location: `http://${alice}/oauth/authorize?request_uri=1`
+            }
+          });
+          // Bob has no tunnel yet: by way of the door's path, as a redirect to his sandbox address would go.
+          await expect(
+            ask(tunnel, app, { path: "/later" })
+          ).resolves.toMatchObject({
+            headers: {
+              location: `/@terrarium/go?to=${encodeURIComponent("https://bob.terrarium.test/oauth/authorize?request_uri=1")}`
+            }
+          });
+          // And as the sandbox answers for a host, at the app's `.localhost` name.
+          await expect(ask(tunnel, alice)).resolves.toMatchObject({
+            headers: { location: `http://${app}/callback?code=1` }
+          });
+        },
+        (_, response) => {
+          response
+            .writeHead(302, {
+              location: `http://${APP}.localhost:${String(devPort)}/callback?code=1`
+            })
+            .end();
+        }
+      );
+    });
+
+    // At the door's own faces the browser is on this machine, where its own address is the right one: nothing there changes.
+    it("leaves a redirect to this machine's own address alone for a browser on this machine", async () => {
+      await devServer(
+        (request, response) => {
+          response
+            .writeHead(303, {
+              location: `http://${request.headers.host ?? ""}/x?y=1#z`
+            })
+            .end();
+        },
+        async (port) => {
+          for (const host of [
+            `localhost:${String(port)}`,
+            `127.0.0.1:${String(port)}`
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            await expect(ask(port, host)).resolves.toMatchObject({
+              headers: { location: `http://${host}/x?y=1#z` }
+            });
+          }
+        }
+      );
+    });
+
     // The account's sign-in page is reached at its own tunnel: the sandbox must be asked for it as it would be at its own address, and what comes back must keep the browser among the tunnels.
     it("answers for a sandbox host at its address in the set as at .localhost, and translates what comes back with the set's addresses", async () => {
       await throughTunnel(

@@ -55,26 +55,83 @@ const local = (port: number): Omit<Faces, "open"> => ({
 /** The path, at any of a set's addresses but the door's own, that sends the browser on to the address one of the sandbox's hosts has in that set: where a page's script goes, since it can't know the address, and where a redirect to a host with no address yet goes, while it's given one. Under `/@`, as Vite's own paths are (`/@vite/client`, `/@fs/`), which an app's routes keep clear of. */
 const GO = "/@terrarium/go";
 
-/** Where a browser reaching the dev server at `faces` finds `location`: the app at its address there, and any other of the sandbox's hosts at the address it has there, or by way of `GO` while it has none. An address the network has is left as it is. */
+/** The names a dev server is reached by on this machine, any of which it may build its own URLs from. */
+const OWN_NAMES: ReadonlySet<string> = new Set([
+  "localhost",
+  "127.0.0.1",
+  "[::1]"
+]);
+
+/** What a location is for: the app, which every set has an address for, or another of the sandbox's hosts, which may have none yet, at `sandbox`, the location's address in the sandbox. */
+type Destination =
+  | { readonly host: undefined }
+  | { readonly host: string; readonly sandbox: string };
+
+/** What `url` is for, if it's one of the sandbox's addresses or, given the dev server's `port`, one of this machine's for it: the app at its own address, or another of the sandbox's hosts at its `.localhost` name there. */
+const destinationOf = (
+  url: URL,
+  app: string | undefined,
+  port: number | undefined
+): Destination | undefined => {
+  if (isSandboxHost(url.hostname)) {
+    return url.hostname === app
+      ? { host: undefined }
+      : { host: url.hostname, sandbox: url.href };
+  }
+
+  if (
+    port === undefined ||
+    url.protocol !== "http:" ||
+    url.port !== String(port)
+  ) {
+    return undefined;
+  }
+
+  if (OWN_NAMES.has(url.hostname)) {
+    return { host: undefined };
+  }
+
+  const host = FACE.exec(url.host)?.groups?.["host"];
+
+  return host === undefined || !isSandboxHost(host)
+    ? undefined
+    : host === app
+      ? { host: undefined }
+      : {
+          host,
+          sandbox: `https://${host}${url.pathname}${url.search}${url.hash}`
+        };
+};
+
+/** Where a browser reaching the dev server at `faces` finds `location`: the app at its address there, and any other of the sandbox's hosts at the address it has there, or by way of `GO` while it has none. An address the network has is left as it is. A set other than the door's own is given the dev server's `port`, so this machine's own addresses for them are translated too: a request at the set's address reaches the app as one made at `http://localhost:<port>`, so a framework that makes a redirect whole from the request's URL names that, where a browser on another device would go to its own machine. */
 const translator =
-  (faces: Pick<Faces, "app" | "origin">, app: string | undefined) =>
+  (
+    faces: Pick<Faces, "app" | "origin">,
+    app: string | undefined,
+    port?: number
+  ) =>
   (location: string): string => {
     if (!URL.canParse(location)) {
       return location;
     }
 
     const url = new URL(location);
+    const rest = `${url.pathname}${url.search}${url.hash}`;
+    const to = destinationOf(url, app, port);
 
-    if (!isSandboxHost(url.hostname)) {
+    if (to === undefined) {
       return location;
     }
 
-    const origin =
-      url.hostname === app ? faces.app : faces.origin(url.hostname);
+    if (to.host === undefined) {
+      return `${faces.app}${rest}`;
+    }
+
+    const origin = faces.origin(to.host);
 
     return origin === undefined
-      ? `${GO}?to=${encodeURIComponent(location)}`
-      : `${origin}${url.pathname}${url.search}${url.hash}`;
+      ? `${GO}?to=${encodeURIComponent(to.sandbox)}`
+      : `${origin}${rest}`;
   };
 
 /** Where a browser outside the sandbox finds `location`: the app at the dev server's own address, and any other of the sandbox's hosts under `.localhost` there. An address the network has is left as it is. */
@@ -732,7 +789,7 @@ export const doorstep = (
     request: IncomingMessage,
     response: ServerResponse
   ): boolean => {
-    const translate = translator(arrivedAt, app);
+    const translate = translator(arrivedAt, app, listening);
 
     if (new URL(request.url ?? "/", "http://localhost").pathname === GO) {
       void go(arrivedAt, app, request, response);
