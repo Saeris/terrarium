@@ -161,7 +161,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
         return;
       }
 
-      // Before any middleware of Vite's own, or a framework's.
+      // Before a framework's middlewares, and Vite's own but for the few it puts ahead of every plugin's, its host check among them.
       const { door, doorstep, faceSets } = await import("./outside");
       const outside = {
         control: sandbox.url,
