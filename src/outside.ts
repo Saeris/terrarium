@@ -1,9 +1,6 @@
 import { createHash } from "node:crypto";
-import {
-  request as forward,
-  type IncomingMessage,
-  type ServerResponse
-} from "node:http";
+import type { EventEmitter } from "node:events";
+import { request as forward, IncomingMessage, ServerResponse } from "node:http";
 import { buffer } from "node:stream/consumers";
 import {
   isSandboxHost,
@@ -11,6 +8,7 @@ import {
   PROXY_URL_HEADER,
   SANDBOX_TLDS
 } from "./hosts";
+import { undoing } from "./lifetime";
 
 /**
  * A dev server's door for a browser outside the sandbox: any browser, at the address every dev server is opened at. The app's server code is inside the sandbox, so most of what an app does with the atmosphere never passes through the browser. What does is where the browser is sent: signing in sends it to the account's own server, such as `https://alice.terrarium.test`, and that server sends it back to the app, at `https://myapp.internal`. Neither address exists outside the sandbox. So the dev server translates the first on its way out, to `http://alice.terrarium.test.localhost:5173`, a name every browser takes to be this machine, answers there itself with what the sandbox says, and translates the second, to its own address, on the way back. A redirect is translated as it leaves; a page that sends the browser on from its own script is given a script of the door's that has it go to the translated address instead.
@@ -33,38 +31,70 @@ const HOP: ReadonlySet<string> = new Set([
   "upgrade"
 ]);
 
+/**
+ * One way a browser outside the sandbox reaches the dev server, and the sandbox's other hosts through it: the address the app has that way, and the address each other host has. The door's own is at `.localhost`, which reaches only this machine; another device needs another, such as a tunnel for each host, whose addresses are whatever the tunnels are given. A request at one of them is answered, and translated, with the same set's addresses, so a browser that came in at one stays among them. Each is an origin, such as `https://quiet-river.trycloudflare.com`.
+ */
+export interface Faces {
+  /** The app's address. */
+  readonly app: string;
+  /** The address `host`, another of the sandbox's hosts, has, if it has one yet. */
+  origin(host: string): string | undefined;
+  /** Give `host` an address, such as by opening a tunnel to it, if it can have one. */
+  open(host: string): Promise<string | undefined>;
+  /** The other host of the sandbox's that a request arriving with `Host: authority` is for, if it's one of these addresses. */
+  host(authority: string): string | undefined;
+}
+
+/** The door's own faces: the app at the dev server's own address, and any other of the sandbox's hosts under `.localhost` there. Every host has an address already, so none is ever opened. */
+const local = (port: number): Omit<Faces, "open"> => ({
+  app: `http://localhost:${String(port)}`,
+  origin: (host) => `http://${host}.localhost:${String(port)}`,
+  host: (authority) => FACE.exec(authority)?.groups?.["host"]
+});
+
+/** The path, at any of a set's addresses but the door's own, that sends the browser on to the address one of the sandbox's hosts has in that set: where a page's script goes, since it can't know the address, and where a redirect to a host with no address yet goes, while it's given one. Under `/@`, as Vite's own paths are (`/@vite/client`, `/@fs/`), which an app's routes keep clear of. */
+const GO = "/@terrarium/go";
+
+/** Where a browser reaching the dev server at `faces` finds `location`: the app at its address there, and any other of the sandbox's hosts at the address it has there, or by way of `GO` while it has none. An address the network has is left as it is. */
+const translator =
+  (faces: Pick<Faces, "app" | "origin">, app: string | undefined) =>
+  (location: string): string => {
+    if (!URL.canParse(location)) {
+      return location;
+    }
+
+    const url = new URL(location);
+
+    if (!isSandboxHost(url.hostname)) {
+      return location;
+    }
+
+    const origin =
+      url.hostname === app ? faces.app : faces.origin(url.hostname);
+
+    return origin === undefined
+      ? `${GO}?to=${encodeURIComponent(location)}`
+      : `${origin}${url.pathname}${url.search}${url.hash}`;
+  };
+
 /** Where a browser outside the sandbox finds `location`: the app at the dev server's own address, and any other of the sandbox's hosts under `.localhost` there. An address the network has is left as it is. */
 export const outward = (
   location: string,
   app: string | undefined,
   port: number
-): string => {
-  if (!URL.canParse(location)) {
-    return location;
-  }
-
-  const url = new URL(location);
-
-  if (!isSandboxHost(url.hostname)) {
-    return location;
-  }
-
-  const host = url.hostname === app ? "localhost" : `${url.hostname}.localhost`;
-
-  return `http://${host}:${String(port)}${url.pathname}${url.search}${url.hash}`;
-};
+): string => translator(local(port), app)(location);
 
 /**
- * The page's half of the door. A page's own script can send the browser to one of the sandbox's hosts as well as a redirect can: an app may hand its page the account's authorize URL rather than redirect it there, as `@svelte-atproto/oauth` does, and the reference PDS's page goes on to its own address that way once it's given consent. So each page the door passes is given this, which turns such a navigation into one to where `outward` would have translated it. It listens for the Navigation API's `navigate` event, which Chrome and Edge have from 102, Firefox from 147 and Safari from 26.2: in a browser without it, it does nothing. A form posted to a sandbox host goes where it was going, since going elsewhere would drop what it posts.
+ * The page's half of the door. A page's own script can send the browser to one of the sandbox's hosts as well as a redirect can: an app may hand its page the account's authorize URL rather than redirect it there, as `@svelte-atproto/oauth` does, and the reference PDS's page goes on to its own address that way once it's given consent. So each page the door passes is given this, which turns such a navigation into one to `destination`, an expression of what it was going to. It listens for the Navigation API's `navigate` event, which Chrome and Edge have from 102, Firefox from 147 and Safari from 26.2: in a browser without it, it does nothing. A form posted to a sandbox host goes where it was going, since going elsewhere would drop what it posts.
  */
-const steeringScript = (app: string | undefined, port: number): string =>
+const steeringScript = (constants: string, destination: string): string =>
   `(() => {
-  const tlds = ${JSON.stringify(SANDBOX_TLDS)}, app = ${JSON.stringify(app ?? null)}, port = ${String(port)};
+  const tlds = ${JSON.stringify(SANDBOX_TLDS)}${constants};
   globalThis.navigation?.addEventListener("navigate", (event) => {
     const { hostname, pathname, search, hash } = new URL(event.destination.url);
     if (!event.cancelable || event.formData || !tlds.some((tld) => hostname === tld || hostname.endsWith("." + tld))) return;
     event.preventDefault();
-    location[event.navigationType === "replace" ? "replace" : "assign"]("http://" + (hostname === app ? "localhost" : hostname + ".localhost") + ":" + port + pathname + search + hash);
+    location[event.navigationType === "replace" ? "replace" : "assign"](${destination});
   });
 })();`;
 
@@ -74,14 +104,27 @@ interface Steering {
   readonly source: string;
 }
 
-const steer = (app: string | undefined, port: number): Steering => {
-  const script = steeringScript(app, port);
+const steer = (script: string): Steering => ({
+  tag: Buffer.from(`<script>${script}</script>`),
+  source: `'sha256-${createHash("sha256").update(script).digest("base64")}'`
+});
 
-  return {
-    tag: Buffer.from(`<script>${script}</script>`),
-    source: `'sha256-${createHash("sha256").update(script).digest("base64")}'`
-  };
-};
+/** The script at the door's own faces, which has the page go where `outward` would have translated a redirect, worked out in the page. */
+const steerLocally = (app: string | undefined, port: number): Steering =>
+  steer(
+    steeringScript(
+      `, app = ${JSON.stringify(app ?? null)}, port = ${String(port)}`,
+      `"http://" + (hostname === app ? "localhost" : hostname + ".localhost") + ":" + port + pathname + search + hash`
+    )
+  );
+
+/** The script at any other set's faces, whose addresses can't be worked out in the page and may not exist yet: it has the page go by way of `GO` at the address it's at. The same in every set, so its hash is too. */
+const STEER_BY_GO = steer(
+  steeringScript(
+    "",
+    `${JSON.stringify(`${GO}?to=`)} + encodeURIComponent(event.destination.url)`
+  )
+);
 
 /** Whether a response is an HTML page, by its `Content-Type`. */
 const isHtml = (type: unknown): boolean =>
@@ -434,6 +477,61 @@ const face = async (
   }
 };
 
+/** Where a request from outside arrived: at one of a set's addresses, for the app or for another of the sandbox's hosts. */
+interface Arrival {
+  readonly faces: Faces;
+  /** The other host it's for, or undefined when it's for the app. */
+  readonly host: string | undefined;
+}
+
+/** What `authority` is among `faces`' addresses, if it's one of them. Only one of the sandbox's own hosts is taken for another host: the door asks the sandbox for it, which would send anything else on to the network. */
+const arrivalAt = (faces: Faces, authority: string): Arrival | undefined => {
+  const asked = authority.toLowerCase();
+
+  if (asked === new URL(faces.app).host) {
+    return { faces, host: undefined };
+  }
+
+  const host = faces.host(asked);
+
+  return host !== undefined && isSandboxHost(host)
+    ? { faces, host }
+    : undefined;
+};
+
+/** The sets of faces a door answers at beside its own at `.localhost`, which come and go while the dev server runs, as tunnels do. */
+export interface FaceSets {
+  /** Answer at `faces`' addresses until what this returns is called, or disposed of. */
+  add(faces: Faces): (() => void) & Disposable;
+  /** Where a request arriving with `Host: authority` arrived, if at one of these sets' addresses. */
+  find(authority: string): Arrival | undefined;
+}
+
+export const faceSets = (): FaceSets => {
+  const sets = new Set<Faces>();
+
+  return {
+    add(faces) {
+      sets.add(faces);
+
+      return undoing(() => {
+        sets.delete(faces);
+      });
+    },
+    find(authority) {
+      for (const faces of sets) {
+        const arrival = arrivalAt(faces, authority);
+
+        if (arrival !== undefined) {
+          return arrival;
+        }
+      }
+
+      return undefined;
+    }
+  };
+};
+
 export interface DoorOptions {
   /** The sandbox's control API. */
   readonly control: string;
@@ -441,7 +539,12 @@ export interface DoorOptions {
   readonly app: string | undefined;
   /** The port the dev server listens on, once it does. */
   readonly port: () => number | undefined;
+  /** The faces it answers at beside its own. */
+  readonly faces: FaceSets;
 }
+
+/** Requests that came in at another set's address for the app, which the door's step has made ready for the dev server: the door has nothing more to do with them. */
+const arrived = new WeakSet<IncomingMessage>();
 
 /** The door, as a middleware of the dev server's, before any of its own. */
 export const door =
@@ -454,17 +557,21 @@ export const door =
     const listening = port();
     const { host: asked = "" } = request.headers;
 
-    // Asked for by its sandbox host: a browser on the sandbox's proxy, or a PDS, to which the sandbox's addresses are real.
-    if (listening === undefined || asked.replace(/:\d+$/u, "") === app) {
+    // Asked for by its sandbox host: a browser on the sandbox's proxy, or a PDS, to which the sandbox's addresses are real. Or seen to on the doorstep.
+    if (
+      listening === undefined ||
+      asked.replace(/:\d+$/u, "") === app ||
+      arrived.has(request)
+    ) {
       next();
 
       return;
     }
 
-    const translate = (location: string): string =>
-      outward(location, app, listening);
-    const steering = steer(app, listening);
-    const host = FACE.exec(asked)?.groups?.["host"];
+    const faces = local(listening);
+    const translate = translator(faces, app);
+    const steering = steerLocally(app, listening);
+    const host = faces.host(asked);
 
     if (host === undefined || !isSandboxHost(host)) {
       relocate(response, translate);
@@ -481,3 +588,210 @@ export const door =
 
     void face(control, host, request, response, translate, steering);
   };
+
+/** Change a request's headers wherever what reads it next may read them, `headers` or `rawHeaders`: `change` gives a header's new value, or undefined to leave it out. */
+const rewrite = (
+  request: IncomingMessage,
+  change: (name: string, value: string) => string | undefined
+): void => {
+  const raw: string[] = [];
+
+  for (let at = 0; at < request.rawHeaders.length; at += 2) {
+    const name = request.rawHeaders[at] ?? "";
+    const value = change(name.toLowerCase(), request.rawHeaders[at + 1] ?? "");
+
+    if (value !== undefined) {
+      raw.push(name, value);
+    }
+  }
+
+  request.rawHeaders = raw;
+
+  for (const [name, value] of Object.entries(request.headers)) {
+    const changed =
+      typeof value === "string" ? change(name, value) : (value ?? undefined);
+
+    if (changed === undefined) {
+      Reflect.deleteProperty(request.headers, name);
+    } else {
+      Reflect.set(request.headers, name, changed);
+    }
+  }
+};
+
+/** What a hop between the browser and the dev server, such as a tunnel, says of itself, which a browser on this machine never does. */
+const isForwarding = (name: string): boolean =>
+  name === "forwarded" || name.startsWith("x-forwarded-");
+
+/** The address `address`, one of `faces`', has at the door's own faces, where a browser on this machine would have been: undefined if it's none of theirs. */
+const inward = (
+  address: string,
+  faces: Faces,
+  port: number
+): URL | undefined => {
+  if (!URL.canParse(address)) {
+    return undefined;
+  }
+
+  const url = new URL(address);
+  const arrival = arrivalAt(faces, url.host);
+  const here = local(port);
+  const origin =
+    arrival === undefined
+      ? undefined
+      : arrival.host === undefined
+        ? here.app
+        : here.origin(arrival.host);
+
+  return origin === undefined
+    ? undefined
+    : new URL(`${url.pathname}${url.search}`, origin);
+};
+
+/**
+ * Present a request for the app at one of `faces`' addresses as a browser on this machine would make it, at the dev server's own address. A framework builds a request's URL from its `Host`, and from any `x-forwarded-proto`, and refuses a form posted from another origin than that: through a tunnel, which says the request came over `https`, a Worker under `@cloudflare/vite-plugin` would take itself to be at `https://localhost:5173` and refuse every form from the tunnel's address. Vite also lets in only hosts it knows, which a tunnel's isn't, and goes on refusing any other. A page at one of the set's addresses is the page at this machine's address for the same host; an `Origin` from anywhere else is left as it is, for the app to refuse, and a `Referer` from anywhere else is left out.
+ */
+const present = (
+  request: IncomingMessage,
+  faces: Faces,
+  port: number
+): void => {
+  rewrite(request, (name, value) =>
+    isForwarding(name)
+      ? undefined
+      : name === "host"
+        ? `localhost:${String(port)}`
+        : name === "origin"
+          ? (inward(value, faces, port)?.origin ?? value)
+          : name === "referer"
+            ? inward(value, faces, port)?.href
+            : value
+  );
+};
+
+/** Send the browser on from `GO` to the address `to`, one of the sandbox's addresses, has among `faces`: the app's address there, or the one another of its hosts has, given one if it has none yet. Anything but one of the sandbox's hosts is turned down, so the path sends a browser nowhere but the set it's in. */
+const go = async (
+  faces: Faces,
+  app: string | undefined,
+  request: IncomingMessage,
+  response: ServerResponse
+): Promise<void> => {
+  const to =
+    new URL(request.url ?? "/", "http://localhost").searchParams.get("to") ??
+    "";
+  const url = URL.canParse(to) ? new URL(to) : undefined;
+
+  if (url === undefined || !isSandboxHost(url.hostname)) {
+    response
+      .writeHead(400, { "content-type": "text/plain" })
+      .end(`${GO} goes only to the sandbox's own hosts.`);
+
+    return;
+  }
+
+  try {
+    const origin =
+      url.hostname === app
+        ? faces.app
+        : (faces.origin(url.hostname) ?? (await faces.open(url.hostname)));
+
+    if (origin === undefined) {
+      response
+        .writeHead(404, { "content-type": "text/plain" })
+        .end(`${url.hostname} has no address here.`);
+
+      return;
+    }
+
+    response
+      .writeHead(302, {
+        location: `${origin}${url.pathname}${url.search}${url.hash}`
+      })
+      .end();
+  } catch (error) {
+    response
+      .writeHead(502, { "content-type": "text/plain" })
+      .end(
+        `${url.hostname} couldn't be given an address here: ${error instanceof Error ? error.message : String(error)}`
+      );
+  }
+};
+
+/**
+ * The door's step, in front of everything the dev server does with a request or a WebSocket, Vite's refusal of a host it doesn't know included: what arrives at another set's address is seen to here. The door's path is answered, and so is another of the sandbox's hosts, as the door answers at `.localhost`; a request for the app goes on as a browser on this machine would make it, and leaves with the set's addresses. A WebSocket for the app, such as Vite's hot reloading, goes on in the same way. Anything at no set's address goes on as it came.
+ */
+export const doorstep = (
+  server: EventEmitter,
+  { control, app, port, faces }: DoorOptions
+): void => {
+  const emit = server.emit.bind(server);
+
+  const enter = (
+    { faces: arrivedAt, host }: Arrival,
+    listening: number,
+    request: IncomingMessage,
+    response: ServerResponse
+  ): boolean => {
+    const translate = translator(arrivedAt, app);
+
+    if (new URL(request.url ?? "/", "http://localhost").pathname === GO) {
+      void go(arrivedAt, app, request, response);
+
+      return true;
+    }
+
+    if (host !== undefined) {
+      rewrite(request, (name, value) =>
+        isForwarding(name) ? undefined : value
+      );
+      void face(control, host, request, response, translate, STEER_BY_GO);
+
+      return true;
+    }
+
+    present(request, arrivedAt, listening);
+    arrived.add(request);
+    relocate(response, translate);
+
+    if (request.method !== "HEAD") {
+      steerPages(response, STEER_BY_GO);
+    }
+
+    return emit("request", request, response);
+  };
+
+  Object.defineProperty(server, "emit", {
+    value: (event: string | symbol, ...args: unknown[]): boolean => {
+      const [request, second] = args;
+      const listening = port();
+
+      if (
+        (event !== "request" && event !== "upgrade") ||
+        !(request instanceof IncomingMessage) ||
+        listening === undefined
+      ) {
+        return emit(event, ...args);
+      }
+
+      const arrival = faces.find(request.headers.host ?? "");
+
+      if (arrival === undefined) {
+        return emit(event, ...args);
+      }
+
+      // Everything at another set's address, WebSockets included, passes here, before the dev server or the sandbox has any of it.
+      if (second instanceof ServerResponse) {
+        return enter(arrival, listening, request, second);
+      }
+
+      if (arrival.host === undefined) {
+        present(request, arrival.faces, listening);
+      }
+
+      return emit(event, ...args);
+    },
+    // As a method of the server's own would be, so whatever comes after can wrap it in turn.
+    writable: true,
+    configurable: true
+  });
+};
