@@ -284,6 +284,39 @@ enter({ control: "http://127.0.0.1:2580" }); // before anything that might keep 
 
 It carries `fetch` alone: a WebSocket the Worker opens, Jetstream's included, goes where it was going.
 
+### Sharing the dev server with another device
+
+To show someone what you're working on without deploying it, as a preview link: a teammate on their own laptop, or you on a phone. Ask the Vite plugin to share the dev server, and it opens a [cloudflared quick tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) to it as it starts and prints an invitation beside its addresses:
+
+```ts
+terrarium({ app: "myapp.internal", accounts: { alice: {} }, share: true });
+```
+
+```text
+  ➜  Shared: https://quiet-river-amber.trycloudflare.com/@terrarium/join?invite=… (an invitation, good for anyone you admit, while the share is open: …)
+```
+
+Pass the link around as you would a preview's. It opens a page that asks for a name, which they may leave empty, and a button that asks to join: they wait while the terminal tells you who knocked (the name they typed, which nothing checks, what their browser says it is, and their address as the tunnel reports it), and you press `a` + enter to admit them or `d` + enter to deny them. Once in, they use the app as you do, signing in with the sandbox's accounts. Each account's PDS gets a tunnel of its own the first time a sign-in goes there, and the dev server carries them between those addresses. The share's shortcuts sit beside Vite's own (`h` + enter lists them): `s` + enter shares the dev server or stops sharing it, `i` + enter makes another invitation, and `a` and `d` admit or deny whoever has been knocking longest. Vite binds them only in a terminal a person is at. Code does the same through the plugin's `api.share`: `start()`, `stop()`, and `current`, the open share, whose `invite()`, `viewers()`, `admit(id)`, `deny(id)` and `revoke(id)` the shortcuts use. Each viewer has an id that isn't a secret, and who they are: `{ kind: "anonymous" }`, or `{ kind: "named", name }` with the name they typed.
+
+```ts
+terrarium({
+  share: {
+    approval: true, // the default: you admit each person who opens an invitation
+    sessionExpiresIn: 8 * 60 * 60 * 1000, // how long someone you admit stays in: the default
+    invite: { expiresIn: 60 * 60 * 1000, uses: 5 }, // each invitation: by default, anyone, while the share is open
+    cloudflared: "/opt/homebrew/bin/cloudflared" // found on PATH unless given
+  }
+});
+```
+
+Terrarium doesn't download cloudflared: install it first (`brew install cloudflared` on macOS, or from [Cloudflare's downloads](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)). A quick tunnel needs no Cloudflare account.
+
+**What someone you let in can reach: everything the dev server can.** That's the whole sandbox, every account in it (each one's password is `password`), and, through Vite, the project's source and any file the dev server can read. Invite only people you'd give the source to. While you approve each person, as you do unless you set `approval: false`, an invitation is good for anyone you admit for as long as the share is open, since it gets nobody in by itself; without approval it's good once, for ten minutes, unless you say otherwise. Someone you admit stays in for eight hours, until you stop the share, or until the dev server closes, and stopping the share or revoking them closes their open connections too. Everyone else, someone holding a spent or expired invitation included, gets the same refusal, which says nothing about the project. Opening an invitation's link doesn't spend it, so a chat app's link preview can't; only its button does.
+
+**What Cloudflare can see: all of it.** Cloudflare's edge ends TLS for a quick tunnel, so Cloudflare can read everything that passes through, sign-ins and the project's source included.
+
+**Limits.** Each quick tunnel has one random hostname, new every time it opens, so every share has new addresses and new invitations. A quick tunnel takes up to 200 requests in flight (more get a `429`), carries no Server-Sent Events, has no uptime guarantee and is meant for testing and development; it can take a moment to be reachable after its address is printed (once here, with cloudflared 2026.12.2: the address after about 4 seconds, reachable after about 14). cloudflared is the only tunnel for now. A restart of the dev server keeps the share; closing it closes the share, and Terrarium stops every cloudflared it started when its process exits, a crash included, but not when the process is killed outright. How the gate works, and what it doesn't protect against, is in [the architecture document](./docs/architecture.md#sharing-a-dev-server).
+
 ### On Cloudflare Workers, with Miniflare
 
 A Worker makes its requests from `workerd`, where nothing that patches Node reaches. Give Miniflare Terrarium as its outbound network, and mount the app inside the sandbox when PDSes need to reach it too, as an OAuth sign-in does:
@@ -839,6 +872,7 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                          |
 | A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
 | Groups, their roles and members      | `groups`          |                     | None                                                           |
+| Sharing the dev server               | `share`           |                     | Not shared until asked                                         |
 
 The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out. `groupHost` can be a list of [several hosts](#several-group-hosts), each with its own ports.
 
