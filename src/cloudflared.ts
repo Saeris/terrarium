@@ -1,0 +1,151 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { delimiter, join } from "node:path";
+import type { Opened, Transport } from "./transport";
+
+/**
+ * Addresses from Cloudflare's quick tunnels: `cloudflared tunnel --url <target>`, which needs no Cloudflare account and gives each tunnel a random name under `trycloudflare.com`. Cloudflare's edge ends TLS for every tunnel, so Cloudflare can read all that passes through it. A quick tunnel takes up to 200 requests in flight, carries no Server-Sent Events, and is meant for trying things out, with no uptime promised. Terrarium runs the `cloudflared` it's given or finds on `PATH`, and never downloads one.
+ */
+
+const DOWNLOADS =
+  "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/";
+
+/** The line a quick tunnel says where it is on, inside the box it draws: not Cloudflare's API's address, which it names when something goes wrong. */
+const ADDRESS =
+  /\|\s+(?<origin>https:\/\/[a-z0-9-]+\.trycloudflare\.com)\s+\|/u;
+
+export interface CloudflaredOptions {
+  /** The cloudflared to run: its path, or a command that runs it, as `[file, ...arguments]`. Found on `PATH` unless given. */
+  readonly command?: string | readonly [string, ...string[]] | undefined;
+  /** How long a tunnel may take to say where it is, in milliseconds: 30 seconds unless said. */
+  readonly timeout?: number;
+}
+
+/** Every cloudflared started and not yet stopped. */
+const running = new Set<ChildProcess>();
+
+/** Stop every cloudflared still running, as the process ends: however it ends, but for a signal or a kill, which reach cloudflared too from a terminal, or nothing can answer. */
+const stopAll = (): void => {
+  for (const child of running) {
+    child.kill();
+  }
+};
+
+let stopping = false;
+
+/** Where cloudflared is on `PATH`. */
+const find = (): string => {
+  const name = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
+
+  for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
+    if (dir !== "") {
+      const candidate = join(dir, name);
+
+      try {
+        accessSync(candidate, constants.X_OK);
+
+        return candidate;
+      } catch {
+        // Not here.
+      }
+    }
+  }
+
+  throw new Error(
+    `terrarium: sharing the dev server needs cloudflared, which isn't on your PATH. Install it (on macOS, \`brew install cloudflared\`; otherwise from ${DOWNLOADS}), or give its path as the plugin's \`share: { cloudflared: "…" }\`. Terrarium doesn't download it for you.`
+  );
+};
+
+/** The end of what a process said, to show with what went wrong. */
+const tail = (said: string): string => {
+  const lines = said.trim().split(/\r?\n/u).slice(-8);
+
+  return lines.length === 0 || lines[0] === "" ? "" : `\n${lines.join("\n")}`;
+};
+
+/** Quick tunnels from cloudflared, one for each address asked for. */
+export const cloudflared = ({
+  command,
+  timeout = 30_000
+}: CloudflaredOptions = {}): Transport => ({
+  async open(target) {
+    const [file, ...leading] =
+      typeof command === "string" ? [command] : (command ?? [find()]);
+    const child = spawn(
+      file,
+      [...leading, "tunnel", "--no-autoupdate", "--url", target],
+      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+    );
+
+    running.add(child);
+
+    if (!stopping) {
+      stopping = true;
+      process.on("exit", stopAll);
+    }
+
+    const exited = new Promise<void>((resolve) => {
+      const gone = (): void => {
+        running.delete(child);
+        resolve();
+      };
+
+      child.once("exit", gone);
+      child.once("error", gone);
+    });
+    const stop = async (): Promise<void> => {
+      child.kill();
+      await exited;
+    };
+    let said = "";
+
+    try {
+      const origin = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(
+            new Error(
+              `terrarium: cloudflared gave no address for ${target} within ${String(timeout / 1000)} seconds.${tail(said)}`
+            )
+          );
+        }, timeout);
+        const read = (chunk: Buffer): void => {
+          // Kept only until it says where it is: after that, what it says is let go.
+          said += String(chunk);
+
+          const found = ADDRESS.exec(said)?.groups?.["origin"];
+
+          if (found !== undefined) {
+            clearTimeout(timer);
+            child.stdout.off("data", read).resume();
+            child.stderr.off("data", read).resume();
+            resolve(found);
+          }
+        };
+
+        child.stdout.on("data", read);
+        child.stderr.on("data", read);
+        child.once("error", (error) => {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `terrarium: ${file} couldn't be started: ${error.message}`
+            )
+          );
+        });
+        child.once("exit", (code, signal) => {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `terrarium: ${file} stopped (${signal ?? `exit code ${String(code)}`}) before giving an address for ${target}.${tail(said)}`
+            )
+          );
+        });
+      });
+
+      return { origin, [Symbol.asyncDispose]: stop } satisfies Opened;
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  }
+});
