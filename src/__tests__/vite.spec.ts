@@ -838,12 +838,16 @@ describe("the Vite plugin", () => {
           expect(reached).toEqual([]);
 
           await page.goto(shared.invite().url);
+          await page.getByLabel("Your name").fill("A teammate");
           await page.getByRole("button", { name: "Ask to join" }).click();
           await page.getByText("Waiting to be let in").waitFor();
           await vi.waitFor(() => {
             expect(knocked).toHaveLength(1);
           });
-          expect(knocked[0]?.userAgent).toContain("Chrome");
+          expect(knocked[0]).toMatchObject({
+            identity: { kind: "named", name: "A teammate" },
+            userAgent: expect.stringContaining("Chrome")
+          });
 
           shared.admit(knocked[0]?.id ?? 0);
           await page.waitForURL(`${set.app}/`, { timeout: 10_000 });

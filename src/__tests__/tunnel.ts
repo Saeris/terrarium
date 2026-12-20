@@ -49,11 +49,12 @@ export interface StandIn extends AsyncDisposable {
   readonly port: number;
 }
 
-/** What goes on to the dev server: everything the browser said, and what a tunnel adds. */
+/** What goes on to the dev server: everything the browser said, and what a tunnel adds, as Cloudflare's does. */
 const onward = (incoming: IncomingMessage): IncomingHttpHeaders => ({
   ...incoming.headers,
   "x-forwarded-proto": "https",
-  "x-forwarded-for": incoming.socket.remoteAddress ?? "127.0.0.1"
+  "x-forwarded-for": incoming.socket.remoteAddress ?? "127.0.0.1",
+  "cf-connecting-ip": incoming.socket.remoteAddress ?? "127.0.0.1"
 });
 
 /** Headers that describe one hop, which this one says for itself. */

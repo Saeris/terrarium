@@ -14,7 +14,7 @@ import {
 /**
  * Sharing the dev server with someone on another device, as a link to what's being worked on: the door answers at a set of outside addresses, such as tunnels', behind a gate that lets in only those the developer invited and, unless they say otherwise, admitted. Whoever gets in reaches the whole sandbox, every account in it, and through the dev server the project's source, so the gate stands in front of all of it.
  *
- * An invitation is a link to the share's app address, good for ten minutes and one use unless said otherwise. Redeeming it makes the browser a viewer, who knocks until the developer admits or denies them. An admitted viewer has a cookie at each of the share's addresses: each is a host of its own, which no cookie spans, so whenever the door sends the viewer from one address to another it hands them a pass, good once, for a minute, and only there, which the gate there exchanges for a cookie of its own before anything else sees it. Every secret is 32 random bytes, kept only as its digest, and compared in constant time.
+ * An invitation is a link to the share's app address, like a preview link passed among teammates: good for anyone, for as long as the share is open, since nobody gets in without the developer admitting them; or, where the developer lets everyone in without asking, good once and for ten minutes; either unless said otherwise. Redeeming it, with a name the viewer gives if they like, makes the browser a viewer, who knocks until the developer admits or denies them. An admitted viewer has a cookie at each of the share's addresses: each is a host of its own, which no cookie spans, so whenever the door sends the viewer from one address to another it hands them a pass, good once, for a minute, and only there, which the gate there exchanges for a cookie of its own before anything else sees it. Every secret is 32 random bytes, kept only as its digest, and compared in constant time.
  *
  * It's all in memory, in the dev server's process: a share ends with it.
  */
@@ -145,13 +145,21 @@ const SHARE: {
   closed: {}
 };
 
+/** Who a viewer is, as far as the share knows: anonymous, or the name they typed, which nothing checks. Room is left for an identity something does check, such as an atproto account. */
+export type Identity =
+  | { readonly kind: "anonymous" }
+  | { readonly kind: "named"; readonly name: string };
+
 /** Someone who redeemed an invitation, as the developer sees them. */
 export interface Viewer {
-  /** What the developer names them by: not a secret. */
+  /** What the developer and the share name them by, for as long as the share is open: not a secret. */
   readonly id: number;
   readonly state: ViewerState;
+  readonly identity: Identity;
   /** What their browser said it is. */
   readonly userAgent: string | undefined;
+  /** Where the tunnel says their request came from, in `cf-connecting-ip`, as Cloudflare's does: nothing but the tunnel vouches for it. */
+  readonly from: string | undefined;
   /** When they redeemed their invitation, and when they're let in no longer, in milliseconds since the epoch. */
   readonly since: number;
   readonly expires: number;
@@ -161,7 +169,9 @@ export interface Viewer {
 interface Held {
   readonly id: number;
   state: ViewerState;
+  readonly identity: Identity;
   readonly userAgent: string | undefined;
+  readonly from: string | undefined;
   readonly since: number;
   readonly expires: number;
   /** Their WebSockets, closed when they're let in no longer. */
@@ -191,17 +201,19 @@ export interface ShareOptions {
 }
 
 export interface InviteOptions {
-  /** How long the invitation can be redeemed for, in milliseconds: 10 minutes unless said. */
+  /** How long the invitation can be redeemed for, in milliseconds: while the share is open (`Infinity`) unless said, or 10 minutes where viewers aren't asked to wait for approval. */
   readonly expiresIn?: number;
-  /** How many times: once unless said. */
+  /** How many times: any number (`Infinity`) unless said, or once where viewers aren't asked to wait for approval. */
   readonly uses?: number;
 }
 
 export interface Invitation {
   /** The link to give whoever is invited. */
   readonly url: string;
-  /** When it can be redeemed no longer, in milliseconds since the epoch. */
+  /** When it can be redeemed no longer, in milliseconds since the epoch: `Infinity` for as long as the share is open. */
   readonly expires: number;
+  /** How many times it can be redeemed: `Infinity` for any number. */
+  readonly uses: number;
   /** Make it redeemable no longer. */
   revoke(): void;
 }
@@ -253,11 +265,66 @@ const PAGE_POLICY =
 const page = (title: string, body: string, head = ""): string =>
   `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">${head}<title>${title}</title></head><body>${body}</body></html>`;
 
-/** What an invitation's link shows: a button that redeems it. Not redeemed by opening the link, which a chat app's link preview does before anyone has clicked it. */
+/** The most characters a viewer's name keeps. */
+const NAME_MOST = 40;
+
+/** The most a redeeming form may be, in bytes: a name, and room to spare. */
+const FORM_MOST = 4096;
+
+/** What an invitation's link shows: a name to give, if they like, and a button that redeems it. Not redeemed by opening the link, which a chat app's link preview does before anyone has clicked it. */
 const INVITED = page(
   "Invited",
-  `<p>You've been invited to see a development server.</p><form method="post"><button>Ask to join</button></form>`
+  `<p>You've been invited to see a development server.</p><form method="post"><p><label>Your name, if you'd like to give one: <input name="name" maxlength="${String(NAME_MOST)}" autocomplete="nickname"></label></p><button>Ask to join</button></form>`
 );
+
+/** Who a viewer is, from the name they typed: what's left of it once anything that isn't text to read is taken out, which a terminal or a page could be tricked by (control and formatting characters, such as an escape or a right-to-left override), cut to `NAME_MOST` characters as a reader counts them, and to four times as many code units, however many marks are piled on one. Nothing at all is anonymous. */
+export const identityOf = (typed: string | null | undefined): Identity => {
+  const cleaned = (typed ?? "")
+    .replaceAll(/\s+/gu, " ")
+    .replaceAll(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu, "")
+    .trim();
+  let name = "";
+
+  for (const { segment } of [...new Intl.Segmenter().segment(cleaned)].slice(
+    0,
+    NAME_MOST
+  )) {
+    if (name.length + segment.length > NAME_MOST * 4) {
+      break;
+    }
+
+    name += segment;
+  }
+
+  name = name.trim();
+
+  return name === "" ? { kind: "anonymous" } : { kind: "named", name };
+};
+
+/** A redeeming request's form, if it's one: urlencoded, or nothing at all, and no bigger than `FORM_MOST`. */
+const formOf = async (
+  request: IncomingMessage
+): Promise<URLSearchParams | undefined> => {
+  const type = request.headers["content-type"]?.split(";")[0]?.trim();
+  const chunks: Buffer[] = [];
+  let size = 0;
+
+  for await (const chunk of request) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+
+    size += bytes.length;
+
+    if (size > FORM_MOST) {
+      return undefined;
+    }
+
+    chunks.push(bytes);
+  }
+
+  return size === 0 || type === "application/x-www-form-urlencoded"
+    ? new URLSearchParams(Buffer.concat(chunks).toString("utf8"))
+    : undefined;
+};
 
 /** Where a viewer waits to be let in: it asks again by itself. */
 const WAITING = page(
@@ -342,8 +409,9 @@ const strip = (request: IncomingMessage): void => {
   });
 };
 
+/** `value`, if it's more than nothing and no more than `most`: `Infinity` where that's the most. */
 const positive = (value: number, what: string, most = Infinity): number => {
-  if (!Number.isFinite(value) || value <= 0 || value > most) {
+  if (Number.isNaN(value) || value <= 0 || value > most) {
     throw new RangeError(
       `terrarium: ${what} must be a positive number${most === Infinity ? "" : ` no more than ${String(most)}`}, not ${String(value)}.`
     );
@@ -385,13 +453,17 @@ export const share = ({
   const view = ({
     id,
     state: is,
+    identity,
     userAgent,
+    from,
     since,
     expires
   }: Held): Viewer => ({
     id,
     state: is,
+    identity,
     userAgent,
+    from,
     since,
     expires
   });
@@ -543,7 +615,7 @@ export const share = ({
   };
 
   /** A viewer, from a request that redeemed an invitation. */
-  const arrive = (request: IncomingMessage): Held => {
+  const arrive = (request: IncomingMessage, identity: Identity): Held => {
     const now = clock.now();
 
     count += 1;
@@ -551,7 +623,9 @@ export const share = ({
     const viewer: Held = {
       id: count,
       state: approval ? "knocking" : "admitted",
+      identity,
       userAgent: request.headers["user-agent"],
+      from: request.headers["cf-connecting-ip"]?.toString(),
       since: now,
       expires: now + sessionExpiresIn,
       sockets: new Set()
@@ -566,8 +640,51 @@ export const share = ({
     return viewer;
   };
 
+  /** Redeem the invitation `token`, with the name its form gives, if any. */
+  const redeem = async (
+    request: IncomingMessage,
+    token: string,
+    address: string
+  ): Promise<Admission> => {
+    const form = await formOf(request);
+    // Looked for once the form is in: in the meantime, it may have been spent, or expired, or the share closed.
+    const invited =
+      form === undefined || state !== "open"
+        ? undefined
+        : matching(invitations, token);
+
+    if (invited === undefined || form === undefined) {
+      return REFUSED;
+    }
+
+    if (clock.now() >= invited.expires) {
+      invitations.delete(invited);
+
+      return REFUSED;
+    }
+
+    invited.uses -= 1;
+
+    if (invited.uses === 0) {
+      invitations.delete(invited);
+    }
+
+    const viewer = arrive(request, identityOf(form.get("name")));
+
+    return {
+      to: "answer",
+      answer: answer(303, {
+        location: JOIN,
+        "set-cookie": keyFor(viewer, address)
+      })
+    };
+  };
+
   /** An invitation's link, redeemed by its button; and where the viewer waits to be let in. */
-  const join = (request: IncomingMessage, address: string): Admission => {
+  const join = (
+    request: IncomingMessage,
+    address: string
+  ): Admission | Promise<Admission> => {
     const { value: token } = takeOut(request.url ?? "/", "invite");
 
     if (token !== undefined) {
@@ -585,33 +702,9 @@ export const share = ({
         };
       }
 
-      const invited = matching(invitations, token);
-
-      if (invited === undefined || request.method !== "POST") {
-        return REFUSED;
-      }
-
-      if (clock.now() >= invited.expires) {
-        invitations.delete(invited);
-
-        return REFUSED;
-      }
-
-      invited.uses -= 1;
-
-      if (invited.uses === 0) {
-        invitations.delete(invited);
-      }
-
-      const viewer = arrive(request);
-
-      return {
-        to: "answer",
-        answer: answer(303, {
-          location: JOIN,
-          "set-cookie": keyFor(viewer, address)
-        })
-      };
+      return request.method === "POST"
+        ? redeem(request, token, address)
+        : REFUSED;
     }
 
     const key = keyOf(request, address);
@@ -635,7 +728,7 @@ export const share = ({
   };
 
   const gate: Gate = {
-    admit(request, { host }) {
+    async admit(request, { host }) {
       if (state !== "open") {
         return REFUSED;
       }
@@ -732,16 +825,20 @@ export const share = ({
       }
     },
     close,
-    invite({ expiresIn = 10 * MINUTE, uses = 1 } = {}) {
+    // With approval, a link anyone may pass on, as a preview's is: nobody gets in by it without the developer. Without, it's all that keeps anyone out, so it's good once, briefly.
+    invite({
+      expiresIn = approval ? Infinity : 10 * MINUTE,
+      uses = approval ? Infinity : 1
+    } = {}) {
       if (state !== "open" || faces === undefined) {
         throw new Error(`terrarium: a share that's ${state} invites nobody.`);
       }
 
       positive(expiresIn, "expiresIn");
 
-      if (!Number.isInteger(positive(uses, "uses"))) {
+      if (!Number.isInteger(positive(uses, "uses")) && uses !== Infinity) {
         throw new RangeError(
-          `terrarium: uses must be a whole number, not ${String(uses)}.`
+          `terrarium: uses must be a whole number, or Infinity, not ${String(uses)}.`
         );
       }
 
@@ -761,6 +858,7 @@ export const share = ({
       return {
         url: `${faces.app}${JOIN}?invite=${token}`,
         expires: invited.expires,
+        uses,
         revoke: () => {
           invitations.delete(invited);
         }

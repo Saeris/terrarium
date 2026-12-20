@@ -345,16 +345,31 @@ const sharing = async ({
 const redeem = async (
   { tunnel }: Shared,
   url: string,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  body?: string
 ): Promise<Answer> => {
   const { host, pathname, search } = new URL(url);
 
   return ask(tunnel, host, {
     path: `${pathname}${search}`,
     method: "POST",
-    headers
+    headers,
+    ...(body !== undefined && { body })
   });
 };
+
+/** Redeem an invitation giving `name`, as its page's form posts it. */
+const named = async (
+  shared: Shared,
+  url: string,
+  name: string
+): Promise<Answer> =>
+  redeem(
+    shared,
+    url,
+    { "content-type": "application/x-www-form-urlencoded" },
+    new URLSearchParams({ name }).toString()
+  );
 
 /** A viewer the host has let in: their id, and the cookie they have at the app's address. */
 const admitted = async (
@@ -508,7 +523,8 @@ describe("a share", () => {
       expect(`${host}${pathname}`).toBe(`${app}/@terrarium/join`);
       expect(token).toMatch(/^[\w-]{43}$/u);
       expect(Buffer.from(token, "base64url")).toHaveLength(32);
-      expect(invitation.expires).toBe(shared.clock.now() + 10 * MINUTE);
+      // With approval, a link to pass around, as a preview's is: nobody gets in by it without the host.
+      expect(invitation).toMatchObject({ expires: Infinity, uses: Infinity });
 
       // Opening the link redeems nothing: a chat app's preview of it would spend it.
       const link = await ask(tunnel, app, { path: `${pathname}${search}` });
@@ -521,14 +537,22 @@ describe("a share", () => {
         }
       });
       expect(link.headers["set-cookie"]).toBeUndefined();
+      expect(link.body).toContain(`<form method="post">`);
       expect(link.body).toContain(
-        `<form method="post"><button>Ask to join</button></form>`
+        `<input name="name" maxlength="40" autocomplete="nickname">`
       );
+      expect(link.body).toContain(`<button>Ask to join</button>`);
       expect(hosting.viewers()).toEqual([]);
 
-      const redeemed = await redeem(shared, invitation.url, {
-        "user-agent": "Example/1.0"
-      });
+      const redeemed = await redeem(
+        shared,
+        invitation.url,
+        {
+          "user-agent": "Example/1.0",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "name=Ada+Lovelace"
+      );
       const cookie = cookieIn(redeemed);
 
       expect(redeemed).toMatchObject({
@@ -549,7 +573,9 @@ describe("a share", () => {
         viewer: {
           id: 1,
           state: "knocking",
+          identity: { kind: "named", name: "Ada Lovelace" },
           userAgent: "Example/1.0",
+          from: "127.0.0.1",
           since: shared.clock.now(),
           expires: shared.clock.now() + 8 * HOUR
         }
@@ -601,6 +627,84 @@ describe("a share", () => {
       await expect(
         ask(shared.tunnel, shared.app, { headers: { cookie } })
       ).resolves.toMatchObject({ status: 200, body: "the app" });
+    });
+
+    it("are good for anyone, for as long as the share is open, while the host approves everyone; and once, briefly, when they don't", async () => {
+      await using approving = await sharing();
+      const link = approving.share.invite();
+
+      approving.clock.advance(24 * HOUR);
+
+      const redeemed = await Promise.all(
+        [1, 2, 3].map(async () => (await redeem(approving, link.url)).status)
+      );
+
+      expect(redeemed).toEqual([303, 303, 303]);
+      expect(approving.share.viewers()).toMatchObject([
+        { state: "knocking" },
+        { state: "knocking" },
+        { state: "knocking" }
+      ]);
+
+      await using open = await sharing({ approval: false });
+
+      expect(open.share.invite()).toMatchObject({
+        expires: open.clock.now() + 10 * MINUTE,
+        uses: 1
+      });
+      // Said otherwise, either way.
+      expect(
+        approving.share.invite({ uses: 2, expiresIn: MINUTE })
+      ).toMatchObject({ expires: approving.clock.now() + MINUTE, uses: 2 });
+    });
+
+    // What a viewer calls themselves is shown to the host in a terminal, beside what the tunnel reports: nothing in it may move the cursor, colour the screen, reverse the text or run on for lines. Nor is it proof of anything.
+    it("take a viewer's name as text they typed, cleaned and cut short, or none", async () => {
+      await using shared = await sharing();
+      const { share: hosting } = shared;
+      const link = hosting.invite().url;
+      const names = [
+        "  Ada   Lovelace  ",
+        "\u001b[2J\u001b[31mroot\u001b[0m",
+        "evil\u202egnp.exe",
+        "line\nbreak",
+        "x".repeat(100),
+        "e\u0301".repeat(50),
+        "\u200b \u0007 ",
+        ""
+      ];
+
+      for (const name of names) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one knock after another, in order.
+        await named(shared, link, name);
+      }
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- not in a loop.
+      await redeem(shared, link);
+
+      expect(hosting.viewers().map(({ identity }) => identity)).toEqual([
+        { kind: "named", name: "Ada Lovelace" },
+        { kind: "named", name: "[2J[31mroot[0m" },
+        { kind: "named", name: "evilgnp.exe" },
+        { kind: "named", name: "line break" },
+        { kind: "named", name: "x".repeat(40) },
+        { kind: "named", name: "e\u0301".repeat(40) },
+        { kind: "anonymous" },
+        { kind: "anonymous" },
+        { kind: "anonymous" }
+      ]);
+
+      // A form that's too big, or isn't one, redeems nothing.
+      const tooBig = await named(shared, link, "y".repeat(5000));
+      const notAForm = await redeem(
+        shared,
+        link,
+        { "content-type": "application/json" },
+        JSON.stringify({ name: "Ada" })
+      );
+
+      expect([told(tooBig), told(notAForm)]).toEqual([REFUSED, REFUSED]);
+      expect(hosting.viewers()).toHaveLength(9);
     });
 
     it("turn away a viewer the host denies", async () => {
