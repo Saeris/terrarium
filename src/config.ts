@@ -4,6 +4,7 @@ import * as v from "valibot";
 import type { Plugin, PluginOption } from "vite";
 import type { Unowned } from "./hosts";
 import type { ServerOptions } from "./server";
+import type { InviteOptions, Share } from "./share";
 import type {
   Account,
   EngineName,
@@ -64,9 +65,38 @@ export interface TerrariumConfig extends ServerOptions {
    * Where the dev server goes inside the sandbox, such as `myapp.internal`, as `terrarium apps add` puts an app in: once it's listening, every PDS reaches it there, as an OAuth client's metadata has to be reached, and so does every browser on the sandbox's proxy. A browser outside the sandbox still opens it at the dev server's own address, where the redirects of signing in are translated. At the address it listens on, so a sandbox on another machine reaches it only through `terrarium apps add` with this machine's LAN address. Taken out again when the dev server closes.
    */
   readonly app?: string;
+  /**
+   * Share the dev server with someone on another device as soon as it's listening, through a cloudflared quick tunnel for each of its addresses, behind an invitation link and your approval: `true`, or how. Whoever you let in reaches the whole sandbox, every account in it, and the project's source through the dev server. The plugin only: `terrarium start` ignores it.
+   */
+  readonly share?: boolean | ShareConfig;
 }
 
-export type TerrariumPlugin = Plugin<{ readonly options: TerrariumConfig }>;
+/** How the dev server is shared. */
+export interface ShareConfig {
+  /** Whether someone who opens an invitation waits for you to admit them, as they do unless this is false. */
+  readonly approval?: boolean;
+  /** How long someone you let in stays in, in milliseconds: 8 hours unless said. */
+  readonly sessionExpiresIn?: number;
+  /** How long each invitation can be redeemed for, in milliseconds, and how many times: while the share is open, by anyone, unless said, since nobody gets in without your approval; or once, for 10 minutes, with `approval: false`. */
+  readonly invite?: InviteOptions;
+  /** The cloudflared to run: its path, or a command that runs it, as `[file, ...arguments]`. Found on `PATH` unless given; never downloaded. */
+  readonly cloudflared?: string | readonly [string, ...string[]];
+}
+
+/** Starting and stopping a share of the dev server while it runs, as the plugin's `api.share`. */
+export interface Sharing {
+  /** The share open now, if one is. */
+  readonly current: Share | undefined;
+  /** Share the dev server, once it's listening, and print an invitation to it. */
+  start(config?: ShareConfig): Promise<Share>;
+  /** Close the share open now, if one is. */
+  stop(): Promise<void>;
+}
+
+export type TerrariumPlugin = Plugin<{
+  readonly options: TerrariumConfig;
+  readonly share: Sharing;
+}>;
 
 const accountSchema = v.object({
   name: v.string(),
