@@ -161,22 +161,24 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
         return;
       }
 
-      // Before any middleware of Vite's own, or a framework's.
-      const { door } = await import("./outside");
+      // Before a framework's middlewares, and Vite's own but for the few it puts ahead of every plugin's, its host check among them.
+      const { door, doorstep, faceSets } = await import("./outside");
+      const outside = {
+        control: sandbox.url,
+        app,
+        port: (): number | undefined => {
+          const address = httpServer.address();
 
-      server.middlewares.use(
-        door({
-          control: sandbox.url,
-          app,
-          port: () => {
-            const address = httpServer.address();
+          return typeof address === "object" && address !== null
+            ? address.port
+            : undefined;
+        },
+        faces: faceSets()
+      };
 
-            return typeof address === "object" && address !== null
-              ? address.port
-              : undefined;
-          }
-        })
-      );
+      // In front of Vite altogether: it refuses a host it doesn't know before any middleware, and takes WebSockets where no middleware sees them.
+      doorstep(httpServer, outside);
+      server.middlewares.use(door(outside));
 
       // Who can sign in, and with what, where someone about to is looking: with the dev server's addresses. The sandbox's passwords are nobody's secret.
       if (accounts.length > 0) {
