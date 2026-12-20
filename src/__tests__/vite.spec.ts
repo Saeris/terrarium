@@ -22,6 +22,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { loadConfig, provision, type TerrariumConfig } from "../config";
 import { doorstep, faceSets, type FaceSets } from "../outside";
 import { signIn } from "../playwright";
+import { share, type Viewer } from "../share";
 import { isRunning, startServer, type Server } from "../server";
 import type { Account, EngineName } from "../terrarium";
 import { terrarium } from "../vite";
@@ -705,6 +706,193 @@ describe("the Vite plugin", () => {
         await server.close();
       }
     }, 60_000);
+
+    // The whole of what a teammate does with a shared link, in a real browser: nothing until they're invited and the developer admits them, then the app, a sign-in at the account's own address (each a host of its own, which a cookie doesn't span, so the gate hands them a pass each way), hot reloading, and nothing again once they're let go.
+    it.each<EngineName>(["cirrus", "reference"])(
+      "lets a viewer in by invitation and the host's approval, through a sign-in at another of the share's addresses and hot reloading, on %s",
+      async (engine) => {
+        if (engine === "reference" && !REFERENCE_BUILT) {
+          throw new Error(
+            "dist/reference-child.mjs is missing: build with `vp pack` before testing the reference PDS."
+          );
+        }
+
+        const name = `${engine}-scripted`;
+        const account =
+          running.terrarium.account(name) ??
+          (await running.terrarium.createAccount({
+            name,
+            ...(engine === "reference" && { engine })
+          }));
+        const pds = new URL(account.endpoint).hostname;
+
+        await writeFile(
+          join(root, "hot.html"),
+          "<!doctype html><html><head><title>Hot</title></head><body></body></html>"
+        );
+
+        const devPort = await freePorts();
+        const sets = faceSets();
+        /** Every request that reached the dev server's middlewares, as they read it. */
+        const reached: string[] = [];
+        const server = await develop(
+          root,
+          { port, app: "web.internal" },
+          { host: "127.0.0.1", port: devPort, strictPort: true },
+          [
+            atFaces(running.url, sets),
+            {
+              name: "what-reaches-the-app",
+              configureServer({ middlewares }) {
+                middlewares.use((request, _, next) => {
+                  reached.push(
+                    `${request.url ?? ""} ${request.rawHeaders.join(" ")}`
+                  );
+                  next();
+                });
+              }
+            },
+            scriptedSignIn("web.internal", () => account)
+          ]
+        );
+
+        await server.listen();
+        await vi.waitFor(() => {
+          expect(running.apps.list()).toHaveLength(1);
+        });
+
+        await using tunnel = await standIn(devPort, TUNNELS);
+        const set = tunnels(tunnel.port, [], { secure: true });
+        const knocked: Viewer[] = [];
+        await using shared = share({
+          sets,
+          faces: async () => ({
+            ...set,
+            async [Symbol.asyncDispose]() {
+              // The stand-in is let go of above.
+            }
+          }),
+          on: (event) => {
+            if (event.type === "knocking") {
+              knocked.push(event.viewer);
+            }
+          }
+        });
+
+        await shared.open();
+
+        const browser = await chromium.launch(TUNNELLED_CHROMIUM);
+
+        try {
+          const page = await browser.newPage({ ignoreHTTPSErrors: true });
+          const hot: { host: string; connected: boolean; closed: boolean }[] =
+            [];
+
+          page.on("websocket", (socket) => {
+            const seen = {
+              host: new URL(socket.url()).host,
+              connected: false,
+              closed: false
+            };
+
+            hot.push(seen);
+            socket.on("framereceived", ({ payload }) => {
+              if (String(payload).includes('"type":"connected"')) {
+                seen.connected = true;
+              }
+            });
+            socket.on("close", () => {
+              seen.closed = true;
+            });
+          });
+
+          // Before an invitation: nothing, not the app, not Vite's client with its token, not the project's files, not hot reloading.
+          for (const path of [
+            "/",
+            "/@vite/client",
+            `/@fs/${root.replaceAll("\\", "/")}/hot.html`,
+            "/hot.html"
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one page after another.
+            const refused = await page.goto(`${set.app}${path}`);
+
+            expect(refused?.status()).toBe(403);
+          }
+
+          await expect(
+            page.evaluate(
+              async (url) =>
+                new Promise((resolve) => {
+                  const socket = new WebSocket(url, "vite-hmr");
+
+                  socket.addEventListener("open", () => {
+                    resolve("open");
+                  });
+                  socket.addEventListener("error", () => {
+                    resolve("refused");
+                  });
+                }),
+              `${set.app.replace("https:", "wss:")}/?token=any`
+            )
+          ).resolves.toBe("refused");
+          expect(reached).toEqual([]);
+
+          await page.goto(shared.invite().url);
+          await page.getByRole("button", { name: "Ask to join" }).click();
+          await page.getByText("Waiting to be let in").waitFor();
+          await vi.waitFor(() => {
+            expect(knocked).toHaveLength(1);
+          });
+          expect(knocked[0]?.userAgent).toContain("Chrome");
+
+          shared.admit(knocked[0]?.id ?? 0);
+          await page.waitForURL(`${set.app}/`, { timeout: 10_000 });
+
+          await page.getByRole("button", { name: "Sign in" }).click();
+          await signIn(page, {
+            ...account,
+            endpoint:
+              tunnels(tunnel.port, [pds], { secure: true }).origin(pds) ?? ""
+          });
+
+          expect(new URL(page.url()).origin).toBe(set.app);
+          await expect(page.locator("body").innerText()).resolves.toBe(
+            `Signed in as ${account.did}`
+          );
+
+          await page.goto(`${set.app}/hot.html`);
+          await vi.waitFor(
+            () => {
+              expect(hot.filter(({ connected }) => connected)).toMatchObject([
+                { host: new URL(set.app).host }
+              ]);
+            },
+            { timeout: 15_000 }
+          );
+
+          // Nothing of the gate's ever reached the app.
+          expect(
+            reached.filter(
+              (seen) =>
+                seen.includes("terrarium-pass") ||
+                seen.includes("__Host-terrarium")
+            )
+          ).toEqual([]);
+
+          shared.revoke(knocked[0]?.id ?? 0);
+          await vi.waitFor(() => {
+            expect(hot.every(({ closed }) => closed)).toBe(true);
+          });
+          await expect(
+            page.goto(`${set.app}/hot.html`).then((answer) => answer?.status())
+          ).resolves.toBe(403);
+        } finally {
+          await browser.close();
+          await server.close();
+        }
+      },
+      120_000
+    );
 
     // A Worker's requests are made in workerd, which nothing the plugin does to the dev server's own process reaches. So the Worker's entry, as `@cloudflare/vite-plugin` writes it, is made to point the Worker's `fetch` at the sandbox before the Worker's own code runs.
     it("points a Worker under @cloudflare/vite-plugin at the sandbox, first thing in its entry", async () => {
