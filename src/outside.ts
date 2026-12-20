@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { EventEmitter } from "node:events";
 import { request as forward, IncomingMessage, ServerResponse } from "node:http";
+import { Duplex } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import {
   isSandboxHost,
@@ -535,7 +536,7 @@ const face = async (
 };
 
 /** Where a request from outside arrived: at one of a set's addresses, for the app or for another of the sandbox's hosts. */
-interface Arrival {
+export interface Arrival {
   readonly faces: Faces;
   /** The other host it's for, or undefined when it's for the app. */
   readonly host: string | undefined;
@@ -556,31 +557,68 @@ const arrivalAt = (faces: Faces, authority: string): Arrival | undefined => {
     : undefined;
 };
 
+/** A request a gate lets in, as the viewer it's from. */
+export interface Entering {
+  readonly to: "enter";
+  /** `url`, at another of the set's addresses the door is sending the viewer to, made to let them in there too: each address is a host of its own, which nothing the browser holds for this one reaches. */
+  cross(url: URL): string;
+  /** Keep hold of a WebSocket the viewer opened, to close it once they're let in no longer. */
+  hold(socket: Duplex): void;
+}
+
+/** What a gate decides of a request at one of its set's addresses: let in, answered by the gate itself (with a page of its own, say, which a WebSocket is never given: it's turned away), or turned away. */
+export type Admission =
+  | Entering
+  | { readonly to: "answer"; answer(response: ServerResponse): void }
+  | { readonly to: "refuse" };
+
+/**
+ * What stands in front of a set of the door's faces. Anyone who gets through reaches the whole sandbox, every account's password is `password`, and the dev server serves the project's source, so nothing at a set's address goes anywhere until its gate has decided on it. The gate is asked about every request and every WebSocket before the door, the dev server or the sandbox sees it, and whatever it reads of a request that's its own, such as a cookie, it takes out of one it lets in.
+ */
+export interface Gate {
+  /** Decide on `request`, arriving at `at`. */
+  admit(request: IncomingMessage, at: Arrival): Admission | Promise<Admission>;
+}
+
+/** Where a request arrived among a set's addresses, and the gate in front of them. */
+export interface Arriving extends Arrival {
+  readonly gate: Gate;
+}
+
 /** The sets of faces a door answers at beside its own at `.localhost`, which come and go while the dev server runs, as tunnels do. */
 export interface FaceSets {
-  /** Answer at `faces`' addresses until what this returns is called, or disposed of. */
-  add(faces: Faces): (() => void) & Disposable;
+  /** Answer at `faces`' addresses, behind `gate`, until what this returns is called, or disposed of. */
+  add(faces: Faces, gate: Gate): (() => void) & Disposable;
   /** Where a request arriving with `Host: authority` arrived, if at one of these sets' addresses. */
-  find(authority: string): Arrival | undefined;
+  find(authority: string): Arriving | undefined;
 }
 
 export const faceSets = (): FaceSets => {
-  const sets = new Set<Faces>();
+  const sets = new Set<{ readonly faces: Faces; readonly gate: Gate }>();
 
   return {
-    add(faces) {
-      sets.add(faces);
+    add(faces, gate) {
+      // Checked here as well as by its type: a set with no gate would let anyone into everything.
+      if (typeof (gate as Partial<Gate> | undefined)?.admit !== "function") {
+        throw new TypeError(
+          "terrarium: a set of faces is answered at only behind a gate."
+        );
+      }
+
+      const set = { faces, gate };
+
+      sets.add(set);
 
       return undoing(() => {
-        sets.delete(faces);
+        sets.delete(set);
       });
     },
     find(authority) {
-      for (const faces of sets) {
+      for (const { faces, gate } of sets) {
         const arrival = arrivalAt(faces, authority);
 
         if (arrival !== undefined) {
-          return arrival;
+          return { ...arrival, gate };
         }
       }
 
@@ -647,7 +685,7 @@ export const door =
   };
 
 /** Change a request's headers wherever what reads it next may read them, `headers` or `rawHeaders`: `change` gives a header's new value, or undefined to leave it out. */
-const rewrite = (
+export const rewrite = (
   request: IncomingMessage,
   change: (name: string, value: string) => string | undefined
 ): void => {
@@ -726,12 +764,13 @@ const present = (
   );
 };
 
-/** Send the browser on from `GO` to the address `to`, one of the sandbox's addresses, has among `faces`: the app's address there, or the one another of its hosts has, given one if it has none yet. Anything but one of the sandbox's hosts is turned down, so the path sends a browser nowhere but the set it's in. */
+/** Send the browser on from `GO` to the address `to`, one of the sandbox's addresses, has among `faces`: the app's address there, or the one another of its hosts has, given one if it has none yet, by way of `onward`. Anything but one of the sandbox's hosts is turned down, so the path sends a browser nowhere but the set it's in. */
 const go = async (
   faces: Faces,
   app: string | undefined,
   request: IncomingMessage,
-  response: ServerResponse
+  response: ServerResponse,
+  onward: (location: string) => string
 ): Promise<void> => {
   const to =
     new URL(request.url ?? "/", "http://localhost").searchParams.get("to") ??
@@ -762,7 +801,7 @@ const go = async (
 
     response
       .writeHead(302, {
-        location: `${origin}${url.pathname}${url.search}${url.hash}`
+        location: onward(`${origin}${url.pathname}${url.search}${url.hash}`)
       })
       .end();
   } catch (error) {
@@ -774,8 +813,33 @@ const go = async (
   }
 };
 
+/** What anything a gate turns away is answered with: the same every time, so it says nothing of the project, the sandbox, or why. */
+export const REFUSAL = "This address is open only to those invited to it.\n";
+
+const refuse = (response: ServerResponse): void => {
+  response
+    .writeHead(403, {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer"
+    })
+    .end(REFUSAL);
+};
+
+/** What `arriving`'s gate decides of `request`: turned away if the gate fails to decide. */
+const admission = async (
+  { gate, ...at }: Arriving,
+  request: IncomingMessage
+): Promise<Admission> => {
+  try {
+    return await gate.admit(request, at);
+  } catch {
+    return { to: "refuse" };
+  }
+};
+
 /**
- * The door's step, in front of everything the dev server does with a request or a WebSocket, Vite's refusal of a host it doesn't know included: what arrives at another set's address is seen to here. The door's path is answered, and so is another of the sandbox's hosts, as the door answers at `.localhost`; a request for the app goes on as a browser on this machine would make it, and leaves with the set's addresses. A WebSocket for the app, such as Vite's hot reloading, goes on in the same way. Anything at no set's address goes on as it came.
+ * The door's step, in front of everything the dev server does with a request or a WebSocket, Vite's refusal of a host it doesn't know included: what arrives at another set's address is seen to here, once the set's gate has let it in. The door's path is answered, and so is another of the sandbox's hosts, as the door answers at `.localhost`; a request for the app goes on as a browser on this machine would make it, and leaves with the set's addresses. A WebSocket for the app, such as Vite's hot reloading, goes on in the same way. Anything at no set's address goes on as it came.
  */
 export const doorstep = (
   server: EventEmitter,
@@ -785,16 +849,32 @@ export const doorstep = (
 
   const enter = (
     { faces: arrivedAt, host }: Arrival,
+    entering: Entering,
     listening: number,
     request: IncomingMessage,
     response: ServerResponse
-  ): boolean => {
-    const translate = translator(arrivedAt, app, listening);
+  ): void => {
+    const here = (request.headers.host ?? "").toLowerCase();
+    /** A location at another of the set's addresses, made to let the viewer in there. */
+    const onward = (location: string): string => {
+      if (!URL.canParse(location)) {
+        return location;
+      }
+
+      const url = new URL(location);
+
+      return url.host !== here && arrivalAt(arrivedAt, url.host) !== undefined
+        ? entering.cross(url)
+        : location;
+    };
+    const translated = translator(arrivedAt, app, listening);
+    const translate = (location: string): string =>
+      onward(translated(location));
 
     if (new URL(request.url ?? "/", "http://localhost").pathname === GO) {
-      void go(arrivedAt, app, request, response);
+      void go(arrivedAt, app, request, response, onward);
 
-      return true;
+      return;
     }
 
     if (host !== undefined) {
@@ -803,7 +883,7 @@ export const doorstep = (
       );
       void face(control, host, request, response, translate, STEER_BY_GO);
 
-      return true;
+      return;
     }
 
     present(request, arrivedAt, listening);
@@ -814,19 +894,57 @@ export const doorstep = (
       steerPages(response, STEER_BY_GO);
     }
 
-    return emit("request", request, response);
+    emit("request", request, response);
+  };
+
+  /** Whatever arrived at a set's address, once its gate has decided: only a request or a WebSocket it lets in goes on, and anything else is turned away. */
+  const decided = (
+    arrival: Arriving,
+    decision: Admission,
+    listening: number,
+    event: string | symbol,
+    request: IncomingMessage,
+    args: unknown[]
+  ): void => {
+    const [, second] = args;
+
+    if (second instanceof ServerResponse) {
+      if (event === "request" && decision.to === "enter") {
+        enter(arrival, decision, listening, request, second);
+      } else if (event === "request" && decision.to === "answer") {
+        decision.answer(second);
+      } else {
+        refuse(second);
+      }
+
+      return;
+    }
+
+    if (!(second instanceof Duplex)) {
+      return;
+    }
+
+    if (event !== "upgrade" || decision.to !== "enter") {
+      second.destroy();
+
+      return;
+    }
+
+    decision.hold(second);
+
+    if (arrival.host === undefined) {
+      present(request, arrival.faces, listening);
+    }
+
+    emit(event, ...args);
   };
 
   Object.defineProperty(server, "emit", {
     value: (event: string | symbol, ...args: unknown[]): boolean => {
-      const [request, second] = args;
+      const [request] = args;
       const listening = port();
 
-      if (
-        (event !== "request" && event !== "upgrade") ||
-        !(request instanceof IncomingMessage) ||
-        listening === undefined
-      ) {
+      if (!(request instanceof IncomingMessage) || listening === undefined) {
         return emit(event, ...args);
       }
 
@@ -836,16 +954,19 @@ export const doorstep = (
         return emit(event, ...args);
       }
 
-      // Everything at another set's address, WebSockets included, passes here, before the dev server or the sandbox has any of it.
-      if (second instanceof ServerResponse) {
-        return enter(arrival, listening, request, second);
-      }
+      // Everything at another set's address, WebSockets included, passes its gate here, before the door, the dev server or the sandbox has any of it.
+      void (async (): Promise<void> => {
+        decided(
+          arrival,
+          await admission(arrival, request),
+          listening,
+          event,
+          request,
+          args
+        );
+      })();
 
-      if (arrival.host === undefined) {
-        present(request, arrival.faces, listening);
-      }
-
-      return emit(event, ...args);
+      return true;
     },
     // As a method of the server's own would be, so whatever comes after can wrap it in turn.
     writable: true,

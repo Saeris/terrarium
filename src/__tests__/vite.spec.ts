@@ -27,7 +27,7 @@ import type { Account, EngineName } from "../terrarium";
 import { terrarium } from "../vite";
 import { freePorts, sandboxPorts } from "./ports";
 import { PROCESS_HOOK_MS } from "./hooks";
-import { standIn, tunnels } from "./tunnel";
+import { anyone, standIn, tunnels } from "./tunnel";
 
 /**
  * The Vite plugin is where an app says what sandbox it needs. `vite dev` must bring it up with the accounts and records named, reachable from the dev server's own process at the network's addresses, as the app's server code will look for them. The records are written every time, so the config stays what's there. A restart (an edited config) must not take the sandbox down under the new server, a sandbox someone else started must outlive the dev server, and Vitest's own server is left alone, since tests make their own sandboxes. The CLI reads the same options from the config file.
@@ -594,7 +594,7 @@ describe("the Vite plugin", () => {
         const browser = await chromium.launch(TUNNELLED_CHROMIUM);
 
         // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-        using _added = sets.add(set);
+        using _added = sets.add(set, anyone);
 
         try {
           const page = await browser.newPage({ ignoreHTTPSErrors: true });
@@ -665,7 +665,10 @@ describe("the Vite plugin", () => {
       const browser = await chromium.launch(TUNNELLED_CHROMIUM);
 
       // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-      using _added = sets.add(tunnels(tunnel.port, [], { secure: true }));
+      using _added = sets.add(
+        tunnels(tunnel.port, [], { secure: true }),
+        anyone
+      );
 
       try {
         const app = `app.${TUNNELS}:${String(tunnel.port)}`;

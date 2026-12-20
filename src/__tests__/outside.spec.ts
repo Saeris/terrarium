@@ -20,7 +20,7 @@ import {
   type DoorOptions,
   type FaceSets
 } from "../outside";
-import { standIn, tunnels, type Tunnels } from "./tunnel";
+import { anyone, standIn, tunnels, type Tunnels } from "./tunnel";
 
 /**
  * The door lets a browser outside the sandbox sign in at the dev server's own address. Where a redirect sends the browser it translates as the redirect leaves; where a page's own script sends it, it can only translate in the page, so it puts a script of its own in each HTML page it passes. That script must be there before the page's own scripts run, must be let run by the page's Content-Security-Policy, and must leave alone everything that isn't a navigation to the sandbox. Whatever isn't an HTML page has to leave the door exactly as it came, since the door stands in front of everything a dev server serves.
@@ -281,7 +281,7 @@ const throughTunnel = async <T>(
 
           const set = tunnels(tunnel.port, hosts);
 
-          using remove = sets.add(set);
+          using remove = sets.add(set, anyone);
 
           // Awaited here, so the stand-in is there for as long as it's used.
           const used = await use({
@@ -1123,7 +1123,7 @@ describe("the door", () => {
           });
 
           // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-          using _two = sets.add(two);
+          using _two = sets.add(two, anyone);
 
           const go = async (
             to: string,

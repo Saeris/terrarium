@@ -10,7 +10,7 @@ import { createServer as createSecureServer } from "node:https";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import forge from "node-forge";
-import type { Faces } from "../outside";
+import type { Faces, Gate } from "../outside";
 import { freePorts } from "./ports";
 
 /**
@@ -162,6 +162,15 @@ export const standIn = async (
       });
     }
   };
+};
+
+/** A gate that lets anyone in, for tests of what the door does with a request once it's in. Only ever here: nothing of Terrarium's own may answer at a set's addresses without a gate that decides. */
+export const anyone: Gate = {
+  admit: () => ({
+    to: "enter",
+    cross: (url) => url.href,
+    hold: () => undefined
+  })
 };
 
 export interface Tunnels extends Faces {
