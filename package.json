@@ -59,6 +59,14 @@
       "types": "./dist/vitest.d.mts",
       "default": "./dist/vitest.mjs"
     },
+    "./vitest/setup": {
+      "types": "./dist/vitest-setup.d.mts",
+      "default": "./dist/vitest-setup.mjs"
+    },
+    "./intercept": {
+      "types": "./dist/intercept.d.mts",
+      "default": "./dist/intercept.mjs"
+    },
     "./oauth": {
       "types": "./dist/oauth.d.mts",
       "default": "./dist/oauth.mjs"
