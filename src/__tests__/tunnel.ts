@@ -11,10 +11,11 @@ import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import forge from "node-forge";
 import type { Faces, Gate } from "../outside";
+import type { Opening } from "../share";
 import { freePorts } from "./ports";
 
 /**
- * A stand-in for tunnels such as `cloudflared`'s, in front of a dev server on this machine. A tunnel's public address is a name of its own, which it sends a request on with, as it was asked for: so does this, for every name it's asked for at its one port. And it says what a tunnel says of its hop, that the browser asked over `https`, and from where. It carries WebSockets too, as a tunnel does.
+ * A stand-in for tunnels such as `cloudflared`'s, in front of what listens on this machine. A tunnel's public address is a name of its own, which it sends a request on with, as it was asked for, to the one port it was given: so does this, for every name it's asked for at its one port, each to where that name's tunnel leads. And it says what a tunnel says of its hop, that the browser asked over `https`, and from where. It carries WebSockets too, as a tunnel does.
  *
  * A browser is given it over `https` too, as a tunnel's address is, with a certificate it's told to ignore: over plain `http` at a name that isn't `localhost`, Chromium leaves out the `Sec-Fetch-*` headers the reference PDS's sign-in page wants, and keeps no `Secure` cookie.
  */
@@ -60,14 +61,26 @@ const onward = (incoming: IncomingMessage): IncomingHttpHeaders => ({
 /** Headers that describe one hop, which this one says for itself. */
 const HOP = new Set(["connection", "keep-alive", "transfer-encoding"]);
 
-/** A stand-in at a port of its own, in front of the dev server at `target`: over `https` for the names under `secure`, or plain `http`. */
+/** Where each address's tunnel leads: a port on this machine, by the address as a browser names it. */
+export type Routes = (authority: string) => number | undefined;
+
+/** A stand-in at a port of its own, with tunnels to where `routes` says: over `https` for the names under `secure`, or plain `http`. */
 export const standIn = async (
-  target: number,
+  routes: Routes,
   secure?: string
 ): Promise<StandIn> => {
   const port = await freePorts();
   const upgraded = new Set<Duplex>();
   const handle: RequestListener = (incoming, outgoing) => {
+    const target = routes(incoming.headers.host ?? "");
+
+    // As Cloudflare says of a name no tunnel has.
+    if (target === undefined) {
+      outgoing.writeHead(530).end();
+
+      return;
+    }
+
     const asking = request(
       {
         host: "127.0.0.1",
@@ -88,6 +101,10 @@ export const standIn = async (
         }
 
         outgoing.writeHead(answer.statusCode ?? 502, raw);
+        // Cut short on the way: so is what the browser gets.
+        answer.on("error", () => {
+          outgoing.destroy();
+        });
         answer.pipe(outgoing);
       }
     );
@@ -103,6 +120,14 @@ export const standIn = async (
       : createSecureServer(certificate(secure), handle);
 
   server.on("upgrade", (incoming: IncomingMessage, socket: Duplex, head) => {
+    const target = routes(incoming.headers.host ?? "");
+
+    if (target === undefined) {
+      socket.destroy();
+
+      return;
+    }
+
     const asking = request({
       host: "127.0.0.1",
       port: target,
@@ -174,44 +199,79 @@ export const anyone: Gate = {
   })
 };
 
-export interface Tunnels extends Faces {
-  /** Every host a tunnel was opened for, in order. */
+export interface Tunnels extends Faces, AsyncDisposable {
+  /** Every host a tunnel was opened for once the set was there, in order. */
   readonly opened: readonly string[];
 }
 
-/** The faces tunnels give the sandbox's hosts through a stand-in at `port`: the app at `app.<domain>`, and each host at a name of its own under `<domain>`, as each tunnel has an address of its own, over `https` when the stand-in is. `hosts` have one already; any other is given one when it's asked for, after a moment, as a tunnel takes a moment to open. */
-export const tunnels = (
+interface Naming {
+  /** What the tunnels' names are under. */
+  readonly domain?: string;
+  /** Whether they're reached over `https`. */
+  readonly secure?: boolean;
+}
+
+/** The address a tunnel to `host` has through a stand-in at `port`. */
+export const addressOf = (
   port: number,
-  hosts: readonly string[] = [],
-  { domain = "tunnel.example", secure = false } = {}
-): Tunnels => {
-  const origins = new Map<string, string>();
-  const opened: string[] = [];
-  const scheme = secure ? "https" : "http";
+  host: string,
+  { domain = "tunnel.example", secure = false }: Naming = {}
+): string =>
+  `${secure ? "https" : "http"}://${host.replaceAll(".", "-")}.${domain}:${String(port)}`;
 
-  const give = (host: string): string => {
-    const origin = `${scheme}://${host.replaceAll(".", "-")}.${domain}:${String(port)}`;
+/** Where the tunnels of the sets below lead, for a stand-in to follow. */
+export const switchboard = (): Map<string, number> => new Map();
 
-    origins.set(host, origin);
+/** Tunnels through a stand-in at `port`, which follows `board`, each leading to an entrance of its own: the app's at `app.<domain>`, and each other host's at a name of its own, as each tunnel has an address of its own. `hosts` have one from the start; any other is given one when it's asked for, after a moment, as a tunnel takes a moment to open. */
+export const tunnels =
+  (
+    port: number,
+    board: Map<string, number>,
+    hosts: readonly string[] = [],
+    naming: Naming = {}
+  ) =>
+  async ({ listen }: Pick<Opening, "listen">): Promise<Tunnels> => {
+    const origins = new Map<string, string>();
+    const opened: string[] = [];
 
-    return origin;
+    const give = async (host?: string): Promise<string> => {
+      const origin = addressOf(port, host ?? "app", naming);
+      const { target } = await listen(host);
+
+      board.set(new URL(origin).host, Number(new URL(target).port));
+
+      if (host !== undefined) {
+        origins.set(host, origin);
+      }
+
+      return origin;
+    };
+
+    const app = await give();
+
+    for (const host of hosts) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another, in order.
+      await give(host);
+    }
+
+    return {
+      opened,
+      app,
+      origin: (host) => origins.get(host),
+      async open(host) {
+        opened.push(host);
+        await delay(10);
+
+        return give(host);
+      },
+      host: (authority) =>
+        [...origins].find(
+          ([, origin]) => new URL(origin).host === authority
+        )?.[0],
+      async [Symbol.asyncDispose]() {
+        for (const origin of [app, ...origins.values()]) {
+          board.delete(new URL(origin).host);
+        }
+      }
+    };
   };
-
-  for (const host of hosts) {
-    give(host);
-  }
-
-  return {
-    opened,
-    app: `${scheme}://app.${domain}:${String(port)}`,
-    origin: (host) => origins.get(host),
-    async open(host) {
-      opened.push(host);
-      await delay(10);
-
-      return give(host);
-    },
-    host: (authority) =>
-      [...origins].find(([, origin]) => new URL(origin).host === authority)?.[0]
-  };
-};

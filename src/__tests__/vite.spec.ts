@@ -20,7 +20,7 @@ import {
 } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { loadConfig, provision, type TerrariumConfig } from "../config";
-import { doorstep, faceSets, type FaceSets } from "../outside";
+import { entrance, type Inside } from "../outside";
 import { signIn } from "../playwright";
 import { share, type Viewer } from "../share";
 import { isRunning, startServer, type Server } from "../server";
@@ -28,7 +28,14 @@ import type { Account, EngineName } from "../terrarium";
 import { terrarium } from "../vite";
 import { freePorts, sandboxPorts } from "./ports";
 import { PROCESS_HOOK_MS } from "./hooks";
-import { anyone, standIn, tunnels } from "./tunnel";
+import {
+  addressOf,
+  anyone,
+  standIn,
+  switchboard,
+  tunnels,
+  type Tunnels
+} from "./tunnel";
 
 /**
  * The Vite plugin is where an app says what sandbox it needs. `vite dev` must bring it up with the accounts and records named, reachable from the dev server's own process at the network's addresses, as the app's server code will look for them. The records are written every time, so the config stays what's there. A restart (an edited config) must not take the sandbox down under the new server, a sandbox someone else started must outlive the dev server, and Vitest's own server is left alone, since tests make their own sandboxes. The CLI reads the same options from the config file.
@@ -183,28 +190,55 @@ const scriptedSignIn = (host: string, account: () => Account): Plugin => {
   };
 };
 
-/** The door's step in front of the dev server, answering at `sets` of faces beside the door's own, for the app at `web.internal`: the plugin's own step has none until tunnels give it some. */
-const atFaces = (control: string, sets: FaceSets): Plugin => ({
-  name: "at-other-faces",
-  configureServer({ httpServer }) {
-    if (httpServer === null) {
-      return;
-    }
+/** `server`, the app at `web.internal`, as an entrance leads into it, with the sandbox at `control`. */
+const insideOf = (server: ViteDevServer, control: string): Inside => {
+  const { httpServer } = server;
 
-    doorstep(httpServer, {
-      control,
-      app: "web.internal",
-      port: () => {
-        const address = httpServer.address();
-
-        return typeof address === "object" && address !== null
-          ? address.port
-          : undefined;
-      },
-      faces: sets
-    });
+  if (httpServer === null) {
+    throw new Error("The dev server has no address of its own.");
   }
-});
+
+  return {
+    server: httpServer,
+    control,
+    app: "web.internal",
+    port: () => {
+      const address = httpServer.address();
+
+      return typeof address === "object" && address !== null
+        ? address.port
+        : undefined;
+    }
+  };
+};
+
+/** The set of addresses `faces` gives for a dev server, with nobody turned away. */
+const openTo = async (
+  faces: ReturnType<typeof tunnels>,
+  inside: Inside
+): Promise<Tunnels> => {
+  const entrances = new AsyncDisposableStack();
+  let set: Tunnels | undefined;
+
+  set = entrances.use(
+    await faces({
+      listen: async (host) =>
+        entrances.use(
+          await entrance({
+            gate: anyone,
+            host,
+            faces: () => set,
+            inside: () => inside
+          })
+        )
+    })
+  );
+
+  return {
+    ...set,
+    [Symbol.asyncDispose]: async () => entrances.disposeAsync()
+  };
+};
 
 /** Where the stand-in's tunnels are: every name under it is this machine to the browser the tests launch, as a tunnel's address leads here. */
 const TUNNELS = "tunnel.example";
@@ -574,15 +608,11 @@ describe("the Vite plugin", () => {
           }));
         const pds = new URL(account.endpoint).hostname;
         const devPort = await freePorts();
-        const sets = faceSets();
         const server = await develop(
           root,
           { port, app: "web.internal" },
           { host: "127.0.0.1", port: devPort, strictPort: true },
-          [
-            scriptedSignIn("web.internal", () => account),
-            atFaces(running.url, sets)
-          ]
+          [scriptedSignIn("web.internal", () => account)]
         );
 
         await server.listen();
@@ -590,12 +620,14 @@ describe("the Vite plugin", () => {
           expect(running.apps.list()).toHaveLength(1);
         });
 
-        await using tunnel = await standIn(devPort, TUNNELS);
-        const set = tunnels(tunnel.port, [], { secure: true });
-        const browser = await chromium.launch(TUNNELLED_CHROMIUM);
+        const board = switchboard();
 
-        // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-        using _added = sets.add(set, anyone);
+        await using tunnel = await standIn((at) => board.get(at), TUNNELS);
+        await using set = await openTo(
+          tunnels(tunnel.port, board, [], { secure: true }),
+          insideOf(server, running.url)
+        );
+        const browser = await chromium.launch(TUNNELLED_CHROMIUM);
 
         try {
           const page = await browser.newPage({ ignoreHTTPSErrors: true });
@@ -612,8 +644,7 @@ describe("the Vite plugin", () => {
           // Her PDS's own page, at the address its tunnel was given when the app's page went there.
           await signIn(page, {
             ...account,
-            endpoint:
-              tunnels(tunnel.port, [pds], { secure: true }).origin(pds) ?? ""
+            endpoint: addressOf(tunnel.port, pds, { secure: true })
           });
 
           const at = [set.app, set.origin(pds)];
@@ -639,7 +670,7 @@ describe("the Vite plugin", () => {
     );
 
     // Through a tunnel, hot reloading's WebSocket opens at the tunnel's address: a host Vite doesn't know, so refuses, and where no middleware sees it. The door's step lets it in as one from this machine, and only at a set's address.
-    it("connects hot reloading through another set's address, while Vite still refuses a host in no set", async () => {
+    it("connects hot reloading through another set's address, while Vite still refuses a host it doesn't know at its own port", async () => {
       const hot = join(root, "hot");
 
       await mkdir(hot, { recursive: true });
@@ -649,12 +680,10 @@ describe("the Vite plugin", () => {
       );
 
       const devPort = await freePorts();
-      const sets = faceSets();
       const server = await develop(
         hot,
         { port, app: "web.internal" },
-        { host: "127.0.0.1", port: devPort, strictPort: true },
-        [atFaces(running.url, sets)]
+        { host: "127.0.0.1", port: devPort, strictPort: true }
       );
 
       await server.listen();
@@ -662,14 +691,14 @@ describe("the Vite plugin", () => {
         expect(running.apps.list()).toHaveLength(1);
       });
 
-      await using tunnel = await standIn(devPort, TUNNELS);
-      const browser = await chromium.launch(TUNNELLED_CHROMIUM);
+      const board = switchboard();
 
-      // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-      using _added = sets.add(
-        tunnels(tunnel.port, [], { secure: true }),
-        anyone
+      await using tunnel = await standIn((at) => board.get(at), TUNNELS);
+      await using set = await openTo(
+        tunnels(tunnel.port, board, [], { secure: true }),
+        insideOf(server, running.url)
       );
+      const browser = await chromium.launch(TUNNELLED_CHROMIUM);
 
       try {
         const app = `app.${TUNNELS}:${String(tunnel.port)}`;
@@ -696,11 +725,10 @@ describe("the Vite plugin", () => {
         // At the tunnel's address, not by Vite's fallback straight to the dev server's own.
         expect(opened).toEqual([app]);
 
-        const stranger = await page.goto(
-          `https://stranger.${TUNNELS}:${String(tunnel.port)}/`
-        );
-
-        expect(stranger?.status()).toBe(403);
+        // The set's own address included: it's nothing to the dev server's own port.
+        await expect(
+          browse(devPort, new URL(set.app).host, "/")
+        ).resolves.toMatchObject({ status: 403 });
       } finally {
         await browser.close();
         await server.close();
@@ -732,7 +760,6 @@ describe("the Vite plugin", () => {
         );
 
         const devPort = await freePorts();
-        const sets = faceSets();
         /** Every request that reached the dev server's middlewares, as they read it. */
         const reached: string[] = [];
         const server = await develop(
@@ -740,7 +767,6 @@ describe("the Vite plugin", () => {
           { port, app: "web.internal" },
           { host: "127.0.0.1", port: devPort, strictPort: true },
           [
-            atFaces(running.url, sets),
             {
               name: "what-reaches-the-app",
               configureServer({ middlewares }) {
@@ -761,17 +787,17 @@ describe("the Vite plugin", () => {
           expect(running.apps.list()).toHaveLength(1);
         });
 
-        await using tunnel = await standIn(devPort, TUNNELS);
-        const set = tunnels(tunnel.port, [], { secure: true });
+        const board = switchboard();
+
+        await using tunnel = await standIn((at) => board.get(at), TUNNELS);
+        const inside = insideOf(server, running.url);
+        const set = {
+          app: addressOf(tunnel.port, "app", { secure: true })
+        };
         const knocked: Viewer[] = [];
         await using shared = share({
-          sets,
-          faces: async () => ({
-            ...set,
-            async [Symbol.asyncDispose]() {
-              // The stand-in is let go of above.
-            }
-          }),
+          inside: () => inside,
+          faces: tunnels(tunnel.port, board, [], { secure: true }),
           on: (event) => {
             if (event.type === "knocking") {
               knocked.push(event.viewer);
@@ -849,14 +875,13 @@ describe("the Vite plugin", () => {
             userAgent: expect.stringContaining("Chrome")
           });
 
-          shared.admit(knocked[0]?.id ?? 0);
+          shared.admit(knocked[0]?.id ?? "");
           await page.waitForURL(`${set.app}/`, { timeout: 10_000 });
 
           await page.getByRole("button", { name: "Sign in" }).click();
           await signIn(page, {
             ...account,
-            endpoint:
-              tunnels(tunnel.port, [pds], { secure: true }).origin(pds) ?? ""
+            endpoint: addressOf(tunnel.port, pds, { secure: true })
           });
 
           expect(new URL(page.url()).origin).toBe(set.app);
@@ -883,7 +908,7 @@ describe("the Vite plugin", () => {
             )
           ).toEqual([]);
 
-          shared.revoke(knocked[0]?.id ?? 0);
+          shared.revoke(knocked[0]?.id ?? "");
           await vi.waitFor(() => {
             expect(hot.every(({ closed }) => closed)).toBe(true);
           });

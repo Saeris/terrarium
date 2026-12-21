@@ -1,18 +1,22 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
+import { isIP } from "node:net";
 import { once } from "./lifetime";
 import {
+  entrance,
   rewrite,
   type Admission,
+  type Arrival,
   type Entering,
+  type Entrance,
   type Faces,
-  type FaceSets,
-  type Gate
+  type Gate,
+  type Inside,
+  type Open
 } from "./outside";
 
 /**
- * Sharing the dev server with someone on another device, as a link to what's being worked on: the door answers at a set of outside addresses, such as tunnels', behind a gate that lets in only those the developer invited and, unless they say otherwise, admitted. Whoever gets in reaches the whole sandbox, every account in it, and through the dev server the project's source, so the gate stands in front of all of it.
+ * Sharing the dev server with someone on another device, as a link to what's being worked on: the share has a set of outside addresses, such as tunnels', each reaching an entrance of its own (`entrance`), and in front of every one the same gate, which lets in only those the developer invited and, unless they say otherwise, admitted. Whoever gets in reaches the whole sandbox, every account in it, and through the dev server the project's source, so the gate stands in front of all of it.
  *
  * An invitation is a link to the share's app address, like a preview link passed among teammates: good for anyone, for as long as the share is open, since nobody gets in without the developer admitting them; or, where the developer lets everyone in without asking, good once and for ten minutes; either unless said otherwise. Redeeming it, with a name the viewer gives if they like, makes the browser a viewer, who knocks until the developer admits or denies them. An admitted viewer has a cookie at each of the share's addresses: each is a host of its own, which no cookie spans, so whenever the door sends the viewer from one address to another it hands them a pass, good once, for a minute, and only there, which the gate there exchanges for a cookie of its own before anything else sees it. Every secret is 32 random bytes, kept only as its digest, and compared in constant time.
  *
@@ -31,6 +35,18 @@ const PASS = "terrarium-pass";
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
+
+/** How long a knock waits for the developer, before it's as if it never was. */
+const KNOCK_LASTS = 10 * MINUTE;
+
+/** The most viewers that wait at once: more than anyone would let in one by one, and few enough that a link passed around can't fill the terminal, or the memory, with knocks. */
+const WAITING_MOST = 20;
+
+/** The most viewers a share has at once, waiting and let in, where an invitation lets in whoever holds it. */
+const VIEWERS_MOST = 100;
+
+/** The most addresses a share has: the app's, and one for each of the sandbox's hosts a sign-in goes to. Each is a tunnel, so a process and a request to whoever runs the tunnels, which anyone let in can ask for by naming a host. */
+export const ADDRESSES_MOST = 10;
 
 /** How long a pass is good for: as long as a browser takes to follow a redirect, with room to spare. */
 const PASS_LASTS = MINUTE;
@@ -152,45 +168,58 @@ export type Identity =
 
 /** Someone who redeemed an invitation, as the developer sees them. */
 export interface Viewer {
-  /** What the developer and the share name them by, for as long as the share is open: not a secret. */
-  readonly id: number;
+  /** What they're named by, to the developer and to anything built on the share: random, so no two are the same, in this share or another, and not a secret. */
+  readonly id: string;
   readonly state: ViewerState;
   readonly identity: Identity;
   /** What their browser said it is. */
   readonly userAgent: string | undefined;
-  /** Where the tunnel says their request came from, in `cf-connecting-ip`, as Cloudflare's does: nothing but the tunnel vouches for it. */
+  /** The address the tunnel says their request came from, in `cf-connecting-ip`, as Cloudflare's does: nothing but the tunnel vouches for it. */
   readonly from: string | undefined;
-  /** When they redeemed their invitation, and when they're let in no longer, in milliseconds since the epoch. */
+  /** When they redeemed their invitation, and when their knock goes unanswered or, once they're let in, their time is up, in milliseconds since the epoch. */
   readonly since: number;
   readonly expires: number;
 }
 
 /** A viewer as the share holds them. */
 interface Held {
-  readonly id: number;
+  readonly id: string;
   state: ViewerState;
   readonly identity: Identity;
   readonly userAgent: string | undefined;
   readonly from: string | undefined;
   readonly since: number;
-  readonly expires: number;
-  /** Their WebSockets, closed when they're let in no longer. */
-  readonly sockets: Set<Duplex>;
+  expires: number;
+  /** What they have open, WebSockets and responses on their way, closed when they're let in no longer. */
+  readonly open: Set<Open>;
   /** Their expiry, once it's set. */
   timer?: Disposable;
 }
 
-/** What a share tells of itself as it happens: its opening, with the app's address, its closing, and every viewer's every step. */
+/** What a share tells of itself as it happens: its opening, with the app's address, its closing, one of the sandbox's hosts it couldn't get an address for when a viewer was sent there, and every viewer's every step. */
 export type ShareEvent =
   | { readonly type: "opened"; readonly app: string }
   | { readonly type: "closed" }
+  | {
+      readonly type: "unreachable";
+      readonly host: string;
+      readonly error: unknown;
+    }
   | { readonly type: ViewerState; readonly viewer: Viewer };
 
+/** What a share gives whoever finds it addresses. */
+export interface Opening {
+  /** Open the entrance for `host`, one of the sandbox's, or for the app when it's undefined: where an address given to it has to lead, and nowhere else. It's the share's, which closes it, but one whose address never came can be disposed of sooner. */
+  listen(host: string | undefined): Promise<Entrance>;
+  /** Aborted when the share closes, whatever is still being opened. */
+  readonly signal: AbortSignal;
+}
+
 export interface ShareOptions {
-  /** The sets of faces the dev server's door answers at, which the share's join while it's open. */
-  readonly sets: FaceSets;
-  /** The share's addresses: asked for when it opens, and let go of when it closes. */
-  readonly faces: () => Promise<Faces & AsyncDisposable>;
+  /** The dev server the share leads into, while there is one. */
+  readonly inside: () => Inside | undefined;
+  /** The share's addresses, each given to an entrance: asked for when it opens, and let go of when it closes. */
+  readonly faces: (opening: Opening) => Promise<Faces & AsyncDisposable>;
   /** Whether a viewer who redeems an invitation waits for the developer to admit them, as they do unless this is false. */
   readonly approval?: boolean;
   /** How long a viewer is let in for, in milliseconds: 8 hours unless said. */
@@ -220,16 +249,16 @@ export interface Invitation {
 
 export interface Share extends AsyncDisposable {
   readonly state: ShareState;
-  /** Get the share's addresses and answer at them, behind the gate. */
+  /** Get the share's addresses, and let in at them whoever the gate does. */
   open(): Promise<void>;
-  /** Let every viewer go, closing their WebSockets, and let go of the share's addresses. */
+  /** Let every viewer go, closing whatever they have open, close the entrances, and let go of the share's addresses. */
   close(): Promise<void>;
   invite(options?: InviteOptions): Invitation;
-  /** Everyone who has redeemed an invitation, in the order they did. */
+  /** Everyone knocking or let in, in the order they came. */
   viewers(): Viewer[];
-  admit(id: number): void;
-  deny(id: number): void;
-  revoke(id: number): void;
+  admit(id: string): void;
+  deny(id: string): void;
+  revoke(id: string): void;
 }
 
 /** A viewer's cookie at one of the share's addresses. */
@@ -268,6 +297,9 @@ const page = (title: string, body: string, head = ""): string =>
 /** The most characters a viewer's name keeps. */
 const NAME_MOST = 40;
 
+/** The most characters kept of what a viewer's browser says it is: an ordinary browser's is about this long. */
+const BROWSER_MOST = 120;
+
 /** The most a redeeming form may be, in bytes: a name, and room to spare. */
 const FORM_MOST = 4096;
 
@@ -277,26 +309,33 @@ const INVITED = page(
   `<p>You've been invited to see a development server.</p><form method="post"><p><label>Your name, if you'd like to give one: <input name="name" maxlength="${String(NAME_MOST)}" autocomplete="nickname"></label></p><button>Ask to join</button></form>`
 );
 
-/** Who a viewer is, from the name they typed: what's left of it once anything that isn't text to read is taken out, which a terminal or a page could be tricked by (control and formatting characters, such as an escape or a right-to-left override), cut to `NAME_MOST` characters as a reader counts them, and to four times as many code units, however many marks are piled on one. Nothing at all is anonymous. */
-export const identityOf = (typed: string | null | undefined): Identity => {
-  const cleaned = (typed ?? "")
+/** What's left of text someone else wrote once anything that isn't text to read is taken out, which a terminal or a page could be tricked by (control and formatting characters, such as an escape or a right-to-left override), cut to `most` characters as a reader counts them, and to four times as many code units, however many marks are piled on one. */
+const readable = (written: string, most: number): string => {
+  const cleaned = written
+    // No more than could be kept of it, before it's gone through a character at a time.
+    .slice(0, most * 16)
     .replaceAll(/\s+/gu, " ")
-    .replaceAll(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu, "")
+    .replaceAll(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}]/gu, "")
     .trim();
-  let name = "";
+  let kept = "";
 
   for (const { segment } of [...new Intl.Segmenter().segment(cleaned)].slice(
     0,
-    NAME_MOST
+    most
   )) {
-    if (name.length + segment.length > NAME_MOST * 4) {
+    if (kept.length + segment.length > most * 4) {
       break;
     }
 
-    name += segment;
+    kept += segment;
   }
 
-  name = name.trim();
+  return kept.trim();
+};
+
+/** Who a viewer is, from the name they typed, once it's readable. Nothing at all is anonymous. */
+export const identityOf = (typed: string | null | undefined): Identity => {
+  const name = readable(typed ?? "", NAME_MOST);
 
   return name === "" ? { kind: "anonymous" } : { kind: "named", name };
 };
@@ -325,6 +364,12 @@ const formOf = async (
     ? new URLSearchParams(Buffer.concat(chunks).toString("utf8"))
     : undefined;
 };
+
+/** What redeeming shows while as many are waiting as may. */
+const FULL = page(
+  "Try again in a while",
+  "<p>Too many people are waiting to be let in. Try the link again in a while.</p>"
+);
 
 /** Where a viewer waits to be let in: it asks again by itself. */
 const WAITING = page(
@@ -421,7 +466,7 @@ const positive = (value: number, what: string, most = Infinity): number => {
 };
 
 export const share = ({
-  sets,
+  inside,
   faces: given,
   approval = true,
   sessionExpiresIn = 8 * HOUR,
@@ -433,9 +478,12 @@ export const share = ({
   let state: ShareState = "idle";
   let faces: (Faces & AsyncDisposable) | undefined;
   let opening: Promise<void> | undefined;
-  let registration: Disposable | undefined;
-  let count = 0;
-  const viewers = new Map<number, Held>();
+  const entrances = new Set<Entrance>();
+  /** Entrances being opened, which count as much as those that are. */
+  let starting = 0;
+  const closing = new AbortController();
+  /** Everyone knocking or let in: whoever isn't any more is gone from here. */
+  const viewers = new Map<string, Held>();
   const invitations = new Set<Invited>();
   const keys = new Set<Key>();
   const passes = new Set<Pass>();
@@ -468,25 +516,39 @@ export const share = ({
     expires
   });
 
+  /** Have `viewer` expire once `ms` have passed. */
+  const lasting = (viewer: Held, ms: number): void => {
+    viewer.expires = clock.now() + ms;
+    viewer.timer = clock.after(ms, () => {
+      if (viewer.state === "knocking" || viewer.state === "admitted") {
+        // oxlint-disable-next-line eslint/no-use-before-define -- once its time is up, by which time it's defined: each has a use for the other.
+        move(viewer, "expire");
+      }
+    });
+  };
+
   const move = (viewer: Held, step: ViewerStep): void => {
     const next = VIEWER[viewer.state][step];
 
     if (next === undefined) {
       throw new Error(
-        `terrarium: viewer ${String(viewer.id)} is ${viewer.state}, so can't be ${DONE[step]}.`
+        `terrarium: viewer ${viewer.id} is ${viewer.state}, so can't be ${DONE[step]}.`
       );
     }
 
     viewer.state = next;
+    viewer.timer?.[Symbol.dispose]();
 
-    if (next !== "admitted") {
-      viewer.timer?.[Symbol.dispose]();
+    if (next === "admitted") {
+      lasting(viewer, sessionExpiresIn);
+    } else {
+      viewers.delete(viewer.id);
 
-      for (const socket of viewer.sockets) {
-        socket.destroy();
+      for (const each of viewer.open) {
+        each.destroy();
       }
 
-      viewer.sockets.clear();
+      viewer.open.clear();
 
       for (const key of keys) {
         if (key.viewer === viewer) {
@@ -525,14 +587,15 @@ export const share = ({
     }
 
     const { token, digest } = mint();
-    const seconds = Math.max(
-      0,
-      Math.ceil((viewer.expires - clock.now()) / SECOND)
-    );
+    // A cookie given to someone knocking is the one they're let in with, so it lasts as long as that would.
+    const lasts =
+      viewer.expires -
+      clock.now() +
+      (viewer.state === "knocking" ? sessionExpiresIn : 0);
 
     keys.add({ digest, viewer, address });
 
-    return `${COOKIE}=${token}; Path=/; Max-Age=${String(seconds)}; Secure; HttpOnly; SameSite=Lax`;
+    return `${COOKIE}=${token}; Path=/; Max-Age=${String(Math.max(0, Math.ceil(lasts / SECOND)))}; Secure; HttpOnly; SameSite=Lax`;
   };
 
   /** The viewer whose cookie at `address` a request carries, if it does. */
@@ -568,16 +631,16 @@ export const share = ({
 
       return carried.href;
     },
-    hold(socket) {
+    hold(open) {
       if (viewer.state !== "admitted") {
-        socket.destroy();
+        open.destroy();
 
         return;
       }
 
-      viewer.sockets.add(socket);
-      socket.once("close", () => {
-        viewer.sockets.delete(socket);
+      viewer.open.add(open);
+      open.once("close", () => {
+        viewer.open.delete(open);
       });
     }
   });
@@ -616,24 +679,22 @@ export const share = ({
 
   /** A viewer, from a request that redeemed an invitation. */
   const arrive = (request: IncomingMessage, identity: Identity): Held => {
-    const now = clock.now();
-
-    count += 1;
-
+    const from = request.headers["cf-connecting-ip"]?.toString() ?? "";
     const viewer: Held = {
-      id: count,
+      id: randomBytes(5).toString("hex"),
       state: approval ? "knocking" : "admitted",
       identity,
-      userAgent: request.headers["user-agent"],
-      from: request.headers["cf-connecting-ip"]?.toString(),
-      since: now,
-      expires: now + sessionExpiresIn,
-      sockets: new Set()
+      // As much written by whoever is asking as their name is.
+      userAgent:
+        readable(request.headers["user-agent"] ?? "", BROWSER_MOST) ||
+        undefined,
+      from: isIP(from) === 0 ? undefined : from,
+      since: clock.now(),
+      expires: 0,
+      open: new Set()
     };
 
-    viewer.timer = clock.after(sessionExpiresIn, () => {
-      standing(viewer);
-    });
+    lasting(viewer, approval ? KNOCK_LASTS : sessionExpiresIn);
     viewers.set(viewer.id, viewer);
     on?.({ type: viewer.state, viewer: view(viewer) });
 
@@ -661,6 +722,25 @@ export const share = ({
       invitations.delete(invited);
 
       return REFUSED;
+    }
+
+    const waiting = [...viewers.values()].filter(
+      (each) => standing(each) === "knocking"
+    ).length;
+
+    // Not spent on being told so.
+    if (waiting >= WAITING_MOST || viewers.size >= VIEWERS_MOST) {
+      return {
+        to: "answer",
+        answer: answer(
+          503,
+          {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": PAGE_POLICY
+          },
+          FULL
+        )
+      };
     }
 
     invited.uses -= 1;
@@ -728,14 +808,18 @@ export const share = ({
   };
 
   const gate: Gate = {
-    async admit(request, { host }) {
+    async admit(request, { host, address, upgrade }: Arrival) {
       if (state !== "open") {
         return REFUSED;
       }
 
-      const address = (request.headers.host ?? "").toLowerCase();
       const target = request.url ?? "/";
       const { value: pass, rest } = takeOut(target, PASS);
+
+      // A WebSocket is let in by its cookie or not at all: it has no page to redeem an invitation from, and no redirect to follow.
+      if (upgrade && (pass !== undefined || target.split("?")[0] === JOIN)) {
+        return REFUSED;
+      }
 
       if (pass !== undefined) {
         return exchange(pass, address, rest);
@@ -757,42 +841,82 @@ export const share = ({
     }
   };
 
-  const viewer = (id: number): Held => {
+  const viewer = (id: string): Held => {
     const found = viewers.get(id);
 
-    if (found === undefined) {
-      throw new Error(`terrarium: no viewer ${String(id)} has joined.`);
+    if (found !== undefined) {
+      standing(found);
     }
 
-    standing(found);
+    if (found === undefined || !viewers.has(id)) {
+      throw new Error(`terrarium: no viewer ${id} is here.`);
+    }
 
     return found;
+  };
+
+  /** Open an entrance for an address to lead to. */
+  const listen = async (host: string | undefined): Promise<Entrance> => {
+    if (state !== "opening" && state !== "open") {
+      throw new Error(`terrarium: a share that's ${state} has no entrances.`);
+    }
+
+    if (entrances.size + starting >= ADDRESSES_MOST) {
+      throw new Error(
+        `terrarium: a share has ${String(ADDRESSES_MOST)} addresses at most.`
+      );
+    }
+
+    starting += 1;
+
+    try {
+      const opened = await entrance({
+        gate,
+        host,
+        faces: () => faces,
+        inside
+      });
+      const mine: Entrance = {
+        target: opened.target,
+        [Symbol.asyncDispose]: async () => {
+          entrances.delete(mine);
+          await opened[Symbol.asyncDispose]();
+        }
+      };
+
+      entrances.add(mine);
+
+      return mine;
+    } finally {
+      starting -= 1;
+    }
   };
 
   const close = once(async () => {
     const was = state;
 
     turn("close");
+    closing.abort();
 
     if (was === "idle") {
       return;
     }
 
-    await opening?.catch(() => undefined);
-
-    // The gate turns everyone away from here on, while the addresses close, before the door stops answering at them: in between, a request there would reach the dev server ungated.
+    // The gate turns everyone away from here on, and everyone already in is let go.
     for (const each of viewers.values()) {
-      if (each.state === "knocking" || each.state === "admitted") {
-        move(each, "revoke");
-      }
+      move(each, "revoke");
     }
 
     invitations.clear();
+    await opening?.catch(() => undefined);
 
     try {
+      // The entrances first: whatever is still at an address, there's nothing at the end of it.
+      await Promise.all(
+        [...entrances].map(async (each) => each[Symbol.asyncDispose]())
+      );
       await faces?.[Symbol.asyncDispose]();
     } finally {
-      registration?.[Symbol.dispose]();
       turn("closed");
       on?.({ type: "closed" });
     }
@@ -805,14 +929,29 @@ export const share = ({
     async open() {
       turn("open");
       opening = (async (): Promise<void> => {
-        faces = await given();
+        const found = await given({ listen, signal: closing.signal });
+
+        faces = {
+          app: found.app,
+          origin: (host): string | undefined => found.origin(host),
+          host: (authority): string | undefined => found.host(authority),
+          async open(host): Promise<string | undefined> {
+            try {
+              return await found.open(host);
+            } catch (error) {
+              on?.({ type: "unreachable", host, error });
+              throw error;
+            }
+          },
+          [Symbol.asyncDispose]: async (): Promise<void> =>
+            found[Symbol.asyncDispose]()
+        };
 
         // Closed while it was opening.
         if (state !== "opening") {
           return;
         }
 
-        registration = sets.add(faces, gate);
         turn("opened");
         on?.({ type: "opened", app: faces.app });
       })();
