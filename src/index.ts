@@ -12,6 +12,7 @@ export {
   type EventLog,
   type EventQuery,
   type EventSummary,
+  type ExpectedRefusal,
   type InFlight,
   type TerrariumEvent
 } from "./events";

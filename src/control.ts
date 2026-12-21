@@ -30,8 +30,8 @@ import { together } from "./together";
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
  * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
  * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
- * - `GET /events?since&until&kind&component&failed&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
- * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, and the latest failures.
+ * - `GET /events?since&until&kind&component&failed&expected&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
+ * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, how many were refused as the protocol expects, and the latest failures.
  * - `GET /events/:seq`: one event in full, with its headers and the start of a refusal's body.
  * - `POST /events/marks` `{ label }`: a mark, to read since.
  * - `GET /health`
@@ -288,13 +288,16 @@ const kindsSchema = v.array(v.picklist(EVENT_KINDS));
 const bound = (value: string | null): number | string | undefined =>
   value === null ? undefined : /^\d+$/u.test(value) ? Number(value) : value;
 
-/** An event query from a query string: `since` and `until` as a seq or a mark's label, `kind` as a list or repeated, `component`, `failed`, `limit`. */
+/** A switch in a query string: on when it's there, but for `false` and `0`. */
+const on = (value: string | null): boolean =>
+  value !== null && value !== "false" && value !== "0";
+
+/** An event query from a query string: `since` and `until` as a seq or a mark's label, `kind` as a list or repeated, `component`, `failed`, `expected`, `limit`. */
 const eventQueryOf = (params: URLSearchParams): EventQuery => {
   const kinds = params
     .getAll("kind")
     .flatMap((kind) => kind.split(","))
     .filter(Boolean);
-  const failed = params.get("failed");
   const limit = params.get("limit");
 
   return {
@@ -302,7 +305,8 @@ const eventQueryOf = (params: URLSearchParams): EventQuery => {
     until: bound(params.get("until")),
     ...(kinds.length > 0 && { kinds: v.parse(kindsSchema, kinds) }),
     component: params.get("component") ?? undefined,
-    failed: failed !== null && failed !== "false" && failed !== "0",
+    failed: on(params.get("failed")),
+    expected: on(params.get("expected")),
     ...(limit !== null && {
       limit: v.parse(
         v.pipe(v.string(), v.toNumber(), v.integer(), v.minValue(1)),

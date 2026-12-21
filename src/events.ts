@@ -25,6 +25,23 @@ export const EVENT_KINDS = [
 
 export type EventKind = (typeof EVENT_KINDS)[number];
 
+/**
+ * Refusals that are the protocol working rather than anything going wrong, by the name a reader sees. Each is one every correct client meets and has an answer to:
+ *
+ * - `use_dpop_nonce`: a DPoP client's first request to a server, which it sends again with the nonce the refusal gave it.
+ * - `ExpiredToken`: a token that had run out, which the client refreshes.
+ * - `RecordNotFound` and `HandleNotFound`: a lookup whose answer is that there's none.
+ * - `CursorTooOld`: Jetstream telling a client to backfill what it missed.
+ * - `UpgradeRequired`: Jetstream asked with a plain `GET` whether it would take a subscription, which it would.
+ */
+export type ExpectedRefusal =
+  | "use_dpop_nonce"
+  | "ExpiredToken"
+  | "RecordNotFound"
+  | "HandleNotFound"
+  | "CursorTooOld"
+  | "UpgradeRequired";
+
 /** A JWT's claims, as it said them, unverified: who made it, for whom, for which method, and when. Never the token. */
 export interface Claims {
   readonly iss?: string;
@@ -162,8 +179,10 @@ interface Base<K extends EventKind> {
   readonly from?: string;
   /** The component it went to: one of those, or `appview`, `slingshot`, `cdn`, `identity` (handle and lexicon lookups), `app:<host>` (a mounted app), `network` (let out to the real one), `refused` (an address the sandbox doesn't own, refused), or `none` (a sandbox address nothing answers at). */
   readonly to?: string;
-  /** Present when it went wrong: a request answered 400 or more, or never answered; a refused PLC operation; a process that exited on its own. */
+  /** Present when it went wrong: a request answered 400 or more, other than as the protocol expects (`expected`), or never answered; a refused PLC operation; a process that exited on its own. */
   readonly failed?: true;
+  /** Present, and `failed` not, when a request was refused as the protocol expects: which refusal it was. */
+  readonly expected?: ExpectedRefusal;
   readonly data: Payloads[K];
 }
 
@@ -200,6 +219,8 @@ export interface EventQuery {
   readonly component?: string | undefined;
   /** Only events that went wrong. */
   readonly failed?: boolean | undefined;
+  /** Only requests refused as the protocol expects, which `failed` leaves out. */
+  readonly expected?: boolean | undefined;
   /** At most this many, the latest: 50 when left out. */
   readonly limit?: number | undefined;
 }
@@ -238,6 +259,8 @@ export interface EventSummary {
     /** Refused for being addressed somewhere the sandbox doesn't own. */
     readonly refused: number;
   };
+  /** Requests refused as the protocol expects, which aren't counted as failed: how many of each refusal, when there were any. Many of one can still be a client not learning from it. */
+  readonly expected?: Readonly<Partial<Record<ExpectedRefusal, number>>>;
   /** Every event that went wrong. */
   readonly failed: number;
   /** The last twenty of them, without their detail. */
@@ -275,7 +298,7 @@ export interface EventLog {
   list(query?: EventQuery): Promise<TerrariumEvent[]>;
   /** One event, in full. */
   get(seq: number): Promise<TerrariumEvent | undefined>;
-  /** How many events of each kind, how many requests failed, and the latest failures. `kinds`, `failed` and `limit` play no part. */
+  /** How many events of each kind, how many requests failed, and the latest failures. `kinds`, `failed`, `expected` and `limit` play no part. */
   summary(query?: EventQuery): Promise<EventSummary>;
   /** Write out what hasn't been yet. */
   flush(): void;
@@ -354,6 +377,7 @@ interface Kept {
   readonly from: string | undefined;
   readonly to: string | undefined;
   readonly failed: boolean;
+  readonly expected: ExpectedRefusal | undefined;
   /** The event, with its detail once that has been read. */
   event: TerrariumEvent;
   /** Its detail, still to be worked out. */
@@ -366,6 +390,7 @@ const keptOf = (event: TerrariumEvent): Kept => ({
   from: event.from,
   to: event.to,
   failed: event.failed === true,
+  expected: event.expected,
   event,
   detail: undefined
 });
@@ -611,7 +636,7 @@ export const createEventLog = (file?: string): EventLog => {
     async list(query = {}) {
       await settled();
 
-      const { kinds, failed, limit = DEFAULT_LIMIT } = query;
+      const { kinds, failed, expected, limit = DEFAULT_LIMIT } = query;
 
       return within(query)
         .filter(
@@ -619,7 +644,8 @@ export const createEventLog = (file?: string): EventLog => {
             (kinds === undefined ||
               kinds.length === 0 ||
               kinds.includes(entry.kind)) &&
-            (failed !== true || entry.failed)
+            (failed !== true || entry.failed) &&
+            (expected !== true || entry.expected !== undefined)
         )
         .slice(-limit)
         .map(({ event }) => withoutDetail(event));
@@ -642,6 +668,7 @@ export const createEventLog = (file?: string): EventLog => {
       const kinds: Partial<Record<EventKind, number>> = {};
       const requests = { total: 0, failed: 0, network: 0, refused: 0 };
       const failures = covered.filter((entry) => entry.failed);
+      const expected: Partial<Record<ExpectedRefusal, number>> = {};
       const dropped =
         query.since === undefined
           ? 0
@@ -658,6 +685,10 @@ export const createEventLog = (file?: string): EventLog => {
           requests.failed += entry.failed ? 1 : 0;
           requests.network += entry.to === "network" ? 1 : 0;
           requests.refused += entry.to === "refused" ? 1 : 0;
+
+          if (entry.expected !== undefined) {
+            expected[entry.expected] = (expected[entry.expected] ?? 0) + 1;
+          }
         }
       }
 
@@ -670,6 +701,7 @@ export const createEventLog = (file?: string): EventLog => {
         events: covered.length,
         kinds,
         requests,
+        ...(Object.keys(expected).length > 0 && { expected }),
         failed: failures.length,
         failures: failures.slice(-20).map(({ event }) => withoutDetail(event)),
         marks: covered.flatMap(({ kind, event }) =>
@@ -950,6 +982,69 @@ const refusalOf = async (
   };
 };
 
+/** The refusals known by the error they name alone. */
+const NAMED: ReadonlySet<string | undefined> = new Set<ExpectedRefusal>([
+  "use_dpop_nonce",
+  "RecordNotFound",
+  "HandleNotFound",
+  "CursorTooOld"
+]);
+
+/** What a server calls a token it won't take, whether it has run out or is the wrong one: a PDS names one or the other, and OAuth has one name for both. */
+const TOKEN_ERRORS: ReadonlySet<string | undefined> = new Set([
+  "ExpiredToken",
+  "InvalidToken",
+  "invalid_token"
+]);
+
+/** Which of the protocol's own refusals an answer is, if it's one. What can't be told from a mistake isn't: a token refused before it ran out, or one whose claims can't be read to know. */
+const expectedOf = (
+  {
+    status,
+    url,
+    to,
+    time
+  }: { status: number; url: URL; to: string; time: number },
+  error: RequestData["error"],
+  auth: Auth | undefined
+): ExpectedRefusal | undefined => {
+  // Jetstream's, the only thing in the sandbox that asks for a WebSocket.
+  if (status === 426) {
+    return "UpgradeRequired";
+  }
+
+  // Nobody has the handle, whether its domain's server says so or there's none there to ask.
+  if (
+    url.pathname === "/.well-known/atproto-did" &&
+    (status === 404 || to === "none")
+  ) {
+    return "HandleNotFound";
+  }
+
+  if (status < 400 || status >= 500) {
+    return undefined;
+  }
+
+  const name = error?.name;
+
+  if (NAMED.has(name)) {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- one of `NAMED`, which are.
+    return name as ExpectedRefusal;
+  }
+
+  if (TOKEN_ERRORS.has(name)) {
+    return auth?.token?.exp !== undefined && auth.token.exp * 1000 <= time
+      ? "ExpiredToken"
+      : undefined;
+  }
+
+  // As both PDSes and Bluesky's AppView can say it, in an `InvalidRequest`, which is also what they call a handle that isn't one.
+  return url.pathname === "/xrpc/com.atproto.identity.resolveHandle" &&
+    error?.message === "Unable to resolve handle"
+    ? "HandleNotFound"
+    : undefined;
+};
+
 /** Where a request went, as the router finds out: set by whatever answers it. */
 export interface Trace {
   to: string;
@@ -979,6 +1074,7 @@ interface RequestEvent {
   readonly from: string | undefined;
   readonly to: string;
   readonly failed: true | undefined;
+  readonly expected: ExpectedRefusal | undefined;
   readonly data: {
     readonly [K in keyof RequestData]-?: RequestData[K] | undefined;
   };
@@ -1020,13 +1116,21 @@ export const observe = async (
         : { ...headerAuth, assertion: answer.claims };
     const lookup = trace.lookup ?? answer.lookup;
     const { headers } = request;
+    const expected =
+      status === undefined
+        ? undefined
+        : expectedOf({ status, url, to: trace.to, time }, answer.error, auth);
     // Every field there, `undefined` where it has nothing, so every request's event has one shape. `JSON.stringify` leaves the `undefined`s out: the file and the control API's answers are as they were.
     const recorded: RequestEvent = {
       kind: "request",
       time,
       from,
       to: trace.to,
-      failed: status === undefined || status >= 400 ? true : undefined,
+      failed:
+        expected === undefined && (status === undefined || status >= 400)
+          ? true
+          : undefined,
+      expected,
       data: {
         method: request.method,
         url: `${url.origin}${url.pathname}`,
@@ -1255,7 +1359,7 @@ const summaryOf = (event: TerrariumEvent): string => {
   }
 };
 
-/** An event as one line: `#seq time ! kind from→to what`, with `!` when it went wrong. A failed request's line says how it was authenticated, each JWT time beside the sandbox's clock. */
+/** An event as one line: `#seq time ! kind from→to what`, with `!` when it went wrong, and `~` in its place when it was refused as the protocol expects. A failed request's line says how it was authenticated, each JWT time beside the sandbox's clock. */
 export const formatEvent = (event: TerrariumEvent): string => {
   const route =
     event.from === undefined && event.to === undefined
@@ -1264,7 +1368,7 @@ export const formatEvent = (event: TerrariumEvent): string => {
         ? ` ${event.from ?? ""}`
         : ` ${event.from ?? "?"}→${event.to}`;
 
-  return `#${String(event.seq)} ${clock(event.time)}${event.failed ? " !" : ""} ${event.kind}${route} ${summaryOf(event)}`;
+  return `#${String(event.seq)} ${clock(event.time)}${event.failed ? " !" : event.expected ? " ~" : ""} ${event.kind}${route} ${summaryOf(event)}`;
 };
 
 const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
@@ -1293,7 +1397,17 @@ export const formatInFlight = ({
           : [])
       ];
 
-/** A summary as a few lines: what it covers, the requests, the marks, then each failure, and what's in flight now. */
+/** The requests a summary found refused as the protocol expects, as a line counting each refusal: nothing when there are none. */
+export const formatExpected = ({ expected }: EventSummary): string[] =>
+  expected === undefined
+    ? []
+    : [
+        `refused as the protocol expects: ${Object.entries(expected)
+          .map(([name, count]) => `${String(count)} ${name}`)
+          .join(", ")}`
+      ];
+
+/** A summary as a few lines: what it covers, the requests, those refused as the protocol expects, the marks, then each failure, and what's in flight now. */
 export const formatSummary = (summary: EventSummary): string =>
   [
     summary.first === undefined
@@ -1309,6 +1423,7 @@ export const formatSummary = (summary: EventSummary): string =>
           `dropped: the ${String(summary.dropped)} events before #${String(summary.first)} are no longer kept: the log keeps the last 10,000`
         ]),
     `requests: ${String(summary.requests.total)}, ${String(summary.requests.failed)} failed, ${String(summary.requests.network)} to the network, ${String(summary.requests.refused)} refused`,
+    ...formatExpected(summary),
     ...(summary.marks.length > 0
       ? [
           `marks: ${summary.marks.map(({ seq, label }) => `#${String(seq)} ${JSON.stringify(label)}`).join(", ")}`

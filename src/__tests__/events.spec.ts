@@ -403,6 +403,111 @@ describe("the event log", () => {
     ).rejects.toThrow("There's no mark called never dropped.");
   });
 
+  // Every DPoP client is refused once by each server, for its nonce, and every lookup of what isn't there is answered 4xx. Marked as failures, they led the evidence of every failing test, and a passing run had 27 of them, so the refusal that mattered was the one nobody read. But only what is certainly the protocol's own: a token refused before it ran out is a mistake someone has to see.
+  it("tells what the protocol expects to be refused from what went wrong, and still lists it", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const ask = async (
+      path: string,
+      status: number,
+      body: object | string,
+      token?: string
+    ): Promise<void> => {
+      const unmount = terrarium.mount("answers.example.test", async () =>
+        typeof body === "string"
+          ? new Response(body, { status })
+          : Response.json(body, { status })
+      );
+
+      await terrarium.fetch(
+        new Request(`https://answers.example.test${path}`, {
+          ...(token !== undefined && {
+            headers: { authorization: `DPoP ${token}` }
+          })
+        })
+      );
+      unmount();
+    };
+    const expired = jwt({ iat: now - 120, exp: now - 60 });
+    const live = jwt({ iat: now, exp: now + 60 });
+    const handle = "/xrpc/com.atproto.identity.resolveHandle";
+
+    terrarium.events.mark("as the protocol expects");
+    await ask("/oauth/token", 400, { error: "use_dpop_nonce" });
+    await ask("/xrpc/a.b.c", 401, { error: "use_dpop_nonce" });
+    await ask("/xrpc/a.b.c", 400, { error: "ExpiredToken" }, expired);
+    await ask("/xrpc/a.b.c", 401, { error: "invalid_token" }, expired);
+    await ask("/xrpc/a.b.c", 400, { error: "RecordNotFound" });
+    await ask(handle, 400, {
+      error: "InvalidRequest",
+      message: "Unable to resolve handle"
+    });
+    await ask("/.well-known/atproto-did", 404, "User not found");
+    await terrarium.fetch(
+      "https://jetstream2.us-east.bsky.network/xrpc/network.bsky.jetstream.subscribeEvents"
+    );
+    terrarium.events.mark("as it doesn't");
+    await ask("/xrpc/a.b.c", 401, { error: "InvalidToken" }, live);
+    await ask("/xrpc/a.b.c", 401, { error: "InvalidToken" }, "opaque");
+    await ask("/xrpc/a.b.c", 401, { error: "AuthMissing" }, expired);
+    await ask("/xrpc/a.b.c", 500, { error: "RecordNotFound" });
+    await ask("/xrpc/a.b.c", 404, "Not found");
+    await ask(handle, 400, {
+      error: "InvalidRequest",
+      message: "handle must be a valid handle"
+    });
+
+    const since = "as the protocol expects";
+    const until = "as it doesn't";
+    const expected = await terrarium.events.list({ since, expected: true });
+    const summary = await terrarium.events.summary({ since });
+
+    expect(expected.map((event) => event.expected)).toEqual([
+      "use_dpop_nonce",
+      "use_dpop_nonce",
+      "ExpiredToken",
+      "ExpiredToken",
+      "RecordNotFound",
+      "HandleNotFound",
+      "HandleNotFound",
+      "UpgradeRequired"
+    ]);
+    await expect(
+      terrarium.events.list({ since, until, failed: true })
+    ).resolves.toEqual([]);
+    // One or the other, never both: every refusal is counted once.
+    await expect(
+      terrarium.events.list({ since: until, failed: true })
+    ).resolves.toHaveLength(6);
+    expect(summary).toMatchObject({
+      requests: { total: 14, failed: 6 },
+      failed: 6,
+      expected: {
+        use_dpop_nonce: 2,
+        ExpiredToken: 2,
+        RecordNotFound: 1,
+        HandleNotFound: 2,
+        UpgradeRequired: 1
+      }
+    });
+    expect(formatSummary(summary)).toContain(
+      "refused as the protocol expects: 2 use_dpop_nonce, 2 ExpiredToken, 1 RecordNotFound, 2 HandleNotFound, 1 UpgradeRequired"
+    );
+
+    // And over the control API, where the CLI and an agent ask.
+    const lines = await (
+      await control(terrarium)(
+        new Request(
+          `http://127.0.0.1:2580/events?since=${encodeURIComponent(since)}&expected=1&format=text`
+        )
+      )
+    ).text();
+
+    expect(lines.split("\n")).toHaveLength(8);
+    expect(lines).toMatch(
+      /^#\d+ \S+ ~ request \?→app:answers\.example\.test GET .* 400 .*use_dpop_nonce/u
+    );
+  });
+
   // The log records a request once it's answered, so one the sandbox never answered left no trace at all, and a test that hung on it read as a clean run until it timed out. What's still waiting has to be visible, with how long, and gone once answered; the summary names it only once it has waited longer than an ordinary request ever takes, so it stays a few lines.
   it("lists a request still waiting for its answer, with how long it has waited, until it's answered", async () => {
     const { promise: held, resolve: answer } =

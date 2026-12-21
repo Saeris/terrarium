@@ -140,6 +140,44 @@ describe("approving an app's sign-in without a browser", () => {
     }, 60_000);
 
     // A person ticks "I understand" before either page will let them grant every space they're in; approve ticks it as signIn does, and the app gets what it asked for.
+    // What a correct client does on a PDS, whose own refusals along the way (a nonce for each server, a record that isn't there) aren't failures: a passing sign-in marked as failing hides the refusal that matters in one that doesn't pass.
+    it("leaves nothing marked as failed in the event log of a sign-in that worked", async () => {
+      const account = on(engine);
+      const mark = terrarium.events.mark(`signs in on ${engine}`);
+      const client = appAt(
+        `clean-${engine}.example.internal`,
+        `atproto repo:${NOTE}`
+      );
+      const back = await approve(
+        terrarium,
+        account,
+        await authorization(client, account)
+      );
+      const { session } = await client.callback(back.searchParams);
+      const missing = await session.handle(
+        `/xrpc/com.atproto.repo.getRecord?repo=${account.did}&collection=${NOTE}&rkey=missing`,
+        {}
+      );
+      const nobody = await terrarium.fetch(
+        `${account.endpoint}/xrpc/com.atproto.identity.resolveHandle?handle=nobody.${engine === "cirrus" ? "alice.test" : "reference.test"}`
+      );
+
+      expect(missing.status).toBeGreaterThanOrEqual(400);
+      expect(nobody.status).toBeGreaterThanOrEqual(400);
+      await expect(
+        terrarium.events.list({ since: mark.seq, failed: true })
+      ).resolves.toEqual([]);
+
+      const { expected } = await terrarium.events.summary({ since: mark.seq });
+
+      expect(expected).toMatchObject({
+        // Cirrus asks a client for no nonce here.
+        ...(engine === "reference" && { use_dpop_nonce: expect.any(Number) }),
+        RecordNotFound: 1,
+        HandleNotFound: expect.any(Number)
+      });
+    }, 60_000);
+
     it("grants a broad grant the page warns about, as signIn ticks the warning", async () => {
       const account = on(engine);
       const client = appAt(

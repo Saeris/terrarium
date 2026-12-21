@@ -676,7 +676,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /apps`, `POST /apps` `{ host, url }`                                               | Apps elsewhere on the LAN, put inside the sandbox           |
 | `DELETE /apps/:host`                                                                    | Take an app out                                             |
 | `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |
-| `GET /events?since&until&kind&component&failed&limit&format=text`                       | The [event log](#the-event-log), filtered                   |
+| `GET /events?since&until&kind&component&failed&expected&limit&format=text`              | The [event log](#the-event-log), filtered                   |
 | `GET /events/summary?since&until&component&format=text`                                 | Counts, the latest failures, and what's in flight           |
 | `GET /events/:seq`                                                                      | One event in full                                           |
 | `POST /events/marks` `{ label }`                                                        | A mark, to read since                                       |
@@ -688,6 +688,7 @@ Everything the sandbox sees goes in one log, always on, so finding out why somet
 
 ```bash
 terrarium events --failed                   # what went wrong: the latest 50
+terrarium events --expected                 # what was refused as the protocol expects, which --failed leaves out
 terrarium events mark "signs in"            # then, after doing it:
 terrarium events --since "signs in" --component host:groups
 terrarium events summary --since "signs in" # how many of each, the latest failures, and what's in flight
@@ -699,6 +700,15 @@ terrarium events show 36                    # one event in full, as JSON: its he
 ```
 
 That's alice's PDS proxying an app's call to a group host, which refused it. `!` marks what went wrong, and a failed request's line says how it was authenticated: each JWT's claims (a bearer token, a DPoP proof, an OAuth client assertion in a form body), with `iat` and `exp` beside the sandbox's clock when the request arrived. `iat=now+0.004s` is a token stamped four milliseconds in the sandbox's future, which a server checking against that clock refuses. Times are UTC. `--json` prints events as JSON.
+
+A refusal isn't always a failure: some are the protocol working, and every correct client meets them. Those are marked `~` instead, left out of `--failed` and of what a summary counts as failed, and counted by name on a line of their own (`refused as the protocol expects: 4 use_dpop_nonce, 1 RecordNotFound`), since many of one can still be a client that isn't learning from it, and a missing record can still be the cause:
+
+| `expected`                         | What was refused                                                                                                                                                                             |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_dpop_nonce`                   | A DPoP client's first request to a server, which it sends again with the nonce it's given                                                                                                    |
+| `ExpiredToken`                     | A token that had run out, whatever the server calls it, which the client refreshes. One refused before then, or whose expiry the log can't read, such as Cirrus's OAuth tokens, is a failure |
+| `RecordNotFound`, `HandleNotFound` | A lookup of a record or handle that isn't there                                                                                                                                              |
+| `CursorTooOld`, `UpgradeRequired`  | Jetstream telling a client to backfill, and answering a plain `GET` that it takes a WebSocket there                                                                                          |
 
 A request goes in the log once it's answered, so a hang would leave nothing there. The summary ends with the requests in flight for over two seconds now, oldest first, the first five: each one still waiting for its answer, or answered but not yet delivered by the proxy for browsers, which keeps a request in flight until its answer has been written to the browser's connection or the browser has gone:
 
@@ -729,7 +739,7 @@ const summary = await terrarium.events.summary({ since: "signs in" });
 const full = await terrarium.events.get(failures[0].seq);
 ```
 
-`list` takes `since` and `until` (a seq, or the label of a mark, its latest), `kinds` (`request`, `lifecycle`, `output`, `plc`, `firehose`, `jetstream`, `mark`), `component` (`pds:alice`, or `pds` for every PDS, `host` for every group host), `failed`, and `limit` (the latest 50 by default). A list never carries headers or bodies; `get` does, for one event. An event is `{ seq, time, kind, from?, to?, failed?, data }`, where `data` depends on its kind, and `time` is the sandbox's clock in milliseconds. `formatEvent` and `formatSummary` give the lines the CLI prints.
+`list` takes `since` and `until` (a seq, or the label of a mark, its latest), `kinds` (`request`, `lifecycle`, `output`, `plc`, `firehose`, `jetstream`, `mark`), `component` (`pds:alice`, or `pds` for every PDS, `host` for every group host), `failed`, `expected`, and `limit` (the latest 50 by default). A list never carries headers or bodies; `get` does, for one event. An event is `{ seq, time, kind, from?, to?, failed?, expected?, data }`, where `data` depends on its kind, and `time` is the sandbox's clock in milliseconds. `formatEvent` and `formatSummary` give the lines the CLI prints.
 
 No token, password, cookie, DPoP proof or client assertion is ever kept: an event says one was sent, and a JWT's `iss`, `sub`, `aud`, `lxm`, `iat` and `exp`, never the JWT. Secret-looking headers and query parameters are kept as `[redacted]`. Bodies aren't read, but for a refusal's first 4 KB and a form body's `client_assertion`, each from a copy, so the real reader gets its body as it comes.
 
@@ -784,7 +794,7 @@ TerrariumEvents: During this test the sandbox saw 2 events (#9–#10: 2 request)
 More: terrarium.events.list({ since: "a profile > shows the display name after saving it" })
 ```
 
-It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A line printed more than once is shown once, where it was first printed, with how many times (`(×3)`), so a process that prints the same lines for every request, as the reference PDS does in a dev server for each first DPoP request, can't push out a line printed between them. Then come the requests in flight for over two seconds, as in [the summary](#the-event-log), so a test that timed out waiting on a request the sandbox never answered, or one the proxy never delivered, says so:
+It shows the first ten failures and the last five lines on stderr since the mark, counts the rest and what was [refused as the protocol expects](#the-event-log), and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A line printed more than once is shown once, where it was first printed, with how many times (`(×3)`), so a process that prints the same lines for every request, as the reference PDS does in a dev server for each first DPoP request, can't push out a line printed between them. Then come the requests in flight for over two seconds, as in [the summary](#the-event-log), so a test that timed out waiting on a request the sandbox never answered, or one the proxy never delivered, says so:
 
 ```text
  FAIL  src/feed.spec.ts > a feed > shows the timeline
