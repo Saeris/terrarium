@@ -1441,11 +1441,37 @@ describe("a share", () => {
       expect(shared.events.at(-1)).toMatchObject({ type: "unreachable" });
       await expect(use(await go(last!, free[0] ?? ""))).resolves.toBe(307);
 
-      // Left alone for a while, one is given up for whoever wants it.
-      clock.advance(5 * MINUTE);
+      // Left alone for a while, any is given up for whoever wants one, but for the one that's been used since.
+      const kept = await go(last!, free[0] ?? "");
+      const { host, pathname, search } = new URL(kept[1]);
+      const inside = cookieIn(
+        await ask(tunnel, host, { path: `${pathname}${search}` })
+      );
+
+      clock.advance(4 * MINUTE);
       await expect(
-        use(await go(others[1]!, "bob.terrarium.test"))
-      ).resolves.toBe(307);
+        ask(tunnel, host, { headers: { cookie: inside } })
+      ).resolves.toMatchObject({ status: 200 });
+      clock.advance(MINUTE);
+
+      /** Ask for an address for a host that has none. */
+      const more = async (viewer: { cookie: string }): Promise<number> =>
+        (
+          await go(
+            viewer,
+            served.find((name) => shared.set.origin(name) === undefined) ?? ""
+          )
+        )[0];
+
+      for (const newcomer of [await admitted(shared), await admitted(shared)]) {
+        for (let at = 0; at < ADDRESSES_EACH; at += 1) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+          await expect(more(newcomer)).resolves.toBe(302);
+        }
+      }
+
+      await expect(more(await admitted(shared))).resolves.toBe(502);
+      expect(shared.set.origin(free[0] ?? "")).toBeDefined();
       expect(shared.board.size).toBe(ADDRESSES_MOST);
     });
   });
