@@ -481,7 +481,8 @@ A developer can share a dev server under the Vite plugin with someone on another
 - A viewer's own device or browser. The cookie is a bearer credential: `HttpOnly` keeps a page's script from reading it, but malware on the device, or a viewer who hands their browser profile on, takes the session with it. Script running in the app's own pages at a shared address (an XSS in the app) acts as the viewer.
 - The app's own cookies. They are the app's business; each address being its own host keeps them apart, as it keeps the gate's.
 - A dev server whose `server.allowedHosts` is `true`. Vite then answers any `Host`, so a request at an address no set has any more, while its tunnel is still up, would reach Vite ungated. Closing a share closes its tunnels before it stops answering at their addresses, which keeps that window shut in the normal course, but a tunnel left running by a process killed outright (below) reaches whatever listens on the port next, ungated.
-- A process killed outright (`SIGKILL`, a terminated task). Nothing in it runs, so its cloudflared processes are left running.
+- A process killed outright (`SIGKILL`, a terminated task). Nothing in it runs, so its cloudflared processes are left running, except on Windows, where Node's child processes end with it (tried by hand).
+- A response already on its way. Taking a viewer's admission back stops their next request and closes their WebSockets, but a download or a stream that has started runs to its end.
 - Denial of service. A quick tunnel takes up to 200 requests in flight, and the gate has no rate limit of its own; guessing a 256-bit secret is not a practical attack, but nothing slows a flood of tries.
 - Anything at this machine's own addresses. The door's `.localhost` faces, the control API and the sandbox's proxy are as they were; the gate stands only in front of shared addresses.
 
