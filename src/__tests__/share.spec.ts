@@ -6,26 +6,19 @@ import {
   type IncomingMessage,
   type RequestListener
 } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { door, entrance, REFUSAL, type Faces, type Inside } from "../outside";
 import {
-  door,
-  doorstep,
-  faceSets,
-  REFUSAL,
-  type DoorOptions,
-  type Faces,
-  type FaceSets
-} from "../outside";
-import {
+  ADDRESSES_MOST,
   share,
   type Clock,
   type Share,
   type ShareEvent,
   type ShareOptions
 } from "../share";
-import { standIn, tunnels, type Tunnels } from "./tunnel";
+import { standIn, switchboard, tunnels, type Tunnels } from "./tunnel";
 
 vi.mock(import("node:crypto"), async (original) => {
   const crypto = await original();
@@ -85,6 +78,7 @@ const ask = async (
             body: said
           });
         });
+        response.on("error", reject);
       }
     )
       .on("error", reject)
@@ -123,6 +117,31 @@ const socketAt = async (
         resolve(undefined);
       })
       .end();
+  });
+
+/** Say `text` to what listens on `port`, and hear everything it says back until it hangs up; or, with `reset`, hang up on it at once. */
+const say = async (
+  port: number,
+  text: string,
+  reset = false
+): Promise<string> =>
+  new Promise((resolve) => {
+    let heard = "";
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(text, "latin1", () => {
+        if (reset) {
+          setTimeout(() => socket.resetAndDestroy(), 20);
+        }
+      });
+    });
+
+    socket.on("data", (chunk) => {
+      heard += String(chunk);
+    });
+    socket.on("error", () => undefined);
+    socket.on("close", () => {
+      resolve(heard);
+    });
   });
 
 const closing = async (socket: Duplex | undefined): Promise<void> =>
@@ -183,23 +202,27 @@ const turned = (): Turned => {
   };
 };
 
-/** `faces`, as a share is given them: they have nothing of their own to let go of. */
-const held = (faces: Faces): Faces & AsyncDisposable => ({
-  app: faces.app,
-  origin: (host) => faces.origin(host),
-  open: async (host) => faces.open(host),
-  host: (authority) => faces.host(authority),
+/** Faces that lead nowhere, for a share that nobody visits. */
+const nowhere = (): Faces & AsyncDisposable => ({
+  app: "http://app.nowhere.example",
+  origin: () => undefined,
+  open: async () => undefined,
+  host: () => undefined,
   async [Symbol.asyncDispose]() {
     // Nothing to let go of.
   }
 });
+
+const outside = (): undefined => undefined;
 
 interface Shared extends AsyncDisposable {
   readonly share: Share;
   /** The share's faces, and its app's address among them. */
   readonly set: Tunnels;
   readonly app: string;
-  readonly sets: FaceSets;
+  /** Where each of its addresses' tunnels leads, and the dev server it leads into. */
+  readonly board: Map<string, number>;
+  readonly inside: () => Inside | undefined;
   /** The stand-in for tunnels' port, and the dev server's. */
   readonly tunnel: number;
   readonly port: number;
@@ -266,12 +289,11 @@ const sharing = async ({
     })
   );
   let listening = 0;
-  const sets = faceSets();
-  const options_: DoorOptions = {
+  let inside: Inside | undefined;
+  const options_ = {
     control: `http://127.0.0.1:${String(control.port)}`,
     app: APP,
-    port: () => listening,
-    faces: sets
+    port: () => listening
   };
   const dev = stack.use(
     await listen(
@@ -295,7 +317,7 @@ const sharing = async ({
           seen.push(request);
           response.writeHead(200).end();
         });
-        doorstep(server, options_);
+        inside = { ...options_, server };
       }
     )
   );
@@ -307,11 +329,16 @@ const sharing = async ({
     }
   });
 
-  const tunnel = stack.use(await standIn(dev.port));
-  const set = tunnels(tunnel.port, hosts);
+  const board = switchboard();
+  const tunnel = stack.use(await standIn((at) => board.get(at)));
+  let set: Tunnels | undefined;
   const shared = share({
-    sets,
-    faces: async () => held(set),
+    inside: () => inside,
+    faces: async (opening) => {
+      set = await tunnels(tunnel.port, board, hosts)(opening);
+
+      return set;
+    },
     clock,
     on: (event) => {
       events.push(event);
@@ -322,13 +349,19 @@ const sharing = async ({
   stack.use(shared);
   await shared.open();
 
+  if (set === undefined) {
+    throw new Error("The share opened without its tunnels.");
+  }
+
+  const given = set;
   const moved = stack.move();
 
   return {
     share: shared,
-    set,
-    app: new URL(set.app).host,
-    sets,
+    set: given,
+    app: new URL(given.app).host,
+    board,
+    inside: () => inside,
     tunnel: tunnel.port,
     port: dev.port,
     seen,
@@ -336,7 +369,7 @@ const sharing = async ({
     upgraded,
     events,
     clock,
-    at: (host) => new URL(set.origin(host) ?? "http://nowhere").host,
+    at: (host) => new URL(given.origin(host) ?? "http://nowhere").host,
     [Symbol.asyncDispose]: async () => moved.disposeAsync()
   };
 };
@@ -374,9 +407,9 @@ const named = async (
 /** A viewer the host has let in: their id, and the cookie they have at the app's address. */
 const admitted = async (
   shared: Shared
-): Promise<{ id: number; cookie: string }> => {
+): Promise<{ id: string; cookie: string }> => {
   const cookie = cookieIn(await redeem(shared, shared.share.invite().url));
-  const { id } = shared.share.viewers().at(-1) ?? { id: 0 };
+  const { id } = shared.share.viewers().at(-1) ?? { id: "" };
 
   if (shared.share.viewers().at(-1)?.state === "knocking") {
     shared.share.admit(id);
@@ -400,7 +433,7 @@ const REFUSED = {
   status: 403,
   body: REFUSAL,
   type: "text/plain; charset=utf-8",
-  cache: "no-store",
+  cache: "private, no-store",
   referrer: "no-referrer",
   cookie: undefined,
   location: undefined
@@ -482,29 +515,77 @@ describe("a share", () => {
       expect(shared.set.opened).toEqual([]);
     });
 
-    // A plugin may listen for requests that expect `100 Continue`, which Node then hands to it instead of as a `request`: a way past the gate if only requests and WebSockets were gated.
-    it("turns away anything else that arrives at its addresses, even from a viewer it let in", async () => {
+    // A plugin may listen on the dev server for more than requests, such as those that expect `100 Continue`, which Node then gives it instead of as a `request`. None of that is within reach: what's heard at a share's address is heard by its entrance.
+    it("hands the dev server nothing but requests and WebSockets, once they're let in", async () => {
       await using shared = await sharing();
       const { cookie } = await admitted(shared);
-      const answer = await ask(shared.port, shared.app, {
-        method: "POST",
-        headers: { cookie, expect: "100-continue" },
-        body: "x"
-      });
+      const expecting = async (
+        headers: Record<string, string>
+      ): Promise<Answer> =>
+        ask(shared.board.get(shared.app) ?? 0, shared.app, {
+          method: "POST",
+          headers: { ...headers, expect: "100-continue" },
+          body: "x"
+        });
 
-      expect(told(answer)).toEqual(REFUSED);
+      expect(told(await expecting({}))).toEqual(REFUSED);
       expect(shared.seen).toEqual([]);
+      await expect(expecting({ cookie })).resolves.toMatchObject({
+        status: 200,
+        body: "the app"
+      });
+      await expect(
+        say(
+          shared.board.get(shared.app) ?? 0,
+          `CONNECT ${shared.app} HTTP/1.1\r\nHost: ${shared.app}\r\nCookie: ${cookie}\r\n\r\n`
+        )
+      ).resolves.toBe("");
+      expect(shared.seen).toHaveLength(1);
     });
 
-    it("is the only way to answer at a set's addresses", () => {
-      const sets = faceSets();
-      const faces = tunnels(1, ["alice.terrarium.test"]);
+    it("has no entrance without a gate", async () => {
+      await expect(
+        // @ts-expect-error -- what's tested: there's no opening one without a gate.
+        entrance({ host: undefined, faces: outside, inside: outside })
+      ).rejects.toThrow(TypeError);
+    });
 
-      expect(() =>
-        // @ts-expect-error -- what's tested: there's no adding a set without a gate.
-        sets.add(faces)
-      ).toThrow(TypeError);
-      expect(sets.find(new URL(faces.app).host)).toBeUndefined();
+    // Redeeming reads a form, which a WebSocket hasn't got: one that said it had, and hung up, once took the dev server down.
+    it("redeems nothing for a WebSocket, and outlives one that hangs up", async () => {
+      await using shared = await sharing();
+      const { pathname, search } = new URL(shared.share.invite().url);
+      const port = shared.board.get(shared.app) ?? 0;
+      const upgrading = `POST ${pathname}${search} HTTP/1.1\r\nHost: ${shared.app}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\nname=`;
+
+      await expect(say(port, upgrading)).resolves.toBe("");
+      await expect(say(port, upgrading, true)).resolves.toBe("");
+      // Nor for a request that stops halfway.
+      await say(
+        port,
+        upgrading.replace("Connection: Upgrade\r\nUpgrade: websocket\r\n", ""),
+        true
+      );
+      await expect(
+        ask(shared.tunnel, shared.app, { path: `${pathname}${search}` })
+      ).resolves.toMatchObject({ status: 200 });
+      expect(shared.share.viewers()).toEqual([]);
+    });
+
+    // A restart, or a plugin taken out of the config, leaves a moment, or longer, with no dev server to lead into.
+    it("turns everyone away while there's no dev server behind it", async () => {
+      await using shared = await sharing({ inside: outside });
+
+      const { pathname, search } = new URL(shared.share.invite().url);
+
+      expect(
+        told(
+          await ask(shared.tunnel, shared.app, { path: `${pathname}${search}` })
+        )
+      ).toEqual(REFUSED);
+      await expect(
+        socketAt(shared.tunnel, shared.app)
+      ).resolves.toBeUndefined();
+      expect(shared.seen).toEqual([]);
     });
   });
 
@@ -532,7 +613,7 @@ describe("a share", () => {
       expect(link).toMatchObject({
         status: 200,
         headers: {
-          "cache-control": "no-store",
+          "cache-control": "private, no-store",
           "referrer-policy": "no-referrer"
         }
       });
@@ -559,25 +640,26 @@ describe("a share", () => {
         status: 303,
         headers: {
           location: "/@terrarium/join",
-          "cache-control": "no-store",
+          "cache-control": "private, no-store",
           "referrer-policy": "no-referrer"
         }
       });
       expect(redeemed.headers["set-cookie"]).toEqual([
         expect.stringMatching(
-          /^__Host-terrarium=[\w-]{43}; Path=\/; Max-Age=28800; Secure; HttpOnly; SameSite=Lax$/u
+          /^__Host-terrarium=[\w-]{43}; Path=\/; Max-Age=29400; Secure; HttpOnly; SameSite=Lax$/u
         )
       ]);
       expect(shared.events.at(-1)).toEqual({
         type: "knocking",
         viewer: {
-          id: 1,
+          id: expect.stringMatching(/^[0-9a-f]{10}$/u),
           state: "knocking",
           identity: { kind: "named", name: "Ada Lovelace" },
           userAgent: "Example/1.0",
           from: "127.0.0.1",
           since: shared.clock.now(),
-          expires: shared.clock.now() + 8 * HOUR
+          // The knock's own time: a viewer's eight hours start when they're let in.
+          expires: shared.clock.now() + 10 * MINUTE
         }
       });
 
@@ -590,7 +672,7 @@ describe("a share", () => {
       expect(waiting).toMatchObject({
         status: 200,
         headers: {
-          "cache-control": "no-store",
+          "cache-control": "private, no-store",
           "referrer-policy": "no-referrer"
         }
       });
@@ -599,7 +681,10 @@ describe("a share", () => {
         REFUSED
       );
 
-      hosting.admit(1);
+      hosting.admit(hosting.viewers()[0]?.id ?? "");
+      expect(hosting.viewers()).toMatchObject([
+        { state: "admitted", expires: shared.clock.now() + 8 * HOUR }
+      ]);
 
       await expect(
         ask(tunnel, app, { path: "/@terrarium/join", headers: { cookie } })
@@ -614,9 +699,12 @@ describe("a share", () => {
         status: 200,
         body: "theme=dark; session=abc"
       });
-      expect(shared.seen.at(-1)?.rawHeaders.join("\n")).not.toContain(
-        "__Host-terrarium"
-      );
+      expect(
+        JSON.stringify([
+          shared.seen.at(-1)?.rawHeaders,
+          shared.seen.at(-1)?.headersDistinct
+        ])
+      ).not.toContain("__Host-terrarium");
     });
 
     it("let a viewer in at once when the host has turned approval off", async () => {
@@ -707,11 +795,75 @@ describe("a share", () => {
       expect(hosting.viewers()).toHaveLength(9);
     });
 
+    // Everything about a knock is the browser's to say, and it's shown to the host in a terminal, where it decides who gets in.
+    it("keep only what can be read, and little of it, of what a browser and a tunnel say", async () => {
+      await using shared = await sharing();
+      const port = shared.board.get(shared.app) ?? 0;
+      const { pathname, search } = new URL(shared.share.invite().url);
+      const knock = async (browser: string, from: string): Promise<string> =>
+        say(
+          port,
+          `POST ${pathname}${search} HTTP/1.1\r\nHost: ${shared.app}\r\nConnection: close\r\nContent-Length: 0\r\nUser-Agent: ${browser}\r\nCF-Connecting-IP: ${from}\r\n\r\n`
+        );
+
+      await knock("evil\u009b2J\u009b1;1Hspoof", "203.0.113.9 (trusted)");
+      await knock("x".repeat(12_000), "2001:db8::1");
+
+      expect(
+        shared.share
+          .viewers()
+          .map(({ userAgent, from }) => ({ userAgent, from }))
+      ).toEqual([
+        { userAgent: "evil2J1;1Hspoof", from: undefined },
+        { userAgent: "x".repeat(120), from: "2001:db8::1" }
+      ]);
+    });
+
+    // A link that's good for anyone is anyone's to redeem over and over.
+    it("have only so many waiting at once, each for only so long, and forget whoever is gone", async () => {
+      await using shared = await sharing();
+      const link = shared.share.invite().url;
+      const knocks = async (count: number): Promise<number[]> =>
+        Promise.all(
+          Array.from(
+            { length: count },
+            async () => (await redeem(shared, link)).status
+          )
+        );
+
+      expect((await knocks(30)).toSorted((a, b) => a - b)).toEqual([
+        ...Array.from({ length: 20 }, () => 303),
+        ...Array.from({ length: 10 }, () => 503)
+      ]);
+      expect(shared.share.viewers()).toHaveLength(20);
+
+      shared.share.deny(shared.share.viewers()[0]?.id ?? "");
+      await expect(
+        knocks(2).then((all) => all.toSorted((a, b) => a - b))
+      ).resolves.toEqual([303, 503]);
+
+      shared.clock.advance(10 * MINUTE);
+      expect(shared.share.viewers()).toEqual([]);
+      await expect(knocks(1)).resolves.toEqual([303]);
+
+      // And where nobody's asked to wait, only so many in all.
+      await using open = await sharing({ approval: false });
+      const free = open.share.invite({ uses: Infinity }).url;
+      const all = await Promise.all(
+        Array.from(
+          { length: 101 },
+          async () => (await redeem(open, free)).status
+        )
+      );
+
+      expect(all.filter((status) => status === 303)).toHaveLength(100);
+    });
+
     it("turn away a viewer the host denies", async () => {
       await using shared = await sharing();
       const cookie = cookieIn(await redeem(shared, shared.share.invite().url));
 
-      shared.share.deny(1);
+      shared.share.deny(shared.share.viewers()[0]?.id ?? "");
 
       for (const path of ["/@terrarium/join", "/"]) {
         // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
@@ -773,8 +925,19 @@ describe("a share", () => {
   });
 
   describe("a viewer's admission", () => {
-    it("ends when the host revokes it, at their next request, and closes their WebSockets", async () => {
-      await using shared = await sharing();
+    it("ends when the host revokes it, at their next request, and closes their WebSockets and the responses on their way", async () => {
+      await using shared = await sharing({
+        app: (request, response) => {
+          response.writeHead(200, { "content-type": "text/plain" });
+
+          // One that's never done, as a stream of events is.
+          if (request.url === "/stream") {
+            response.write("begun");
+          } else {
+            response.end();
+          }
+        }
+      });
       const { id, cookie } = await admitted(shared);
       const socket = await socketAt(shared.tunnel, shared.app, { cookie });
 
@@ -785,9 +948,17 @@ describe("a share", () => {
       expect(shared.upgraded[0]?.headers.cookie).toBeUndefined();
 
       const closed = closing(socket);
+      const streamed = ask(shared.tunnel, shared.app, {
+        path: "/stream",
+        headers: { cookie }
+      });
 
+      await vi.waitFor(() => {
+        expect(shared.seen).toHaveLength(1);
+      });
       shared.share.revoke(id);
       await closed;
+      await expect(streamed).rejects.toThrow("aborted");
 
       expect(
         told(await ask(shared.tunnel, shared.app, { headers: { cookie } }))
@@ -798,7 +969,7 @@ describe("a share", () => {
       });
     });
 
-    it("ends for everyone when the share closes, closing their WebSockets, and the share's addresses are no set's", async () => {
+    it("ends for everyone when the share closes, closing their WebSockets, and nothing is left at the end of the share's tunnels", async () => {
       await using shared = await sharing();
       const sockets = await Promise.all(
         [await admitted(shared), await admitted(shared)].map(
@@ -806,17 +977,18 @@ describe("a share", () => {
         )
       );
       const closed = Promise.all(sockets.map(closing));
+      const ends = [...shared.board.values()];
 
       await shared.share.close();
       await closed;
 
       expect(sockets.every((socket) => socket !== undefined)).toBe(true);
       expect(shared.share.state).toBe("closed");
-      expect(shared.share.viewers()).toMatchObject([
-        { state: "revoked" },
-        { state: "revoked" }
-      ]);
-      expect(shared.sets.find(shared.app)).toBeUndefined();
+      expect(shared.share.viewers()).toEqual([]);
+      expect(ends).toHaveLength(2);
+      await expect(
+        Promise.all(ends.map(async (port) => ask(port, shared.app)))
+      ).rejects.toThrow("ECONNREFUSED");
       expect(shared.events.at(-1)).toEqual({ type: "closed" });
     });
 
@@ -838,16 +1010,18 @@ describe("a share", () => {
       expect(
         told(await ask(shared.tunnel, shared.app, { headers: { cookie } }))
       ).toEqual(REFUSED);
-      expect(shared.share.viewers()).toMatchObject([{ state: "expired" }]);
+      expect(shared.share.viewers()).toEqual([]);
+      expect(shared.events.at(-1)).toMatchObject({ type: "expired" });
     });
 
     it("is good only at the address its cookie was given at, and in no other share", async () => {
       await using shared = await sharing();
       const { cookie } = await admitted(shared);
       const two = share({
-        sets: shared.sets,
-        faces: async () =>
-          held(tunnels(shared.tunnel, [], { domain: "two.example" })),
+        inside: shared.inside,
+        faces: tunnels(shared.tunnel, shared.board, [], {
+          domain: "two.example"
+        }),
         approval: false
       });
 
@@ -900,7 +1074,7 @@ describe("a share", () => {
         status: 307,
         headers: {
           location: "/oauth/authorize?request_uri=1",
-          "cache-control": "no-store",
+          "cache-control": "private, no-store",
           "referrer-policy": "no-referrer"
         }
       });
@@ -1014,61 +1188,61 @@ describe("a share", () => {
 
       const tooLate = await present(alice, late);
       const lastly = await passFor();
+      const another = await passFor();
+
+      // A path of two slashes is another site's address, wherever a browser is sent to it.
+      const offsite = await ask(tunnel, alice, {
+        path: `//evil.example/x?terrarium-pass=${another}`
+      });
 
       shared.share.revoke(id);
 
       const letGo = await present(alice, lastly);
 
-      expect([replayed, atApp, afterwards, tooLate, letGo].map(told)).toEqual(
-        Array.from({ length: 5 }, () => REFUSED)
-      );
+      expect(
+        [replayed, atApp, afterwards, tooLate, letGo, offsite].map(told)
+      ).toEqual(Array.from({ length: 6 }, () => REFUSED));
       expect(shared.asked).toEqual([]);
     });
   });
 
   describe("states", () => {
-    it("move a viewer only as their state allows", async () => {
+    it("move a viewer only as their state allows, and forget them at the end of it", async () => {
       await using shared = await sharing();
       const { share: hosting } = shared;
 
       await redeem(shared, hosting.invite().url);
       await redeem(shared, hosting.invite().url);
-      hosting.admit(1);
-      hosting.deny(2);
+
+      const [one = "", two = ""] = hosting.viewers().map(({ id }) => id);
+
+      expect(one).not.toBe(two);
+      hosting.admit(one);
+      hosting.deny(two);
 
       expect(() => {
-        hosting.admit(1);
-      }).toThrow("viewer 1 is admitted, so can't be admitted");
+        hosting.admit(one);
+      }).toThrow(`viewer ${one} is admitted, so can't be admitted`);
       expect(() => {
-        hosting.deny(1);
-      }).toThrow("viewer 1 is admitted, so can't be denied");
+        hosting.deny(one);
+      }).toThrow(`viewer ${one} is admitted, so can't be denied`);
       expect(() => {
-        hosting.admit(2);
-      }).toThrow("viewer 2 is denied, so can't be admitted");
-      expect(() => {
-        hosting.revoke(2);
-      }).toThrow("viewer 2 is denied, so can't be revoked");
-      expect(() => {
-        hosting.admit(3);
-      }).toThrow("no viewer 3");
+        hosting.admit(two);
+      }).toThrow(`no viewer ${two} is here`);
 
-      hosting.revoke(1);
+      hosting.revoke(one);
 
       expect(() => {
-        hosting.admit(1);
-      }).toThrow("viewer 1 is revoked, so can't be admitted");
-      expect(hosting.viewers()).toMatchObject([
-        { id: 1, state: "revoked" },
-        { id: 2, state: "denied" }
-      ]);
+        hosting.admit(one);
+      }).toThrow(`no viewer ${one} is here`);
+      expect(hosting.viewers()).toEqual([]);
     });
 
     it("open a share once, have it invite only while it's open, and close it once", async () => {
-      const sets = faceSets();
       const asked = vi.fn<() => Promise<Faces & AsyncDisposable>>(async () =>
-        held(tunnels(1))
+        nowhere()
       );
-      const never = share({ sets, faces: asked });
+      const never = share({ inside: outside, faces: asked });
 
       expect(() => never.invite()).toThrow(
         "a share that's idle invites nobody"
@@ -1080,7 +1254,7 @@ describe("a share", () => {
       );
       expect(asked).not.toHaveBeenCalled();
 
-      const once = share({ sets, faces: asked });
+      const once = share({ inside: outside, faces: asked });
 
       await once.open();
       expect(once.state).toBe("open");
@@ -1094,34 +1268,44 @@ describe("a share", () => {
       );
     });
 
-    it("let go of a share's addresses when it closes while they're opening, or they fail to open", async () => {
-      const sets = faceSets();
-      const faces = tunnels(1);
+    it("let go of a share's entrances and addresses when it closes while they're opening, or they fail to open", async () => {
       const disposed = vi.fn<() => Promise<void>>(async () => undefined);
-      let given: ((faces: Faces & AsyncDisposable) => void) | undefined;
+      let target = "";
+      let stopped = false;
       const slow = share({
-        sets,
-        faces: async () =>
-          new Promise((resolve) => {
-            given = resolve;
-          })
+        inside: outside,
+        // Told to stop, as one waiting on a tunnel has to be, or closing would wait as long.
+        faces: async (given) => {
+          const { signal } = given;
+
+          ({ target } = await given.listen(undefined));
+
+          return new Promise((resolve) => {
+            signal.addEventListener("abort", () => {
+              stopped = true;
+              resolve({ ...nowhere(), [Symbol.asyncDispose]: disposed });
+            });
+          });
+        }
       });
       const opening = slow.open();
 
       expect(slow.state).toBe("opening");
-
-      const closed = slow.close();
-
-      given?.({ ...held(faces), [Symbol.asyncDispose]: disposed });
+      await vi.waitFor(() => {
+        expect(target).not.toBe("");
+      });
+      await slow.close();
       await opening;
-      await closed;
 
+      expect(stopped).toBe(true);
       expect(slow.state).toBe("closed");
       expect(disposed).toHaveBeenCalledOnce();
-      expect(sets.find(new URL(faces.app).host)).toBeUndefined();
+      await expect(
+        ask(Number(new URL(target).port), "app.nowhere.example")
+      ).rejects.toThrow("ECONNREFUSED");
 
       const failing = share({
-        sets,
+        inside: outside,
         faces: async () => {
           throw new Error("no tunnel");
         }
@@ -1129,6 +1313,54 @@ describe("a share", () => {
 
       await expect(failing.open()).rejects.toThrow("no tunnel");
       expect(failing.state).toBe("closed");
+    });
+
+    // Every address is a tunnel, and a viewer's link can ask for one by naming a host.
+    it("give a share's addresses only to hosts the sandbox has, and only so many", async () => {
+      await using shared = await sharing({
+        sandbox: (request, response) => {
+          const { hostname } = new URL(
+            String(request.headers["x-terrarium-url"])
+          );
+
+          response
+            .writeHead(hostname.startsWith("ghost") ? 502 : 200)
+            .end(
+              hostname.startsWith("ghost")
+                ? `Terrarium has no service at https://${hostname}.`
+                : ""
+            );
+        }
+      });
+      const { cookie } = await admitted(shared);
+      const go = async (name: string): Promise<number> =>
+        (
+          await ask(shared.tunnel, shared.app, {
+            path: `/@terrarium/go?to=${encodeURIComponent(`https://${name}.terrarium.test/`)}`,
+            headers: { cookie }
+          })
+        ).status;
+      const asked = async (name: string): Promise<number[]> =>
+        Promise.all(
+          Array.from({ length: 12 }, async (_, at) =>
+            go(`${name}${String(at)}`)
+          )
+        );
+
+      await expect(asked("ghost")).resolves.toEqual(
+        Array.from({ length: 12 }, () => 404)
+      );
+      expect(shared.set.opened).toEqual([]);
+
+      // The app and alice have theirs already.
+      expect((await asked("pds")).toSorted((a, b) => a - b)).toEqual([
+        ...Array.from({ length: ADDRESSES_MOST - 2 }, () => 302),
+        ...Array.from({ length: 12 - (ADDRESSES_MOST - 2) }, () => 502)
+      ]);
+      expect(shared.board.size).toBe(ADDRESSES_MOST);
+      expect(
+        shared.events.filter(({ type }) => type === "unreachable")
+      ).toHaveLength(12 - (ADDRESSES_MOST - 2));
     });
   });
 });

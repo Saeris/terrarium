@@ -1,4 +1,4 @@
-// A process that stands where `cloudflared tunnel --url <target>` would, for tests on a machine with no cloudflared: it says on stderr what a quick tunnel says, the address it was given boxed among the rest, and stays until it's stopped. The address is a name of its own under trycloudflare.com, which the tests' browser takes to their stand-in for tunnels, which carries what reaches it to the dev server, as Cloudflare's edge and the tunnel would. It writes a line to `FAKE_CLOUDFLARED_LOG`, if that's set, with what it was asked and which process it is. `FAKE_CLOUDFLARED=silent` never gives an address, and `FAKE_CLOUDFLARED=fail` stops first, as cloudflared does when Cloudflare's API can't be reached.
+// A process that stands where `cloudflared tunnel --url <target>` would, for tests on a machine with no cloudflared: it says on stderr what a quick tunnel says, the address it was given boxed among the rest, and stays until it's stopped. The address is a name of its own under trycloudflare.com, which the tests' browser takes to their stand-in for tunnels, which carries what reaches it to the dev server, as Cloudflare's edge and the tunnel would. It writes a line to `FAKE_CLOUDFLARED_LOG`, if that's set, with what it was asked, which process it is, the name it was given, and which of cloudflared's settings its environment has. `FAKE_CLOUDFLARED=silent` never gives an address, `FAKE_CLOUDFLARED=unconnected` gives one that never connects, and `FAKE_CLOUDFLARED=fail` stops first, as cloudflared does when Cloudflare's API can't be reached.
 import { randomBytes } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import process from "node:process";
@@ -7,10 +7,20 @@ import { setInterval } from "node:timers";
 const log = process.env.FAKE_CLOUDFLARED_LOG;
 const mode = process.env.FAKE_CLOUDFLARED;
 
+const words = ["quiet", "river", "amber", "falcon", "maple", "orbit"];
+const name = `${[...randomBytes(4)].map((byte) => words[byte % words.length]).join("-")}-${randomBytes(2).toString("hex")}`;
+
 if (log !== undefined) {
   appendFileSync(
     log,
-    `${JSON.stringify({ args: process.argv.slice(2), pid: process.pid })}\n`
+    `${JSON.stringify({
+      args: process.argv.slice(2),
+      pid: process.pid,
+      host: `${name}.trycloudflare.com`,
+      settings: Object.keys(process.env).filter((each) =>
+        each.toUpperCase().startsWith("TUNNEL_")
+      )
+    })}\n`
   );
 }
 
@@ -35,13 +45,9 @@ if (mode === "fail") {
 }
 
 if (mode !== "silent") {
-  const words = ["quiet", "river", "amber", "falcon", "maple", "orbit"];
-  const name = [...randomBytes(4)]
-    .map((byte) => words[byte % words.length])
-    .join("-");
   const lines = [
     "Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):",
-    `https://${name}-${randomBytes(2).toString("hex")}.trycloudflare.com`
+    `https://${name}.trycloudflare.com`
   ];
   const width = Math.max(...lines.map((line) => line.length));
   const border = `+${"-".repeat(width + 4)}+`;
@@ -54,7 +60,9 @@ if (mode !== "silent") {
     say("INF", line);
   }
 
-  say("INF", "Registered tunnel connection connIndex=0 protocol=quic");
+  if (mode !== "unconnected") {
+    say("INF", "Registered tunnel connection connIndex=0 protocol=quic");
+  }
 }
 
 // Until it's stopped.

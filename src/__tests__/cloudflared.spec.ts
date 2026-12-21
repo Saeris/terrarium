@@ -20,6 +20,7 @@ import {
   vi
 } from "vite-plus/test";
 import { cloudflared } from "../cloudflared";
+import type { Opening } from "../share";
 import { through, type Opened, type Transport } from "../transport";
 
 /**
@@ -30,6 +31,11 @@ const FAKE = fileURLToPath(
   new URL("./fixtures/cloudflared.js", import.meta.url)
 );
 const COMMAND = [process.execPath, FAKE] as const;
+
+/** A name that can be looked up at once. */
+const resolves = async (): Promise<boolean> => true;
+
+const never = new AbortController().signal;
 
 let dir: string;
 let log: string;
@@ -51,6 +57,18 @@ const alive = (pid: number): boolean => {
   }
 };
 
+const ready = async (
+  given: Partial<Parameters<typeof cloudflared>[0]> = {}
+): Promise<boolean> => {
+  await using opened = await cloudflared({
+    resolves,
+    command: [...COMMAND],
+    ...given
+  }).open("http://127.0.0.1:5173", never);
+
+  return opened.ready;
+};
+
 describe("cloudflared", () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "terrarium-cloudflared-"));
@@ -64,8 +82,9 @@ describe("cloudflared", () => {
   });
 
   it("gives the address a quick tunnel says it's at, and stops the tunnel when it's let go of", async () => {
-    const opened = await cloudflared({ command: [...COMMAND] }).open(
-      "http://127.0.0.1:5173"
+    const opened = await cloudflared({ resolves, command: [...COMMAND] }).open(
+      "http://127.0.0.1:5173",
+      never
     );
     const [{ args, pid } = { args: [], pid: 0 }] = started();
 
@@ -74,6 +93,8 @@ describe("cloudflared", () => {
     );
     expect(args).toEqual([
       "tunnel",
+      "--config",
+      "",
       "--no-autoupdate",
       "--url",
       "http://127.0.0.1:5173"
@@ -89,8 +110,9 @@ describe("cloudflared", () => {
     vi.stubEnv("FAKE_CLOUDFLARED", "silent");
 
     await expect(
-      cloudflared({ command: [...COMMAND], timeout: 1000 }).open(
-        "http://127.0.0.1:5173"
+      cloudflared({ resolves, command: [...COMMAND], timeout: 1000 }).open(
+        "http://127.0.0.1:5173",
+        never
       )
     ).rejects.toThrow(
       /cloudflared gave no address for http:\/\/127\.0\.0\.1:5173 within 1 seconds\.\n[\s\S]*Requesting new quick Tunnel/u
@@ -98,12 +120,39 @@ describe("cloudflared", () => {
     expect(alive(started()[0]?.pid ?? 0)).toBe(false);
   });
 
+  // Until it's connected, Cloudflare answers at its address with an error of its own, whether or not the name resolves.
+  it("is ready once its tunnel is connected and its name can be looked up", async () => {
+    await expect(ready()).resolves.toBe(true);
+    await expect(ready({ resolves: async () => false })).resolves.toBe(false);
+    vi.stubEnv("FAKE_CLOUDFLARED", "unconnected");
+    await expect(ready({ timeout: 1000 })).resolves.toBe(false);
+  });
+
+  // The share was closed, and mustn't wait on it, nor leave it behind.
+  it("gives up on a tunnel, and stops it, once nobody wants it", async () => {
+    vi.stubEnv("FAKE_CLOUDFLARED", "silent");
+
+    const unwanted = new AbortController();
+    const opening = cloudflared({ resolves, command: [...COMMAND] }).open(
+      "http://127.0.0.1:5173",
+      unwanted.signal
+    );
+
+    await vi.waitFor(() => {
+      expect(started()).toHaveLength(1);
+    });
+    unwanted.abort();
+    await expect(opening).rejects.toThrow("no longer opening a tunnel");
+    expect(alive(started()[0]?.pid ?? 0)).toBe(false);
+  });
+
   // cloudflared names Cloudflare's API, under trycloudflare.com too, when it can't reach it: that's no tunnel.
   it("says what cloudflared said when it stops before giving an address, and never takes Cloudflare's API for one", async () => {
     vi.stubEnv("FAKE_CLOUDFLARED", "fail");
 
-    const failed = cloudflared({ command: [...COMMAND] }).open(
-      "http://127.0.0.1:5173"
+    const failed = cloudflared({ resolves, command: [...COMMAND] }).open(
+      "http://127.0.0.1:5173",
+      never
     );
 
     await expect(failed).rejects.toThrow(
@@ -114,7 +163,9 @@ describe("cloudflared", () => {
   it("isn't downloaded: without one on PATH it says how to install it, and with one there it runs that", async () => {
     vi.stubEnv("PATH", dir);
 
-    await expect(cloudflared().open("http://127.0.0.1:5173")).rejects.toThrow(
+    await expect(
+      cloudflared({ resolves }).open("http://127.0.0.1:5173", never)
+    ).rejects.toThrow(
       /needs cloudflared, which isn't on your PATH\. Install it .*brew install cloudflared.*developers\.cloudflare\.com.*doesn't download it/u
     );
 
@@ -135,9 +186,9 @@ describe("cloudflared", () => {
       chmodSync(found, 0o755);
     }
 
-    await expect(cloudflared().open("http://127.0.0.1:5173")).rejects.toThrow(
-      `terrarium: ${found} stopped`
-    );
+    await expect(
+      cloudflared({ resolves }).open("http://127.0.0.1:5173", never)
+    ).rejects.toThrow(`terrarium: ${found} stopped`);
   });
 
   // A dev server that crashes takes the share with it: no tunnel may be left reaching where it was. Checked as the process ends, after Terrarium's own goodbye: on Windows, Node's children die with it anyway, so only what's still running then says whether Terrarium stopped them, as it must where nothing else does.
@@ -145,8 +196,8 @@ describe("cloudflared", () => {
     const script = [
       `import { readFileSync } from "node:fs";`,
       `import { cloudflared } from ${JSON.stringify(pathToFileURL(fileURLToPath(new URL("../cloudflared.ts", import.meta.url))).href)};`,
-      `await cloudflared({ command: ${JSON.stringify(COMMAND)} }).open("http://127.0.0.1:5173");`,
-      `await cloudflared({ command: ${JSON.stringify(COMMAND)} }).open("http://127.0.0.1:5173");`,
+      `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => true }).open("http://127.0.0.1:5173", new AbortController().signal);`,
+      `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => true }).open("http://127.0.0.1:5173", new AbortController().signal);`,
       `const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };`,
       `process.on("exit", () => {`,
       `  const pids = readFileSync(${JSON.stringify(log)}, "utf8").trim().split("\\n").map((line) => JSON.parse(line).pid);`,
@@ -200,6 +251,7 @@ const counting = (): Transport & {
 
       return {
         origin,
+        ready: true,
         async [Symbol.asyncDispose]() {
           transport.closed.push(origin);
         }
@@ -210,10 +262,35 @@ const counting = (): Transport & {
   return transport;
 };
 
+/** What a share gives whoever finds it addresses: entrances that are only counted. */
+const opening = (): Opening & { entrances: Set<string> } => {
+  const entrances = new Set<string>();
+  let count = 0;
+
+  return {
+    entrances,
+    signal: never,
+    async listen(host) {
+      count += 1;
+
+      const target = `http://127.0.0.1:${String(count)}/${host ?? "app"}`;
+
+      entrances.add(target);
+
+      return {
+        target,
+        async [Symbol.asyncDispose]() {
+          entrances.delete(target);
+        }
+      };
+    }
+  };
+};
+
 describe("faces through a transport", () => {
-  it("give the app an address at once, and each other host one of its own the first time it's needed, once however often it's asked", async () => {
+  it("give the app an address at once, and each other host one of its own the first time it's needed, once however often it's asked, each to an entrance of its own", async () => {
     const transport = counting();
-    const faces = await through(transport, "http://127.0.0.1:5173");
+    const faces = await through(transport)(opening());
 
     expect(faces.app).toBe("https://t0.trycloudflare.com");
     expect(faces.origin("alice.terrarium.test")).toBeUndefined();
@@ -231,8 +308,8 @@ describe("faces through a transport", () => {
     expect(faces.host("t1.trycloudflare.com")).toBe("alice.terrarium.test");
     expect(faces.host("t0.trycloudflare.com")).toBeUndefined();
     expect(transport.opened).toEqual([
-      "http://127.0.0.1:5173",
-      "http://127.0.0.1:5173"
+      "http://127.0.0.1:1/app",
+      "http://127.0.0.1:2/alice.terrarium.test"
     ]);
 
     await faces[Symbol.asyncDispose]();
@@ -241,18 +318,18 @@ describe("faces through a transport", () => {
       "https://t0.trycloudflare.com",
       "https://t1.trycloudflare.com"
     ]);
-    await expect(faces.open("bob.terrarium.test")).resolves.toBeUndefined();
-    expect(transport.opened).toHaveLength(2);
   });
 
-  it("try a host's address again after it failed to open", async () => {
+  it("try a host's address again after it failed to open, leaving no entrance behind", async () => {
     const transport = counting();
-    const faces = await through(transport, "http://127.0.0.1:5173");
+    const given = opening();
+    const faces = await through(transport)(given);
 
     transport.fail = true;
     await expect(faces.open("alice.terrarium.test")).rejects.toThrow(
       "no tunnel"
     );
+    expect([...given.entrances]).toEqual(["http://127.0.0.1:1/app"]);
     transport.fail = false;
     await expect(faces.open("alice.terrarium.test")).resolves.toBe(
       "https://t1.trycloudflare.com"
