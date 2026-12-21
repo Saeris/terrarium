@@ -8,11 +8,13 @@ import type {
 import type { OAuthSession } from "@atcute/oauth-node-client";
 import type { PasswordSession } from "@atcute/password-session";
 import * as v from "valibot";
+import { accountIn } from "./account";
+import { accountSchema } from "./config";
 import { prover, wantsNonce } from "./dpop";
 import { PROXY_URL_HEADER } from "./hosts";
 import { once } from "./lifetime";
 import { approve, type Reach, type Signer } from "./oauth";
-import type { OAuthSessionOptions } from "./terrarium";
+import type { InProcessAccount, OAuthSessionOptions } from "./terrarium";
 
 export type { OAuthSessionOptions } from "./terrarium";
 
@@ -22,54 +24,96 @@ export type { OAuthSessionOptions } from "./terrarium";
  * Each atcute package is loaded when it's first used, so a test installs only those it uses: `@atcute/password-session` for `passwordSession`, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession`, which resolves the account as `actorResolver` does.
  */
 
-/** A sandbox in another process: what this one asks of it, and nobody signed in there. */
+/** A sandbox in another process: what this one asks of it, its accounts, and nobody signed in there. */
 export interface RemoteSandbox extends Reach {
   /** Nobody signed in, for `new Client({ handler })`, at the service `at` names, as `terrarium.handler` is. */
   handler(
     at: { readonly endpoint: string } | string
   ): (pathname: string, init?: RequestInit) => Promise<Response>;
+  /** Every account, as `terrarium.accounts` gives them. */
+  accounts(): Promise<readonly InProcessAccount[]>;
+  /** The account called `name`, as `terrarium.createAccount` gave it, its `handler` included. Throws if there's none: the sandbox is made already, by its config or by whoever started it, so a test asks only for one it expects. */
+  account(name: string): Promise<InProcessAccount>;
 }
 
 /**
- * A sandbox in another process, such as one `terrarium start` or the Vite plugin runs, by its control API: its `fetch` and `handler` are `terrarium.fetch`'s and `terrarium.handler`'s counterparts there. Only what's asked through it reaches the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone, so nothing has to be let go. Needs no atcute package.
+ * A sandbox in another process, such as one `terrarium start` or the Vite plugin runs, by its control API: its `fetch`, `handler` and accounts are the counterparts of a `terrarium`'s. Only what's asked through it reaches the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone, so nothing has to be let go. Needs no atcute package but what an account's `handler` does.
  *
- *     const anyone = new Client({ handler: sandboxAt("http://127.0.0.1:2580").handler(alice) });
+ *     const sandbox = sandboxAt("http://127.0.0.1:2580");
+ *     const alice = await sandbox.account("alice");
+ *     const rpc = new Client({ handler: await alice.handler() });
+ *     const anyone = new Client({ handler: sandbox.handler(alice) });
  */
 export const sandboxAt = (control: string): RemoteSandbox => {
-  const proxy = new URL("/_proxy", control);
+  /** The control API's answer at `path`, asked for `what`. */
+  const call = async (
+    path: string,
+    what: string,
+    init: RequestInit = {}
+  ): Promise<Response> => {
+    try {
+      return await fetch(new URL(path, control), init);
+    } catch (error) {
+      init.signal?.throwIfAborted();
+
+      // "fetch failed" alone says neither where nor why.
+      throw new Error(
+        `Terrarium couldn't reach the sandbox at ${control} for ${what}.`,
+        { cause: error }
+      );
+    }
+  };
+  /** The accounts at `path`, or a throw with what the sandbox said instead. */
+  const read = async (path: string): Promise<unknown> => {
+    const response = await call(path, path);
+
+    if (!response.ok) {
+      const { error } = v.parse(
+        v.object({ error: v.string() }),
+        await response.json()
+      );
+
+      throw new Error(`The sandbox at ${control}: ${error}`);
+    }
+
+    return response.json();
+  };
   const ask: Reach["fetch"] = async (input, init) => {
     const request = new Request(input, init);
     const headers = new Headers(request.headers);
 
     headers.set(PROXY_URL_HEADER, request.url);
 
-    try {
-      return await fetch(proxy, {
-        method: request.method,
-        headers,
-        redirect: "manual",
-        signal: request.signal,
-        ...(request.body !== null && { body: await request.arrayBuffer() })
-      });
-    } catch (error) {
-      request.signal.throwIfAborted();
-
-      // "fetch failed" alone says neither where nor why.
-      throw new Error(
-        `Terrarium couldn't reach the sandbox at ${control} for ${request.url}.`,
-        { cause: error }
-      );
-    }
+    return call("/_proxy", request.url, {
+      method: request.method,
+      headers,
+      redirect: "manual",
+      signal: request.signal,
+      ...(request.body !== null && { body: await request.arrayBuffer() })
+    });
   };
-
-  return {
+  const sandbox: RemoteSandbox = {
     fetch: ask,
     handler(at) {
       const service = new URL(typeof at === "string" ? at : at.endpoint);
 
       return async (pathname, init) => ask(new URL(pathname, service), init);
-    }
+    },
+    accounts: async () =>
+      v
+        .parse(v.array(accountSchema), await read("/accounts"))
+        .map((data) => accountIn(sandbox, data)),
+    account: async (name) =>
+      accountIn(
+        sandbox,
+        v.parse(
+          accountSchema,
+          await read(`/accounts/${encodeURIComponent(name)}`)
+        )
+      )
   };
+
+  return sandbox;
 };
 
 /** Where the sandbox answers a handle's DNS lookups over HTTPS, as the network's resolvers ask Cloudflare. */

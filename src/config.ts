@@ -72,7 +72,7 @@ export type TerrariumPlugin = Plugin<{
   readonly entered: () => Promise<void>;
 }>;
 
-const accountSchema = v.object({
+export const accountSchema = v.object({
   name: v.string(),
   did: v.string(),
   handle: v.string(),

@@ -2,9 +2,8 @@ import "@atcute/atproto";
 import { Client, ok } from "@atcute/client";
 import { isDid, type Nsid } from "@atcute/lexicons/syntax";
 import { describe, expect, inject, it } from "vitest";
-import { passwordSession, sandboxAt } from "../../../atcute";
+import { sandboxAt } from "../../../atcute";
 import { intercept } from "../../../intercept";
-import type { Account } from "../../../terrarium";
 
 /**
  * A project's tests, run by `vitest-setup.spec.ts` in a Vitest of their own: what they find is what the global setup gave them.
@@ -33,10 +32,8 @@ describe("the project's tests", () => {
 
   it("write as an account and read as nobody, with nothing intercepted", async () => {
     const sandbox = sandboxAt(control);
-    const alice = (await (
-      await fetch(`${control}/accounts/alice`)
-    ).json()) as Account;
-    const rpc = new Client({ handler: await passwordSession(sandbox, alice) });
+    const alice = await sandbox.account("alice");
+    const rpc = new Client({ handler: await alice.handler() });
     const anyone = new Client({ handler: sandbox.handler(alice) });
 
     if (!isDid(alice.did)) {

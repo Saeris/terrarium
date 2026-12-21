@@ -135,15 +135,16 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
-`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `GET /accounts/:name` gives it.
+`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `sandboxAt` or `GET /accounts/:name` gives it.
 
 ```ts
 import { chromium } from "playwright";
+import { sandboxAt } from "@saeris/terrarium/atcute";
 import { launchOptions, signIn } from "@saeris/terrarium/playwright";
 
 const control = "http://127.0.0.1:2580";
 const browser = await chromium.launch(await launchOptions(control));
-const alice = await (await fetch(`${control}/accounts/alice`)).json();
+const alice = await sandboxAt(control).account("alice");
 ```
 
 Its pages reach the sandbox through the proxy as [`terrarium browser`](#on-a-lan)'s do, apps at `.internal` hosts included, with no TLS or DNS of their own to set up. For Edge, see what it needs [on a LAN](#on-a-lan).
@@ -229,20 +230,24 @@ const { session } = await app.callback(
 
 `approve` does over HTTP what `signIn` does in a page: on Cirrus, its consent form with the account's password; on the reference PDS, the API its sign-in page calls. It ticks the "I understand" box Cirrus makes a person tick before a broad grant, such as `space:*?authority=*`, as `signIn` does; the reference PDS's box is its page's alone, and its API grants without it. It resolves to where the PDS sends the browser back: the app's callback with a code, or with the error the PDS sends back instead, as the reference PDS does for a request approved already. When the PDS shows a refusal on its page, such as a wrong password, it throws with what the page says. The reference PDS's API isn't public, so its errors name the step that failed, what the PDS answered and the version of `@atproto/pds` it runs, and `signIn` approves through the page itself. As for `signIn`, the app's client must be inside the sandbox for the PDS to fetch its metadata.
 
-A test whose sandbox is in another process, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in the app's dev server, holds no `terrarium`. `sandboxAt` stands in for it, given the sandbox's control API, in everything above that takes one, and has a `handler` for nobody signed in, as `terrarium` does:
+A test whose sandbox is in another process, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in the app's dev server, holds no `terrarium`. `sandboxAt` stands in for it, given the sandbox's control API, in everything above that takes one, and reads the same from there:
 
 ```ts
-import { passwordSession, sandboxAt } from "@saeris/terrarium/atcute";
+import { sandboxAt } from "@saeris/terrarium/atcute";
 
 const sandbox = sandboxAt("http://127.0.0.1:2580");
+const alice = await sandbox.account("alice");
 
+const rpc = new Client({ handler: await alice.handler() });
+const app = new Client({
+  handler: await alice.handler({ scope: "atproto repo:com.example.note" })
+});
 const anyone = new Client({ handler: sandbox.handler(alice) });
-const rpc = new Client({ handler: await passwordSession(sandbox, alice) });
 ```
 
-Only what's asked through it goes to the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone. To point all of the process at the sandbox instead, see [`intercept`](#in-another-node-process).
+`account` throws when the sandbox has none by that name, and `accounts` gives every one. Only what's asked through it goes to the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone. To point all of the process at the sandbox instead, see [`intercept`](#in-another-node-process).
 
-An account from another process, as `GET /accounts/:name` gives it, is its data alone, with no `handler`: sign it in through `sandboxAt`, as above, or, in a process pointed at the sandbox with [`@saeris/terrarium/register` or `intercept`](#in-another-node-process), through that process's own `fetch`, `passwordSession({ fetch }, account)`. Both sessions work from there on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
+An account as `GET /accounts/:name` gives it is its data alone, with no `handler`: in a process pointed at the sandbox with [`@saeris/terrarium/register` or `intercept`](#in-another-node-process), `passwordSession({ fetch }, account)` signs it in through that process's own `fetch`. From another process, either way, both sessions work on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
 
 ### In another Node process
 
@@ -335,14 +340,12 @@ It starts the project's dev server from its Vite config, in a process of its own
 
 ```ts
 import { inject } from "vitest";
-import { passwordSession, sandboxAt } from "@saeris/terrarium/atcute";
+import { sandboxAt } from "@saeris/terrarium/atcute";
 
 const { url, control, app } = inject("terrarium"); // http://localhost:5173, http://127.0.0.1:2580, https://myapp.internal
 
-const alice = await (await fetch(`${control}/accounts/alice`)).json();
-const rpc = new Client({
-  handler: await passwordSession(sandboxAt(control), alice)
-});
+const alice = await sandboxAt(control).account("alice");
+const rpc = new Client({ handler: await alice.handler() });
 ```
 
 | Option   | Does                                                                                                                                               |

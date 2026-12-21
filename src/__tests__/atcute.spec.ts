@@ -448,6 +448,42 @@ describe("atcute, acting as accounts in the sandbox", () => {
       );
     }, 60_000);
 
+    // The same test must read the same whichever process the sandbox is in: an account asked for by name, and its handler, which reach the sandbox by its address and not by this process's own fetch. An OAuth approval on the reference PDS can't be made from there, since Node's fetch won't say it's a navigation, so that must fail saying so rather than sign in as something less.
+    it("gives an account at a sandbox it knows only the address of, with the handler it has in process", async () => {
+      const account = on(engine);
+      const alice = await sandboxAt(server.url).account(account.name);
+      const rpc = new Client({ handler: await alice.handler() });
+      const write = async (client: Client, collection: Nsid) =>
+        client.post("com.atproto.repo.createRecord", {
+          input: {
+            repo: didOf(alice),
+            collection,
+            record: { $type: collection, text: "from elsewhere" }
+          }
+        });
+
+      expect(alice).toMatchObject({ did: account.did, handle: account.handle });
+      // Still its data, to pass on as it is.
+      expect(Object.keys(alice)).not.toContain("handler");
+      await expect(write(rpc, OTHER)).resolves.toMatchObject({ ok: true });
+
+      const scoped = alice.handler({ scope: `atproto repo:${NOTE}` });
+
+      if (engine === "reference") {
+        await expect(scoped).rejects.toThrow("refused the authorization page");
+
+        return;
+      }
+
+      const app = new Client({ handler: await scoped });
+
+      await expect(write(app, NOTE)).resolves.toMatchObject({ ok: true });
+      await expect(write(app, OTHER)).resolves.toMatchObject({
+        ok: false,
+        status: 403
+      });
+    }, 60_000);
+
     // The short form a test reaches for first: a client signed in as an account, and one with nobody signed in, a line each and nothing to let go. The anonymous one must reach the same PDS and carry no one's credentials, or a test of what the public sees would pass on what only the account sees.
     it("writes as an account through its handler, and reads it back at its PDS with nobody signed in", async () => {
       const account = on(engine);
@@ -622,6 +658,22 @@ describe("atcute, acting as accounts in the sandbox", () => {
     expect((await sandbox.fetch("https://example.com/")).status).toBe(403);
     expect(globalThis.fetch).toBe(own);
   }, 60_000);
+
+  // A name that's not in the config is a slip in the test, best said where it's made.
+  it("lists a sandbox's accounts by its address, and says when there's none by a name", async () => {
+    const sandbox = sandboxAt(server.url);
+    const listed = await sandbox.accounts();
+
+    expect(listed.map(({ did }) => did)).toEqual(
+      terrarium.accounts().map(({ did }) => did)
+    );
+    expect(listed.filter((each) => typeof each.handler !== "function")).toEqual(
+      []
+    );
+    await expect(sandbox.account("nobody")).rejects.toThrow(
+      `The sandbox at ${server.url}: There's no account called nobody.`
+    );
+  });
 
   it("says which sandbox it couldn't reach, and for what", async () => {
     await expect(
