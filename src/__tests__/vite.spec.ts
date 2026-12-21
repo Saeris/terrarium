@@ -939,6 +939,11 @@ describe("the Vite plugin", () => {
       logger.warn = said;
       logger.error = said;
 
+      await writeFile(
+        join(root, "index.html"),
+        "<!doctype html><title>Shared</title>"
+      );
+
       const work = await mkdtemp(join(tmpdir(), "terrarium-share-"));
       const log = join(work, "cloudflared.log");
       // Set by hand: the stand-in is started by the dev server, after `develop` has put the environment back.
@@ -1062,6 +1067,20 @@ describe("the Vite plugin", () => {
         await vi.waitFor(() => {
           expect(invitations()).toHaveLength(2);
         });
+
+        expect((await page.reload())?.status()).toBe(200);
+
+        // A restart, as an edited config brings, keeps the share: the viewer is still in, through the same tunnel.
+        vi.stubEnv("VITEST", undefined);
+
+        try {
+          await server.restart();
+        } finally {
+          vi.unstubAllEnvs();
+        }
+
+        expect((await page.reload())?.status()).toBe(200);
+        expect(started()).toHaveLength(1);
 
         // Stopped: every tunnel is gone, and so is everyone it let in.
         await press("s");
