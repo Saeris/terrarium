@@ -35,7 +35,14 @@ import {
   it,
   vi
 } from "vite-plus/test";
-import { actorResolver, oauthSession, passwordSession } from "../atcute";
+import {
+  actorResolver,
+  oauthSession,
+  passwordSession,
+  sandboxAt,
+  storedSession,
+  type StoredSession
+} from "../atcute";
 import { handlers } from "../msw";
 import { startServer, type Server } from "../server";
 import type {
@@ -85,8 +92,23 @@ const storedSchema = v.object({
   dpopKey: v.custom<webcrypto.JsonWebKey>(
     (value) => typeof value === "object" && value !== null
   ),
-  tokenSet: v.object({ access_token: v.string() })
+  tokenSet: v.object({ access_token: v.string(), aud: v.string() })
 });
+
+/** The session atcute's OAuth client last stored, as `stored` heard it. */
+const lastStored = (
+  stored: readonly (readonly unknown[])[]
+): v.InferOutput<typeof storedSchema> => {
+  const saved = stored
+    .map(([, value]) => v.safeParse(storedSchema, value))
+    .findLast((parsed) => parsed.success);
+
+  if (saved?.success !== true) {
+    throw new Error("atcute stored no session this test could read.");
+  }
+
+  return saved.output;
+};
 
 const b64 = (bytes: Buffer | string): string =>
   Buffer.from(bytes).toString("base64url");
@@ -339,15 +361,7 @@ describe("atcute, acting as accounts in the sandbox", () => {
         scope: "atproto"
       });
       // The tokens and key atcute stored for the session, to ask the PDS with apart from it.
-      const saved = stored.mock.calls
-        .map(([, value]) => v.safeParse(storedSchema, value))
-        .findLast((parsed) => parsed.success);
-
-      if (saved?.success !== true) {
-        throw new Error("atcute stored no session this test could read.");
-      }
-
-      const { tokenSet, dpopKey } = saved.output;
+      const { tokenSet, dpopKey } = lastStored(stored.mock.calls);
       const ask = async (): Promise<number> =>
         (await askWith(terrarium, account, tokenSet.access_token, dpopKey))
           .status;
@@ -376,6 +390,62 @@ describe("atcute, acting as accounts in the sandbox", () => {
         expect(metadata).not.toHaveProperty("revocation_endpoint");
         await expect(ask()).resolves.toBe(200);
       }
+    }, 60_000);
+
+    // What an app's server keeps of a sign-in is all a test has of it: the session was made in the app's process, by a client whose keys the test hasn't got. A test acts with it to see what the app was let do, which means it must neither be let do more, nor use up the app's refresh token, nor hide that the server has stopped honouring it by getting itself another.
+    it("acts with a session an app's OAuth client stored, held to its scope, without refreshing it", async () => {
+      const account = on(engine);
+      const stores = vi.spyOn(MemoryStore.prototype, "set");
+      const session = await oauthSession(terrarium, account, {
+        scope: `atproto repo:${NOTE}`
+      });
+      const stored = lastStored(stores.mock.calls);
+      const asked: { path: string; status: number }[] = [];
+      const sandbox = {
+        fetch: async (input: string | URL | Request, init?: RequestInit) => {
+          const request = new Request(input, init);
+          const response = await terrarium.fetch(request);
+
+          asked.push({
+            path: new URL(request.url).pathname,
+            status: response.status
+          });
+
+          return response;
+        }
+      };
+      const rpc = new Client({ handler: storedSession(sandbox, stored) });
+      const write = async (collection: Nsid) =>
+        rpc.post("com.atproto.repo.createRecord", {
+          input: {
+            repo: didOf(account),
+            collection,
+            record: { $type: collection, text: "from what was stored" }
+          }
+        });
+
+      // The first write is sent again, body and all, when the PDS asks for its nonce, and the next has it already.
+      await expect(write(NOTE)).resolves.toMatchObject({ ok: true });
+      await expect(write(NOTE)).resolves.toMatchObject({ ok: true });
+      await expect(write(OTHER)).resolves.toMatchObject({
+        ok: false,
+        status: 403
+      });
+      expect(asked.map(({ status }) => status)).toEqual([
+        ...(engine === "reference" ? [401] : []),
+        200,
+        200,
+        403
+      ]);
+
+      await session.signOut();
+      await expect(write(NOTE)).resolves.toMatchObject(
+        // Cirrus has no way to revoke a token, as above.
+        engine === "reference" ? { ok: false, status: 401 } : { ok: true }
+      );
+      expect(new Set(asked.map(({ path }) => path))).toEqual(
+        new Set(["/xrpc/com.atproto.repo.createRecord"])
+      );
     }, 60_000);
 
     // The short form a test reaches for first: a client signed in as an account, and one with nobody signed in, a line each and nothing to let go. The anonymous one must reach the same PDS and carry no one's credentials, or a test of what the public sees would pass on what only the account sees.
@@ -459,6 +529,106 @@ describe("atcute, acting as accounts in the sandbox", () => {
         ...terrarium.accounts()
       ].filter((each) => typeof each?.handler !== "function")
     ).toEqual([]);
+  });
+
+  // Each client keeps the same things under names of its own, and a test hands over what it read as it is.
+  it("takes a session as each OAuth client stores one, and refuses a key it can't prove with", async () => {
+    const account = on("cirrus");
+    const stores = vi.spyOn(MemoryStore.prototype, "set");
+
+    // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+    await using _session = await oauthSession(terrarium, account, {
+      scope: "atproto"
+    });
+    const { dpopKey, tokenSet } = lastStored(stores.mock.calls);
+    const shapes: StoredSession[] = [
+      // @atcute/oauth-node-client's StoredSession
+      { dpopKey, tokenSet },
+      // @atproto/oauth-client-node's NodeSavedSession
+      { dpopJwk: dpopKey, tokenSet },
+      // @atcute/oauth-browser-client's Session
+      {
+        dpopKey,
+        token: { access: tokenSet.access_token },
+        info: { aud: tokenSet.aud }
+      }
+    ];
+
+    await expect(
+      Promise.all(
+        shapes.map(async (stored) =>
+          (
+            await storedSession(
+              terrarium,
+              stored
+            )("/xrpc/com.atproto.server.getSession")
+          ).json()
+        )
+      )
+    ).resolves.toEqual(
+      shapes.map(() => expect.objectContaining({ did: account.did }))
+    );
+    expect(() =>
+      storedSession(terrarium, {
+        dpopKey: { ...dpopKey, crv: "P-384" },
+        tokenSet
+      })
+    ).toThrow("not P-256");
+  }, 60_000);
+
+  // A test whose sandbox is in another process, such as the app's dev server, holds no Terrarium to ask: by its address alone, it must see what `terrarium.handler` would show it, carry no one's credentials, and leave the process's own fetch, and so the rest of the test, as it was.
+  it("reads with nobody signed in at a sandbox it knows only the address of, and signs in there", async () => {
+    const account = on("cirrus");
+    const { fetch: own } = globalThis;
+    const sandbox = sandboxAt(server.url);
+    const anyone = new Client({ handler: sandbox.handler(account) });
+    const appview = new Client({
+      handler: sandbox.handler("https://public.api.bsky.app")
+    });
+
+    await using session = await passwordSession(sandbox, account);
+    const rpc = new Client({ handler: session });
+    const input = {
+      repo: didOf(account),
+      collection: OTHER,
+      record: { $type: OTHER, text: "from elsewhere" }
+    };
+    const { uri } = await ok(
+      rpc.post("com.atproto.repo.createRecord", { input })
+    );
+
+    await expect(
+      ok(
+        anyone.get("com.atproto.repo.getRecord", {
+          params: {
+            repo: didOf(account),
+            collection: OTHER,
+            rkey: uri.split("/").at(-1) ?? ""
+          }
+        })
+      )
+    ).resolves.toMatchObject({ value: { text: "from elsewhere" } });
+    await expect(
+      anyone.post("com.atproto.repo.createRecord", { input })
+    ).resolves.toMatchObject({ ok: false, status: 401 });
+    await expect(
+      ok(
+        appview.get("com.atproto.identity.resolveHandle", {
+          params: { handle: handleOf(account) }
+        })
+      )
+    ).resolves.toEqual({ did: account.did });
+    // Refused by the sandbox, never sent to the network.
+    expect((await sandbox.fetch("https://example.com/")).status).toBe(403);
+    expect(globalThis.fetch).toBe(own);
+  }, 60_000);
+
+  it("says which sandbox it couldn't reach, and for what", async () => {
+    await expect(
+      sandboxAt("http://127.0.0.1:1").fetch("https://plc.directory/")
+    ).rejects.toThrow(
+      "Terrarium couldn't reach the sandbox at http://127.0.0.1:1 for https://plc.directory/."
+    );
   });
 
   // Anywhere the sandbox answers, not only a PDS: Bluesky's AppView, where an app resolves a handle.

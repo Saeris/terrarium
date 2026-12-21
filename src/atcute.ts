@@ -1,3 +1,4 @@
+import { createPrivateKey } from "node:crypto";
 import type {
   ActorResolver,
   DidDocumentResolver,
@@ -6,6 +7,9 @@ import type {
 } from "@atcute/identity-resolver";
 import type { OAuthSession } from "@atcute/oauth-node-client";
 import type { PasswordSession } from "@atcute/password-session";
+import * as v from "valibot";
+import { prover, wantsNonce } from "./dpop";
+import { PROXY_URL_HEADER } from "./hosts";
 import { once } from "./lifetime";
 import { approve, type Reach, type Signer } from "./oauth";
 import type { OAuthSessionOptions } from "./terrarium";
@@ -13,10 +17,60 @@ import type { OAuthSessionOptions } from "./terrarium";
 export type { OAuthSessionOptions } from "./terrarium";
 
 /**
- * Terrarium for apps and tests written with atcute: a session as an account, by its password or over OAuth with the scope an app asks for, and the sandbox's identity as atcute resolves it. Each takes the sandbox to reach, a Terrarium in this process or `{ fetch }` in one pointed at a sandbox elsewhere, and hands back atcute's own objects, for `new Client({ handler })` or for code that takes them.
+ * Terrarium for apps and tests written with atcute: a session as an account, by its password or over OAuth with the scope an app asks for, and the sandbox's identity as atcute resolves it. Each takes the sandbox to reach, a Terrarium in this process, `sandboxAt(control)` for one elsewhere, or `{ fetch }` in a process pointed at one, and hands back atcute's own objects, for `new Client({ handler })` or for code that takes them.
  *
  * Each atcute package is loaded when it's first used, so a test installs only those it uses: `@atcute/password-session` for `passwordSession`, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession`, which resolves the account as `actorResolver` does.
  */
+
+/** A sandbox in another process: what this one asks of it, and nobody signed in there. */
+export interface RemoteSandbox extends Reach {
+  /** Nobody signed in, for `new Client({ handler })`, at the service `at` names, as `terrarium.handler` is. */
+  handler(
+    at: { readonly endpoint: string } | string
+  ): (pathname: string, init?: RequestInit) => Promise<Response>;
+}
+
+/**
+ * A sandbox in another process, such as one `terrarium start` or the Vite plugin runs, by its control API: its `fetch` and `handler` are `terrarium.fetch`'s and `terrarium.handler`'s counterparts there. Only what's asked through it reaches the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone, so nothing has to be let go. Needs no atcute package.
+ *
+ *     const anyone = new Client({ handler: sandboxAt("http://127.0.0.1:2580").handler(alice) });
+ */
+export const sandboxAt = (control: string): RemoteSandbox => {
+  const proxy = new URL("/_proxy", control);
+  const ask: Reach["fetch"] = async (input, init) => {
+    const request = new Request(input, init);
+    const headers = new Headers(request.headers);
+
+    headers.set(PROXY_URL_HEADER, request.url);
+
+    try {
+      return await fetch(proxy, {
+        method: request.method,
+        headers,
+        redirect: "manual",
+        signal: request.signal,
+        ...(request.body !== null && { body: await request.arrayBuffer() })
+      });
+    } catch (error) {
+      request.signal.throwIfAborted();
+
+      // "fetch failed" alone says neither where nor why.
+      throw new Error(
+        `Terrarium couldn't reach the sandbox at ${control} for ${request.url}.`,
+        { cause: error }
+      );
+    }
+  };
+
+  return {
+    fetch: ask,
+    handler(at) {
+      const service = new URL(typeof at === "string" ? at : at.endpoint);
+
+      return async (pathname, init) => ask(new URL(pathname, service), init);
+    }
+  };
+};
 
 /** Where the sandbox answers a handle's DNS lookups over HTTPS, as the network's resolvers ask Cloudflare. */
 const DOH = "https://cloudflare-dns.com/dns-query";
@@ -150,4 +204,96 @@ export const oauthSession = async (
   return Object.assign(session, {
     [Symbol.asyncDispose]: once(async () => session.signOut())
   });
+};
+
+/** A session's private DPoP key as OAuth clients keep it, a JWK: on P-256, which every atproto server takes and atproto's clients make. */
+export interface StoredKey {
+  readonly kty?: string | undefined;
+  readonly crv?: string | undefined;
+  readonly x?: string | undefined;
+  readonly y?: string | undefined;
+  readonly d?: string | undefined;
+}
+
+const keySchema = v.object({
+  kty: v.literal("EC"),
+  crv: v.literal(
+    "P-256",
+    ({ received }) =>
+      `The stored session's DPoP key is on ${received}, not P-256, which storedSession proves with.`
+  ),
+  x: v.string(),
+  y: v.string(),
+  d: v.string("The stored session's DPoP key is a public one.")
+});
+
+interface StoredTokens {
+  readonly access_token: string;
+  /** Where the token is for: the account's PDS, or a group's host. */
+  readonly aud: string;
+}
+
+/** What an app's OAuth client keeps of a session, as much of it as acting with it takes: a `StoredSession` of `@atcute/oauth-node-client`'s, a `Session` of `@atcute/oauth-browser-client`'s, or a `NodeSavedSession` of `@atproto/oauth-client-node`'s. */
+export type StoredSession =
+  | { readonly dpopKey: StoredKey; readonly tokenSet: StoredTokens }
+  | { readonly dpopJwk: StoredKey; readonly tokenSet: StoredTokens }
+  | {
+      readonly dpopKey: StoredKey;
+      readonly token: { readonly access: string };
+      readonly info: { readonly aud: string };
+    };
+
+/**
+ * An app's own session, from what its OAuth client stored, for `new Client({ handler })`: whoever it's signed in as, an account or a group, at the server its token is for, each request proved with the session's key, and once more with the server's nonce when it asks for one.
+ *
+ *     const app = new Client({ handler: storedSession(terrarium, await sessions.get(alice.did)) });
+ *
+ * The session stays the app's. It's never refreshed, since a refresh token works once: spending it here would sign the app out. So a token that has expired, or that the server no longer honours, is answered with the server's 401, for a test to see.
+ */
+export const storedSession = (
+  sandbox: Reach,
+  stored: StoredSession
+): ((pathname: string, init?: RequestInit) => Promise<Response>) => {
+  const jwk = "dpopJwk" in stored ? stored.dpopJwk : stored.dpopKey;
+  const { token, aud } =
+    "tokenSet" in stored
+      ? { token: stored.tokenSet.access_token, aud: stored.tokenSet.aud }
+      : { token: stored.token.access, aud: stored.info.aud };
+
+  const proof = prover(
+    createPrivateKey({ key: v.parse(keySchema, jwk), format: "jwk" })
+  );
+  let nonce: string | undefined;
+
+  return async (pathname, init) => {
+    const request = new Request(new URL(pathname, aud), init);
+    const { origin, pathname: path } = new URL(request.url);
+    // Read once, so it can be sent twice.
+    const body =
+      request.body === null ? undefined : await request.arrayBuffer();
+    const send = async (): Promise<Response> => {
+      const headers = new Headers(request.headers);
+
+      headers.set("authorization", `DPoP ${token}`);
+      headers.set(
+        "dpop",
+        proof(request.method, `${origin}${path}`, nonce, token)
+      );
+
+      const response = await sandbox.fetch(request.url, {
+        method: request.method,
+        headers,
+        redirect: request.redirect,
+        signal: request.signal,
+        ...(body !== undefined && { body })
+      });
+
+      nonce = response.headers.get("dpop-nonce") ?? nonce;
+
+      return response;
+    };
+    const first = await send();
+
+    return first.status === 401 && wantsNonce(first) ? send() : first;
+  };
 };
