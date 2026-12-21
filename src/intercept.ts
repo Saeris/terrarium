@@ -27,13 +27,20 @@ import {
 /**
  * This process, pointed at a running sandbox: every request it makes to the sandbox's addresses goes to the sandbox's control API, and Jetstream connections to its local Jetstream, while everything else goes where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine. What `@saeris/terrarium/register` and the Vite plugin do to the process they're in.
  *
- * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS, and domains' `_lexicon` records. Once per process: a second call, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place.
+ * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS, and domains' `_lexicon` records. Once per process: a second call for the same sandbox, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place, with its `unowned`, and one for another sandbox throws.
+ *
+ * In a test's own process, for a sandbox in another, such as in a Vitest setup file:
+ *
+ *     import { intercept } from "@saeris/terrarium/intercept";
+ *
+ *     await intercept({ control: "http://127.0.0.1:2580", unowned: "refuse" });
  */
 
 export interface InterceptOptions {
-  /** The sandbox's control API. */
+  /** The sandbox's control API, such as `http://127.0.0.1:2580`. */
   readonly control: string;
-  readonly unowned: Unowned;
+  /** What a request to an address the sandbox doesn't own does: reach the network (the default), or be refused with a 502. */
+  readonly unowned?: Unowned;
 }
 
 export interface Interception extends Disposable {
@@ -41,6 +48,7 @@ export interface Interception extends Disposable {
   close(): void;
 }
 
+/** Where the process keeps which sandbox it's pointed at, its control API's address, while it is. */
 const ACTIVE = Symbol.for("@saeris/terrarium/intercept");
 
 /** Made once for the process, as `./msw`'s is: a link per interception would leave another listener on Mock Service Worker's shared channel each time. */
@@ -103,11 +111,22 @@ const dnsError = (name: string, code: string, detail = ""): Error =>
     hostname: name
   });
 
+/** Point this process at the sandbox whose control API is at `control`, until it's closed. */
 export const intercept = async ({
   control,
-  unowned
+  unowned = "network"
 }: InterceptOptions): Promise<Interception> => {
-  if (Reflect.get(globalThis, ACTIVE) === true) {
+  const sandbox = new URL(control);
+  const active: unknown = Reflect.get(globalThis, ACTIVE);
+
+  if (typeof active === "string") {
+    // Its requests would go on reaching the first, unnoticed.
+    if (active !== sandbox.href) {
+      throw new Error(
+        `This process is already pointed at the sandbox at ${active}, so it can't be pointed at the one at ${sandbox.href}: close that interception first.`
+      );
+    }
+
     return {
       close() {
         // The first interception is the one to close.
@@ -118,9 +137,8 @@ export const intercept = async ({
     };
   }
 
-  Reflect.set(globalThis, ACTIVE, true);
+  Reflect.set(globalThis, ACTIVE, sandbox.href);
 
-  const sandbox = new URL(control);
   /** Anywhere but the sandbox and this machine. The sandbox may be on another machine on the LAN, so its own host isn't outside. */
   const outside = (url: URL): boolean =>
     !isSandboxAddress(url) &&
@@ -455,7 +473,7 @@ export const intercept = async ({
           value: connecting
         });
         syncBuiltinESMExports();
-        Reflect.set(globalThis, ACTIVE, false);
+        Reflect.deleteProperty(globalThis, ACTIVE);
       },
       [Symbol.dispose]() {
         this.close();
@@ -464,7 +482,7 @@ export const intercept = async ({
 
     return interception;
   } catch (error) {
-    Reflect.set(globalThis, ACTIVE, false);
+    Reflect.deleteProperty(globalThis, ACTIVE);
     throw error;
   }
 };
