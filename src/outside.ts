@@ -8,6 +8,7 @@ import {
 } from "node:http";
 import type { Duplex } from "node:stream";
 import { buffer } from "node:stream/consumers";
+import { actsHere, isOwnPage } from "./acts-here";
 import {
   isSandboxHost,
   PROXY_UNOWNED_HEADER,
@@ -47,12 +48,14 @@ export interface Faces {
   origin(host: string): string | undefined;
   /** Give `host` an address, such as by opening a tunnel to it, if it can have one. */
   open(host: string): Promise<string | undefined>;
+  /** Take back the address `host` has, if it has one. */
+  close(host: string): Promise<void>;
   /** The other host of the sandbox's whose address `authority` is, if it's one of these: for knowing where a URL leads, never for whom a request is, which its `Host` can't be trusted to say. */
   host(authority: string): string | undefined;
 }
 
 /** The door's own faces: the app at the dev server's own address, and any other of the sandbox's hosts under `.localhost` there. Every host has an address already, so none is ever opened. */
-const local = (port: number): Omit<Faces, "open"> => ({
+const local = (port: number): Omit<Faces, "open" | "close"> => ({
   app: `http://localhost:${String(port)}`,
   origin: (host) => `http://${host}.localhost:${String(port)}`,
   host: (authority) => FACE.exec(authority)?.groups?.["host"]
@@ -463,21 +466,14 @@ const ask = async (
       .end(body);
   });
 
-/** What the sandbox says, with a 502, at an address of its own it has nothing at. */
-const NO_SERVICE = "Terrarium has no service at ";
-
-/** Whether the sandbox has something at `host`, rather than only the name. */
+/** Whether `host` is one of the sandbox's servers, such as a PDS or an app, rather than only a name it answers for. An account's handle is a name of the last kind: only other servers ask after it, to learn whose it is, and signing in goes to its PDS's own host. */
 const isServed = async (control: string, host: string): Promise<boolean> => {
-  const answer = await ask(control, `https://${host}/`);
-  const said = await buffer(answer);
+  const answer = await new Promise<IncomingMessage>((resolve, reject) => {
+    forward(`${control}/hosts`, resolve).on("error", reject).end();
+  });
+  const hosts: unknown = JSON.parse(String(await buffer(answer)));
 
-  return (
-    answer.headers[PROXY_UNOWNED_HEADER] === undefined &&
-    !(
-      answer.statusCode === 502 &&
-      said.toString("utf8", 0, NO_SERVICE.length) === NO_SERVICE
-    )
-  );
+  return Array.isArray(hosts) && hosts.includes(host);
 };
 
 /** Answer a browser's request for `host`, one of the sandbox's, with what the sandbox says there: an account's sign-in page, and the redirect back to the app that follows it. */
@@ -603,6 +599,8 @@ export interface Entering {
   readonly to: "enter";
   /** `url`, at another of the set's addresses the door is sending the viewer to, made to let them in there too: each address is a host of its own, which nothing the browser holds for this one reaches. */
   cross(url: URL): string;
+  /** An address of the set's for `host`, one of the sandbox's that has none, for the viewer to be sent to: the gate's to give, since there are only so many and anyone it lets in can ask. */
+  open(host: string): Promise<string | undefined>;
   /** Keep hold of what the viewer has open, a WebSocket or a response on its way, to close it once they're let in no longer. */
   hold(open: Open): void;
 }
@@ -645,6 +643,19 @@ const ignore = (): void => {
   // Whoever it was has gone, and that's theirs to do.
 };
 
+/** What anything a gate turns away is answered with: the same every time, so it says nothing of the project, the sandbox, or why. */
+export const REFUSAL = "This address is open only to those invited to it.\n";
+
+const refuse = (response: ServerResponse): void => {
+  response
+    .writeHead(403, {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer"
+    })
+    .end(REFUSAL);
+};
+
 /** The door, as a middleware of the dev server's, before any of its own. */
 export const door =
   ({ control, app, port }: DoorOptions) =>
@@ -656,12 +667,21 @@ export const door =
     const listening = port();
     const { host: asked = "" } = request.headers;
 
-    // Asked for by its sandbox host: a browser on the sandbox's proxy, or a PDS, to which the sandbox's addresses are real. Or seen to at an entrance.
+    // Asked for by its sandbox host: a browser on the sandbox's proxy, or a PDS, to which the sandbox's addresses are real. Whoever had a PDS ask may be a viewer, so what acts on this machine is only for the app's own page to ask for there.
+    const inSandbox = asked.replace(/:\d+$/u, "").toLowerCase() === app;
+
     if (
-      listening === undefined ||
-      asked.replace(/:\d+$/u, "") === app ||
-      hasArrived(request)
+      inSandbox &&
+      actsHere(request.url ?? "/") &&
+      !isOwnPage(request.headers["sec-fetch-site"]?.toString())
     ) {
+      refuse(response);
+
+      return;
+    }
+
+    // Or seen to at an entrance.
+    if (listening === undefined || inSandbox || hasArrived(request)) {
       next();
 
       return;
@@ -784,6 +804,7 @@ const present = (
 const go = async (
   { control, app }: DoorOptions,
   faces: Faces,
+  entering: Entering,
   request: IncomingMessage,
   response: ServerResponse,
   onward: (location: string) => string
@@ -808,7 +829,7 @@ const go = async (
         : (faces.origin(url.hostname) ??
           // A link anyone can write asks for this, and every address is a tunnel: none is opened for a host there isn't.
           ((await isServed(control, url.hostname))
-            ? await faces.open(url.hostname)
+            ? await entering.open(url.hostname)
             : undefined));
 
     if (origin === undefined) {
@@ -830,19 +851,6 @@ const go = async (
       .writeHead(502, { "content-type": "text/plain" })
       .end(`${url.hostname} couldn't be given an address here.`);
   }
-};
-
-/** What anything a gate turns away is answered with: the same every time, so it says nothing of the project, the sandbox, or why. */
-export const REFUSAL = "This address is open only to those invited to it.\n";
-
-const refuse = (response: ServerResponse): void => {
-  response
-    .writeHead(403, {
-      "content-type": "text/plain; charset=utf-8",
-      "cache-control": "no-store",
-      "referrer-policy": "no-referrer"
-    })
-    .end(REFUSAL);
 };
 
 /** The headers that say who may keep a response: each cache between here and the browser reads the first of these it knows. Cloudflare's own order is `Cloudflare-CDN-Cache-Control`, `CDN-Cache-Control`, then `Cache-Control`, which a `Surrogate-Control` has it ignore. */
@@ -916,19 +924,6 @@ const unshared = (response: ServerResponse): void => {
 /** A request's target the gate and the door can go on with: a path of its own address. One that starts with two slashes, or a slash and a backslash, is another site's address wherever a browser is sent to it, and one that isn't a path is for a proxy. */
 const isPath = (target: string | undefined): target is string =>
   target !== undefined && /^\/(?![/\\])/u.test(target);
-
-/** Vite's own paths that act on the machine the dev server runs on rather than answer from it: it has just this one, which opens a file in the developer's editor. Its middleware takes any case, and whatever follows a slash or a dot. */
-const ACTS_HERE = /\/__open-in-editor(?:[/.]|$)/iu;
-
-const actsHere = (target: string): boolean => {
-  const [path = ""] = target.split("?");
-
-  try {
-    return ACTS_HERE.test(path) || ACTS_HERE.test(decodeURIComponent(path));
-  } catch {
-    return ACTS_HERE.test(path);
-  }
-};
 
 /** The dev server an entrance leads into, once whoever arrived is let in. */
 export interface Inside extends DoorOptions {
@@ -1023,8 +1018,15 @@ export const entrance = async ({
 
     entering.hold(response);
 
+    // At any address: another app in the sandbox is a dev server of someone's too.
+    if (actsHere(request.url ?? "/")) {
+      refuse(response);
+
+      return;
+    }
+
     if (new URL(request.url ?? "/", "http://localhost").pathname === GO) {
-      await go(into, faces, request, response, onward);
+      await go(into, faces, entering, request, response, onward);
 
       return;
     }
@@ -1035,12 +1037,6 @@ export const entrance = async ({
         isForwarding(name) ? undefined : name === "host" ? address : value
       );
       await face(into.control, host, request, response, translate, STEER_BY_GO);
-
-      return;
-    }
-
-    if (actsHere(request.url ?? "/")) {
-      refuse(response);
 
       return;
     }

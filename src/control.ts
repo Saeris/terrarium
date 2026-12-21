@@ -457,6 +457,10 @@ export const control =
         return jetstream(terrarium, request.method, name, sub);
       }
 
+      if (area === "hosts") {
+        return json(terrarium.hosts());
+      }
+
       if (area === "_proxy") {
         return await proxy(terrarium, request, from);
       }

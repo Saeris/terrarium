@@ -11,6 +11,7 @@ import type { Duplex } from "node:stream";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { door, entrance, REFUSAL, type Faces, type Inside } from "../outside";
 import {
+  ADDRESSES_EACH,
   ADDRESSES_MOST,
   share,
   type Clock,
@@ -207,6 +208,7 @@ const nowhere = (): Faces & AsyncDisposable => ({
   app: "http://app.nowhere.example",
   origin: () => undefined,
   open: async () => undefined,
+  close: async () => undefined,
   host: () => undefined,
   async [Symbol.asyncDispose]() {
     // Nothing to let go of.
@@ -258,6 +260,15 @@ const listen = async (
   };
 };
 
+/** The hosts the tests' sandbox has servers at. */
+const served = [
+  "alice",
+  "bob",
+  ...Array.from({ length: 12 }, (_, at) => `pds${String(at)}`)
+].map((name) => `${name}.terrarium.test`);
+
+const pds = (at: number): string => `pds${String(at)}.terrarium.test`;
+
 /** A dev server behind the door, as the app at web.internal, which answers with `app`, with a sandbox that answers with `sandbox`, a stand-in for tunnels in front of it, and a share open at the tunnels' addresses, `hosts` among them already. */
 const sharing = async ({
   hosts = ["alice.terrarium.test"],
@@ -284,6 +295,12 @@ const sharing = async ({
   const sockets = new Set<Duplex>();
   const control = stack.use(
     await listen((request, response) => {
+      if (request.url === "/hosts") {
+        response.end(JSON.stringify(served));
+
+        return;
+      }
+
       asked.push(request.headers);
       sandbox(request, response);
     })
@@ -820,33 +837,51 @@ describe("a share", () => {
     });
 
     // A link that's good for anyone is anyone's to redeem over and over.
-    it("have only so many waiting at once, each for only so long, and forget whoever is gone", async () => {
+    it("have only so many waiting by each at once, each for only so long, and forget whoever is gone", async () => {
       await using shared = await sharing();
-      const link = shared.share.invite().url;
-      const knocks = async (count: number): Promise<number[]> =>
-        Promise.all(
-          Array.from(
-            { length: count },
-            async () => (await redeem(shared, link)).status
+      const flooded = shared.share.invite();
+      const knocks = async (
+        count: number,
+        url = flooded.url
+      ): Promise<number[]> =>
+        (
+          await Promise.all(
+            Array.from(
+              { length: count },
+              async () => (await redeem(shared, url)).status
+            )
           )
-        );
+        ).toSorted((a, b) => a - b);
 
-      expect((await knocks(30)).toSorted((a, b) => a - b)).toEqual([
+      await expect(knocks(30)).resolves.toEqual([
         ...Array.from({ length: 20 }, () => 303),
         ...Array.from({ length: 10 }, () => 503)
       ]);
       expect(shared.share.viewers()).toHaveLength(20);
 
+      // Whoever was given another isn't kept out by it.
+      const other = shared.share.invite();
+
+      await expect(knocks(1, other.url)).resolves.toEqual([303]);
+
+      // Denied, a knock still counts until it would have lapsed: a stranger who only knocks again gets no further.
       shared.share.deny(shared.share.viewers()[0]?.id ?? "");
-      await expect(
-        knocks(2).then((all) => all.toSorted((a, b) => a - b))
-      ).resolves.toEqual([303, 503]);
+      await expect(knocks(1)).resolves.toEqual([503]);
+
+      // Taken back, it's no good to anyone, and nobody's left waiting by it.
+      expect(shared.share.invitations()).toEqual([flooded, other]);
+      flooded.revoke();
+      await expect(knocks(1)).resolves.toEqual([403]);
+      expect(shared.share.invitations()).toEqual([other]);
+      expect(shared.share.viewers()).toHaveLength(1);
 
       shared.clock.advance(10 * MINUTE);
       expect(shared.share.viewers()).toEqual([]);
-      await expect(knocks(1)).resolves.toEqual([303]);
+      await expect(knocks(20, other.url)).resolves.toEqual(
+        Array.from({ length: 20 }, () => 303)
+      );
 
-      // And where nobody's asked to wait, only so many in all.
+      // And where nobody's asked to wait, only so many by each in all.
       await using open = await sharing({ approval: false });
       const free = open.share.invite({ uses: Infinity }).url;
       const all = await Promise.all(
@@ -857,6 +892,24 @@ describe("a share", () => {
       );
 
       expect(all.filter((status) => status === 303)).toHaveLength(100);
+    });
+
+    // A denial can be of a browser, which has its cookie, and no more: one that throws it away can't be told from anyone else with the link.
+    it("knock no more for a browser that was denied by them, though another invitation does", async () => {
+      await using shared = await sharing();
+      const link = shared.share.invite().url;
+      const cookie = cookieIn(await redeem(shared, link));
+
+      shared.share.deny(shared.share.viewers()[0]?.id ?? "");
+      shared.clock.advance(HOUR);
+
+      await expect(
+        redeem(shared, link, { cookie }).then(told)
+      ).resolves.toEqual(REFUSED);
+      expect((await redeem(shared, link)).status).toBe(303);
+      expect(
+        (await redeem(shared, shared.share.invite().url, { cookie })).status
+      ).toBe(303);
     });
 
     it("turn away a viewer the host denies", async () => {
@@ -1315,52 +1368,85 @@ describe("a share", () => {
       expect(failing.state).toBe("closed");
     });
 
-    // Every address is a tunnel, and a viewer's link can ask for one by naming a host.
-    it("give a share's addresses only to hosts the sandbox has, and only so many", async () => {
-      await using shared = await sharing({
-        sandbox: (request, response) => {
-          const { hostname } = new URL(
-            String(request.headers["x-terrarium-url"])
-          );
+    // Every address is a tunnel, and a viewer's link can ask for one by naming a host: one of them mustn't be able to leave the rest without an address to sign in at.
+    it("give a share's addresses only to hosts the sandbox has servers at, and no viewer more than their share of them", async () => {
+      await using shared = await sharing({ hosts: [] });
+      const { clock, tunnel, app } = shared;
+      const go = async (
+        { cookie }: { cookie: string },
+        name: string
+      ): Promise<[number, string]> => {
+        const { status, headers } = await ask(tunnel, app, {
+          path: `/@terrarium/go?to=${encodeURIComponent(`https://${name}/`)}`,
+          headers: { cookie }
+        });
 
-          response
-            .writeHead(hostname.startsWith("ghost") ? 502 : 200)
-            .end(
-              hostname.startsWith("ghost")
-                ? `Terrarium has no service at https://${hostname}.`
-                : ""
-            );
-        }
-      });
-      const { cookie } = await admitted(shared);
-      const go = async (name: string): Promise<number> =>
-        (
-          await ask(shared.tunnel, shared.app, {
-            path: `/@terrarium/go?to=${encodeURIComponent(`https://${name}.terrarium.test/`)}`,
-            headers: { cookie }
-          })
-        ).status;
-      const asked = async (name: string): Promise<number[]> =>
-        Promise.all(
-          Array.from({ length: 12 }, async (_, at) =>
-            go(`${name}${String(at)}`)
-          )
-        );
+        return [status, headers.location ?? ""];
+      };
+      /** Follow where `go` sent them, as their browser does. */
+      const use = async ([, location]: [number, string]): Promise<number> => {
+        const { host, pathname, search } = new URL(location);
 
-      await expect(asked("ghost")).resolves.toEqual(
-        Array.from({ length: 12 }, () => 404)
-      );
+        return (await ask(tunnel, host, { path: `${pathname}${search}` }))
+          .status;
+      };
+      const greedy = await admitted(shared);
+
+      // A name an account goes by is nobody's address to sign in at.
+      for (const name of ["ghost.terrarium.test", "x1.reference.test"]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await expect(go(greedy, name)).resolves.toEqual([
+          404,
+          expect.any(String)
+        ]);
+      }
+
       expect(shared.set.opened).toEqual([]);
 
-      // The app and alice have theirs already.
-      expect((await asked("pds")).toSorted((a, b) => a - b)).toEqual([
-        ...Array.from({ length: ADDRESSES_MOST - 2 }, () => 302),
-        ...Array.from({ length: 12 - (ADDRESSES_MOST - 2) }, () => 502)
-      ]);
+      const all = await Promise.all(
+        Array.from({ length: 12 }, async (_, at) => go(greedy, pds(at)))
+      );
+
+      expect(all.filter(([status]) => status >= 500)).toEqual([]);
+      // Theirs, and the app's.
+      expect(shared.board.size).toBe(ADDRESSES_EACH + 1);
+
+      // Two more fill the rest, each using what they have.
+      const free = served
+        .filter((host) => host.startsWith("pds"))
+        .filter((host) => shared.set.origin(host) === undefined)
+        .slice(0, 5);
+      const others = [await admitted(shared), await admitted(shared)];
+
+      for (const [at, name] of free.entries()) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        const went = await go(others[at < 3 ? 0 : 1]!, name);
+
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await expect(use(went)).resolves.toBe(307);
+      }
+
       expect(shared.board.size).toBe(ADDRESSES_MOST);
-      expect(
-        shared.events.filter(({ type }) => type === "unreachable")
-      ).toHaveLength(12 - (ADDRESSES_MOST - 2));
+
+      // Full, and every one in use: nobody loses theirs to someone else's wish.
+      const [last] = others;
+
+      await expect(go(greedy, "alice.terrarium.test")).resolves.toEqual([
+        302,
+        expect.any(String)
+      ]);
+      await expect(
+        go(await admitted(shared), "bob.terrarium.test")
+      ).resolves.toEqual([502, expect.any(String)]);
+      expect(shared.events.at(-1)).toMatchObject({ type: "unreachable" });
+      await expect(use(await go(last!, free[0] ?? ""))).resolves.toBe(307);
+
+      // Left alone for a while, one is given up for whoever wants it.
+      clock.advance(5 * MINUTE);
+      await expect(
+        use(await go(others[1]!, "bob.terrarium.test"))
+      ).resolves.toBe(307);
+      expect(shared.board.size).toBe(ADDRESSES_MOST);
     });
   });
 });

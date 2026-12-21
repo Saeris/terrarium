@@ -252,6 +252,16 @@ const throughTunnel = async <T>(
 
   return serving(
     (request, response) => {
+      if (request.url === "/hosts") {
+        response.end(
+          JSON.stringify(
+            ["alice", "bob"].map((name) => `${name}.terrarium.test`)
+          )
+        );
+
+        return;
+      }
+
       asked.push(request.headers);
       sandbox(request, response);
     },
@@ -1346,14 +1356,16 @@ describe("the door", () => {
       const seen: (string | undefined)[] = [];
 
       await throughTunnel(
-        [],
+        // Where another app in the sandbox would be: its dev server is on someone's machine too.
+        ["alice.terrarium.test"],
         (request, response) => {
           seen.push(request.url);
           response.writeHead(200).end();
         },
-        async ({ tunnel, set }) => {
+        async ({ tunnel, set, asked }) => {
           for (const path of [
             "/__open-in-editor?file=x",
+            "/x/..\\__open-in-editor?file=x",
             "/__OPEN-in-editor/?file=x",
             "/base/__open-in-editor.x?file=x",
             "/%5f_open-in-editor?file=x"
@@ -1362,14 +1374,56 @@ describe("the door", () => {
             const { status } = await ask(tunnel, new URL(set.app).host, {
               path
             });
+            // Saying it's the app's own page, as anyone can who writes their own requests.
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            const { status: elsewhere } = await ask(
+              tunnel,
+              new URL(set.origin("alice.terrarium.test") ?? "").host,
+              { path, headers: { "sec-fetch-site": "same-origin" } }
+            );
 
-            expect(status).toBe(403);
+            expect([status, elsewhere]).toEqual([403, 403]);
           }
+
+          expect(asked).toEqual([]);
 
           await ask(tunnel, new URL(set.app).host, {
             path: "/x?__open-in-editor"
           });
           expect(seen).toEqual(["/x?__open-in-editor"]);
+        }
+      );
+    });
+
+    // A viewer can have a PDS ask for any address of the sandbox's, as an OAuth client's metadata, and it asks at the app's sandbox host, as if nobody were behind it. A browser says when it's the app's own page asking, which is the developer's.
+    it("opens the developer's editor at the app's sandbox host only for the app's own page", async () => {
+      const seen: (string | undefined)[] = [];
+
+      await devServer(
+        (request, response) => {
+          seen.push(request.url);
+          response.writeHead(200).end();
+        },
+        async (port) => {
+          const path = "/__open-in-editor?file=main.js";
+          const asking = async (site?: string): Promise<number> =>
+            (
+              await ask(port, APP, {
+                path,
+                headers: {
+                  ...(site !== undefined && { "sec-fetch-site": site })
+                }
+              })
+            ).status;
+
+          await expect(asking()).resolves.toBe(403);
+          await expect(asking("cross-site")).resolves.toBe(403);
+          await expect(asking("none")).resolves.toBe(403);
+          await expect(asking("same-origin")).resolves.toBe(200);
+          await expect(
+            ask(port, APP, { path: "/client-metadata.json" })
+          ).resolves.toMatchObject({ status: 200 });
+          expect(seen).toEqual([path, "/client-metadata.json"]);
         }
       );
     });

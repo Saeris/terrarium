@@ -524,6 +524,79 @@ describe("the Vite plugin", () => {
       }
     }, 60_000);
 
+    // The PDS fetches its client's metadata from the address a sign-in names, which anyone who can reach the PDS may choose: one of this dev server's own is asked for as if nobody were behind it.
+    it.each<EngineName>(["cirrus", "reference"])(
+      "isn't made to act on the developer's machine by a sign-in on %s",
+      async (engine) => {
+        const name = `${engine}-scripted`;
+        const account =
+          running.terrarium.account(name) ??
+          (await running.terrarium.createAccount({
+            name,
+            ...(engine === "reference" && { engine })
+          }));
+        const devPort = await freePorts();
+        const asked: string[] = [];
+        const server = await develop(
+          root,
+          { port, app: "web.internal" },
+          { host: "127.0.0.1", port: devPort, strictPort: true }
+        );
+
+        // Ahead of the door, to hear what the sandbox lets through.
+        server.httpServer?.prependListener(
+          "request",
+          (request: { url?: string }) => {
+            asked.push(request.url ?? "");
+          }
+        );
+        await server.listen();
+        await vi.waitFor(() => {
+          expect(running.apps.list()).toHaveLength(1);
+        });
+
+        try {
+          for (const client of [
+            "https://web.internal/client.json",
+            "https://web.internal/__open-in-editor?file=main.js"
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+            await running.terrarium.fetch(`${account.endpoint}/oauth/par`, {
+              method: "POST",
+              body: new URLSearchParams({
+                client_id: client,
+                response_type: "code",
+                redirect_uri: "https://web.internal/callback",
+                scope: "atproto",
+                state: "x",
+                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                code_challenge_method: "S256"
+              })
+            });
+          }
+
+          // It does ask, so the second would have come too.
+          expect(asked).toContain("/client.json");
+          expect(asked.filter((url) => url.includes("editor"))).toEqual([]);
+
+          // And what a share gives addresses to: servers, not the names accounts go by.
+          expect(running.terrarium.hosts()).toEqual(
+            expect.arrayContaining([
+              new URL(account.endpoint).host,
+              "web.internal"
+            ])
+          );
+          expect(running.terrarium.hosts()).not.toContain(account.handle);
+          await expect(
+            (await fetch(`${running.url}/hosts`)).json()
+          ).resolves.toEqual(running.terrarium.hosts());
+        } finally {
+          await server.close();
+        }
+      },
+      120_000
+    );
+
     // Not every sign-in is a redirect. An app's page may ask its server for the account's authorize URL and go there itself, as `@svelte-atproto/oauth`'s `oauthLogin` does, and the reference PDS's page goes on to its own address the same way once it's given consent. A browser outside the sandbox can't open either address, so the door has the page go where it would have been redirected to instead, and the sign-in ends where it began, at the dev server's own address, on either PDS.
     it.each<EngineName>(["cirrus", "reference"])(
       "takes any browser through a sign-in that a page's script starts, on %s",
