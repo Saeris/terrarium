@@ -84,6 +84,7 @@ const groupSchema = v.object({
   did: v.string(),
   handle: v.string(),
   endpoint: v.string(),
+  local: v.exactOptional(v.string()),
   founder: v.string()
 });
 

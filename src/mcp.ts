@@ -84,6 +84,7 @@ const groupSchema = v.object({
   did: v.string(),
   handle: v.string(),
   endpoint: v.string(),
+  local: v.exactOptional(v.string()),
   founder: v.string()
 });
 
@@ -124,7 +125,14 @@ const accountLine = (
   ].join(" ");
 
 const groupLine = (group: v.InferOutput<typeof groupSchema>): string =>
-  `${group.name} ${group.handle} ${group.did} ${group.endpoint} founder=${group.founder}`;
+  [
+    group.name,
+    group.handle,
+    group.did,
+    group.endpoint,
+    ...(group.local === undefined ? [] : [`local=${group.local}`]),
+    `founder=${group.founder}`
+  ].join(" ");
 
 /** Only reads the sandbox: a client can allow it without asking. */
 const READS: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
@@ -309,7 +317,7 @@ const createMcpServer = (url: string): McpServer => {
     "groups",
     {
       description:
-        "The groups on the sandbox's group hosts (Atmosphere Groups), a line each: name (what the other tools take), handle, DID, host, and the account that founded it.",
+        "The groups on the sandbox's group hosts (Atmosphere Groups), a line each: name (what the other tools take), handle, DID, host, its local port, and the account that founded it.",
       annotations: READS
     },
     async () => {

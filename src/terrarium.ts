@@ -354,6 +354,8 @@ export interface Group {
   readonly handle: string;
   /** Its host, as its DID document names its PDS. */
   readonly endpoint: string;
+  /** The same host on a local port, when the sandbox runs as a server: for clients nothing intercepts, such as `curl`, on the sandbox's own machine, since a group host listens at `127.0.0.1` alone. */
+  readonly local?: string;
   /** The account that started it. */
   readonly founder: string;
 }
@@ -994,9 +996,22 @@ export const createTerrarium = async ({
   const byHandle = (handle: string): StoredAccount | undefined =>
     stored.find((account) => account.handle === handle.toLowerCase());
 
+  /** The sandbox's group host at an endpoint, such as the one a group's DID document names. */
+  const groupHostAt = (endpoint: string): GroupHostRunning | undefined =>
+    [...groupHosts.values()].find(
+      ({ names }) =>
+        URL.canParse(endpoint) && new URL(endpoint).host === names.host
+    );
+
   /** A group as callers see it, as its DID document says now. */
-  const groupOf = (group: v.InferOutput<typeof storedGroupSchema>): Group =>
-    groupView(group, plc.current(group.did));
+  const groupOf = (group: v.InferOutput<typeof storedGroupSchema>): Group => {
+    const view = groupView(group, plc.current(group.did));
+    const origin = listen
+      ? groupHostAt(view.endpoint)?.engine.origin
+      : undefined;
+
+    return origin === undefined ? view : { ...view, local: origin };
+  };
 
   /** The group host whose handle domain a name is under, which vouches for the handles there, as it answers their `/.well-known/atproto-did`. */
   const handleHostOf = (name: string): GroupHostRunning | undefined =>
@@ -1700,10 +1715,7 @@ export const createTerrarium = async ({
     group: v.InferOutput<typeof storedGroupSchema>
   ): GroupHostRunning => {
     const { endpoint } = groupOf(group);
-    const found = [...groupHosts.values()].find(
-      ({ names }) =>
-        URL.canParse(endpoint) && new URL(endpoint).host === names.host
-    );
+    const found = groupHostAt(endpoint);
 
     if (!found) {
       throw new Error(

@@ -14,6 +14,7 @@ import {
   type UnsignedOperation
 } from "@atcute/did-plc";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { control } from "../control";
 import { admit, requestJoin, type GroupHostClient } from "../groups";
 import type { TerrariumEvent } from "../events";
 import type { JetstreamEvent } from "../jetstream";
@@ -26,6 +27,7 @@ import {
   type Terrarium
 } from "../terrarium";
 import { PROCESS_HOOK_MS } from "./hooks";
+import { sandboxPorts } from "./ports";
 
 /**
  * A group host that's a Worker, as Terrarium runs one: from its bundle and bindings, under Miniflare. A Worker standing in for a real host (`fixtures/group-host`) says what it was given, so what Terrarium promises any Worker host is held here, where CI runs, and not only where a real one is built (`groups.spec.ts`, with `TERRARIUM_GROUP_WORKER`).
@@ -53,6 +55,10 @@ interface Given {
 
 const ask = async (terrarium: Terrarium, url: string): Promise<string> =>
   (await terrarium.fetch(new Request(url))).text();
+
+/** The host that answers at a local address, as it names itself. */
+const hostAt = async (local = ""): Promise<string> =>
+  ((await (await fetch(local)).json()) as Given).publicUrl;
 
 describe("a group host that's a Worker", () => {
   let dir: string;
@@ -664,6 +670,8 @@ describe("stopping a sandbox's processes", () => {
  * A group moved from one host to another by the standard migration flow: the host it joins makes it, deactivated, a PLC operation names that host as its PDS and the handle there, then the new host activates it and the old host deactivates it. Each host's firehose says so, in an order no one controls. A relay takes an account's events only from the host its DID document names, so a reader of Jetstream hears the new host's word last, as on the network; taking every host's, it would hear the old host switch the group off after the move. And everything else that finds the group finds it by its DID document, so it follows the move. The group's DID and its operations are the test's, signed with its own rotation key; the two hosts stand in for real ones (`fixtures/group-host`, with its `Firehose`).
  */
 describe("a group moving between two hosts", () => {
+  const LOCAL = /^http:\/\/127\.0\.0\.1:\d+$/u;
+
   const hosting = {
     ...worker,
     durableObjects: { COUNT: "Count", FIREHOSE: "Firehose" }
@@ -792,6 +800,8 @@ describe("a group moving between two hosts", () => {
 
   beforeAll(async () => {
     terrarium = await createTerrarium({
+      ports: (await sandboxPorts()).ports,
+      listen: true,
       groupHost: [{ worker: hosting }, { name: "guilds", worker: hosting }]
     });
     await terrarium.createAccount({ name: "alice" });
@@ -893,6 +903,7 @@ describe("a group moving between two hosts", () => {
       did,
       handle: "club.guilds.test",
       endpoint: "https://guilds.terrarium.test",
+      local: expect.stringMatching(LOCAL),
       founder: "alice"
     };
 
@@ -903,6 +914,14 @@ describe("a group moving between two hosts", () => {
     });
     expect(terrarium.group("club")).toEqual(moved);
     expect(terrarium.groups()).toEqual([moved]);
+
+    // A client nothing intercepts, such as a test's own process, reaches each host at the group's `local`, which follows it too: worked out from where the group was made, it would be the host that no longer holds it.
+    await expect(hostAt(made.local)).resolves.toBe(
+      "https://groups.terrarium.test"
+    );
+    await expect(hostAt(terrarium.group("club")?.local)).resolves.toBe(
+      "https://guilds.terrarium.test"
+    );
 
     await expect(terrarium.joinGroup("club", "bob")).resolves.toBe("pending");
     await terrarium.admit("club", "bob", ["poster"]);
@@ -927,6 +946,27 @@ describe("a group moving between two hosts", () => {
       pds: "https://guilds.terrarium.test"
     });
   }, 120_000);
+
+  // A group host listens at 127.0.0.1 alone, so its local address means something only on the sandbox's machine: given to another laptop, it would name whatever listens there on that one.
+  it("gives a group's local address over the control API to a caller on this machine, and not to one on the LAN", async () => {
+    const asked = async (host: string, path: string): Promise<unknown> =>
+      (
+        await control(terrarium)(
+          new Request(`http://${host}${path}`, { headers: { host } })
+        )
+      ).json();
+    const club = terrarium.group("club");
+    const { local, ...elsewhere } = club ?? {};
+
+    expect(local).toMatch(LOCAL);
+    await expect(asked("127.0.0.1:2580", "/groups/club")).resolves.toEqual(
+      club
+    );
+    await expect(asked("localhost:2580", "/groups")).resolves.toEqual([club]);
+    await expect(asked("192.168.1.20:2580", "/groups/club")).resolves.toEqual(
+      elsewhere
+    );
+  });
 
   // An app can make a group by calling a host itself, as a member's app does: Terrarium never hears of it, but its handle and pictures are found as any other group's are, from its host and its DID document.
   it("finds a group made on a host directly, which Terrarium never recorded", async () => {

@@ -1995,6 +1995,10 @@ for (const host of KINDS) {
             handle: "club.groups.test",
             founder: "alice"
           });
+          // Where a test's own process, which nothing intercepts, reaches the group's host.
+          expect(
+            (await fetch(`${club?.local ?? ""}/xrpc/_health`)).status
+          ).toBe(200);
           await expect(
             json<{ groupHost?: string; groups?: number }>(
               await fetch(`${server.url}/health`)

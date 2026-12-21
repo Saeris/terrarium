@@ -370,7 +370,7 @@ An account comes back as:
 }
 ```
 
-A running sandbox also answers on local ports, for clients nothing intercepts, such as `curl`: each PDS at its `local` address, the PLC directory at `http://127.0.0.1:2582` and Jetstream at `ws://127.0.0.1:2584/subscribe`. Signing in with the password works (`com.atproto.server.createSession`).
+A running sandbox also answers on local ports, for clients nothing intercepts, such as `curl`: each PDS at its `local` address, a group's host at the group's (on the sandbox's own machine alone), the PLC directory at `http://127.0.0.1:2582` and Jetstream at `ws://127.0.0.1:2584/subscribe`. Signing in with the password works (`com.atproto.server.createSession`).
 
 ### Jetstream
 
@@ -667,7 +667,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /reference-pdses`, `POST /reference-pdses` `{ name? }`, or a list, started at once | The reference PDSes, and a new one with no accounts yet     |
 | `GET /reference-pdses/:name`                                                            | One reference PDS                                           |
 | `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` | The group hosts' groups, and a new one, or several at once  |
-| `GET /groups/:name`                                                                     | One group                                                   |
+| `GET /groups/:name`                                                                     | One group, with its host's `local` address                  |
 | `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`                 | An account asks to join, then its founder lets it in        |
 | `POST /groups/:name/confirm` `{ account }`                                              | The account's side of its membership, as its app writes it  |
 | `GET /jetstream`                                                                        | Which faults are switched on                                |
