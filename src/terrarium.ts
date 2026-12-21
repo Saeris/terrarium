@@ -73,7 +73,7 @@ import {
   SUBSCRIBE,
   type JetstreamConnection
 } from "./jetstream-socket";
-import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { once, undoing } from "./lifetime";
 import { createPlc, type PlcIdentity } from "./plc";
@@ -1133,7 +1133,10 @@ export const createTerrarium = async ({
     if (isJetstream(url)) {
       trace.to = "jetstream";
 
-      return new Response("Jetstream speaks WebSocket.", { status: 426 });
+      return (
+        refusal(jetstream, url) ??
+        new Response("Jetstream speaks WebSocket.", { status: 426 })
+      );
     }
 
     if (APPVIEW_HOSTS.has(url.hostname)) {
