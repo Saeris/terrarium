@@ -235,6 +235,7 @@ export const tunnels =
     const origins = new Map<string, string>();
     const opened: string[] = [];
     const ends = new Map<string | undefined, AsyncDisposable>();
+    const opening = new Map<string, Promise<string>>();
 
     const give = async (host?: string): Promise<string> => {
       const origin = addressOf(port, host ?? "app", naming);
@@ -264,11 +265,22 @@ export const tunnels =
       origin: (host) => origins.get(host),
       async open(host) {
         opened.push(host);
-        await delay(10);
 
-        return give(host);
+        const giving = (async (): Promise<string> => {
+          await delay(10);
+
+          return give(host);
+        })();
+
+        opening.set(host, giving);
+
+        return giving;
       },
       async close(host) {
+        // One still opening is there to close in a moment.
+        await opening.get(host)?.catch(() => undefined);
+        opening.delete(host);
+
         const origin = origins.get(host);
 
         origins.delete(host);

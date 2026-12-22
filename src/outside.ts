@@ -44,11 +44,11 @@ const HOP: ReadonlySet<string> = new Set([
 export interface Faces {
   /** The app's address. */
   readonly app: string;
-  /** The address `host`, another of the sandbox's hosts, has, if it has one yet. */
+  /** The address `host`, another of the sandbox's hosts, has, if it has one yet that a browser can be sent to: never one still being set up. */
   origin(host: string): string | undefined;
-  /** Give `host` an address, such as by opening a tunnel to it, if it can have one. */
+  /** Give `host` an address, such as by opening a tunnel to it, if it can have one: there only once a browser sent to it would arrive, however long that takes, which may be minutes. */
   open(host: string): Promise<string | undefined>;
-  /** Take back the address `host` has, if it has one. */
+  /** Take back the address `host` has, if it has one, or stop giving it one that's still being set up. */
   close(host: string): Promise<void>;
   /** The other host of the sandbox's whose address `authority` is, if it's one of these: for knowing where a URL leads, never for whom a request is, which its `Host` can't be trusted to say. */
   host(authority: string): string | undefined;
@@ -70,6 +70,12 @@ const OWN_NAMES: ReadonlySet<string> = new Set([
   "127.0.0.1",
   "[::1]"
 ]);
+
+/** What there is to say of an address that's still being set up, when whoever asked for it has waited as long as a request should. */
+export const LATER = Symbol("later");
+
+/** How long the page that waits for an address does before it asks again, in seconds. */
+const ASKS_AGAIN = 3;
 
 /** What a location is for: the app, which every set has an address for, or another of the sandbox's hosts, which may have none yet, at `sandbox`, the location's address in the sandbox. */
 type Destination =
@@ -599,8 +605,8 @@ export interface Entering {
   readonly to: "enter";
   /** `url`, at another of the set's addresses the door is sending the viewer to, made to let them in there too: each address is a host of its own, which nothing the browser holds for this one reaches. */
   cross(url: URL): string;
-  /** An address of the set's for `host`, one of the sandbox's that has none, for the viewer to be sent to: the gate's to give, since there are only so many and anyone it lets in can ask. */
-  open(host: string): Promise<string | undefined>;
+  /** An address of the set's for `host`, one of the sandbox's that has none, for the viewer to be sent to: the gate's to give, since there are only so many and anyone it lets in can ask. One that's given can be opened already. It may take minutes to be, which is longer than a request lasts on its way through a tunnel, so after a few seconds the answer is `LATER`: it's still being set up, and asking again asks after the same one. */
+  open(host: string): Promise<string | typeof LATER | undefined>;
   /** Keep hold of what the viewer has open, a WebSocket or a response on its way, to close it once they're let in no longer. */
   hold(open: Open): void;
 }
@@ -800,7 +806,22 @@ const present = (
   );
 };
 
-/** Send the browser on from `GO` to the address `to`, one of the sandbox's addresses, has among `faces`: the app's address there, or the one another of its hosts has, given one if it has none yet and the sandbox has the host, by way of `onward`. Anything but one of the sandbox's hosts is turned down, so the path sends a browser nowhere but the set it's in. */
+/** Keep the browser at `GO` while `host` is given an address, on a page that asks again by itself: with no script, which its policy, like the gate's own pages', wouldn't let run. */
+const wait = (response: ServerResponse, host: string): void => {
+  response
+    .writeHead(503, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "retry-after": String(ASKS_AGAIN)
+    })
+    .end(
+      `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="${String(ASKS_AGAIN)}"><title>Setting up an address</title></head><body><p>An address for ${host} is being set up, which can take a few minutes. This page goes on to it by itself once it's ready.</p><p>If you were signing in and are then told it took too long, go back and start again: the address will be there.</p></body></html>`
+    );
+};
+
+/** Send the browser on from `GO` to the address `to`, one of the sandbox's addresses, has among `faces`: the app's address there, or the one another of its hosts has, given one if it has none yet and the sandbox has the host, by way of `onward`, once a browser sent there would arrive: until then, it's kept on a page that waits. Anything but one of the sandbox's hosts is turned down, so the path sends a browser nowhere but the set it's in. */
 const go = async (
   { control, app }: DoorOptions,
   faces: Faces,
@@ -836,6 +857,12 @@ const go = async (
       response
         .writeHead(404, { "content-type": "text/plain" })
         .end(`${url.hostname} has no address here.`);
+
+      return;
+    }
+
+    if (origin === LATER) {
+      wait(response, url.hostname);
 
       return;
     }
@@ -1113,7 +1140,12 @@ export const entrance = async ({
       try {
         const decided = await decide(request, true);
 
-        if (decided?.decision.to !== "enter" || socket.destroyed) {
+        // Only the app has anything here to take a WebSocket. One for another of the sandbox's hosts, such as a PDS's firehose, would go to the app's dev server, which says nothing to one it doesn't know.
+        if (
+          decided?.decision.to !== "enter" ||
+          host !== undefined ||
+          socket.destroyed
+        ) {
           socket.destroy();
 
           return;
@@ -1122,11 +1154,7 @@ export const entrance = async ({
         const { at, decision, into, port } = decided;
 
         decision.hold(socket);
-
-        if (host === undefined) {
-          present(request, at.faces, port);
-        }
-
+        present(request, at.faces, port);
         markArrived(request);
         into.server.emit("upgrade", request, socket, head);
       } catch {

@@ -449,6 +449,49 @@ const goTo = async (
   return { status, location: headers.location ?? "" };
 };
 
+/** Have each address asked for from here on take until the test says, as a tunnel's may take minutes: what's been asked for, each to be let through or failed, and the share's asking and taking back. Taking one back while it's being set up gives up on it. */
+const slowly = ({ set }: Shared) => {
+  const asked = new Map<string, PromiseWithResolvers<undefined>>();
+  const real = set.open.bind(set);
+  const open = vi.spyOn(set, "open").mockImplementation(async (host) => {
+    const settled = Promise.withResolvers<undefined>();
+
+    asked.set(host, settled);
+    await settled.promise;
+
+    return asked.has(host) ? real(host) : undefined;
+  });
+  const close = vi.spyOn(set, "close").mockImplementation(async (host) => {
+    const settled = asked.get(host);
+
+    asked.delete(host);
+    settled?.resolve(undefined);
+  });
+
+  return { asked, open, close };
+};
+
+/** Ask for `host`'s address by the door's path as `viewer`, and wait as long as a request does for one that isn't there yet. */
+const waitFor = async (
+  { tunnel, app, clock }: Shared,
+  { cookie }: { cookie: string },
+  host: string
+): Promise<Answer> => {
+  const after = vi.spyOn(clock, "after");
+  const asking = ask(tunnel, app, {
+    path: `/@terrarium/go?to=${encodeURIComponent(`https://${host}/x`)}`,
+    headers: { cookie }
+  });
+
+  await vi.waitFor(() => {
+    expect(after).toHaveBeenCalledWith(8000, expect.any(Function));
+  });
+  after.mockRestore();
+  clock.advance(8000);
+
+  return asking;
+};
+
 /** What's the same of every refusal: what a browser is told. */
 const told = ({ status, headers, body }: Answer): object => ({
   status,
@@ -572,6 +615,26 @@ describe("a share", () => {
         )
       ).resolves.toBe("");
       expect(shared.seen).toHaveLength(1);
+    });
+
+    // Only the app's dev server takes WebSockets, and it says nothing to one that isn't its own: a client asking a PDS for its firehose waited for good, on a socket the wrong server held.
+    it("turns away a WebSocket for another of the sandbox's hosts at once, whoever it's from", async () => {
+      await using shared = await sharing();
+      const { host, pathname, search } = new URL(
+        (await goTo(shared, await admitted(shared), "alice.terrarium.test"))
+          .location
+      );
+      const cookie = cookieIn(
+        await ask(shared.tunnel, host, { path: `${pathname}${search}` })
+      );
+
+      await expect(
+        ask(shared.tunnel, host, { headers: { cookie } })
+      ).resolves.toMatchObject({ status: 200, body: "the sandbox" });
+      await expect(
+        socketAt(shared.tunnel, host, { cookie })
+      ).resolves.toBeUndefined();
+      expect(shared.upgraded).toEqual([]);
     });
 
     it("has no entrance without a gate", async () => {
@@ -1400,6 +1463,117 @@ describe("a share", () => {
         `a share has ${String(ADDRESSES_MOST)} addresses at most`
       );
       expect(greedy.state).toBe("closed");
+    });
+
+    // A quick tunnel's name has taken from seconds to a quarter of an hour to exist. A browser sent there sooner shows a blank page, and its resolver remembers there's no such place; a request held that long is given up on by Cloudflare's edge.
+    it("keep a viewer on a page that asks again by itself until the address they were sent for is there, however often that is, as one opening", async () => {
+      await using shared = await sharing({ hosts: [] });
+      const [one, two] = [await admitted(shared), await admitted(shared)];
+
+      await goTo(shared, one, pds(0));
+
+      const { asked, open, close } = slowly(shared);
+
+      // More often than anyone may have an address opened.
+      for (let at = 0; at <= 2 * ADDRESSES_EACH; at += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        const waiting = await waitFor(shared, one, "bob.terrarium.test");
+
+        expect(waiting).toMatchObject({
+          status: 503,
+          headers: { "retry-after": "3", "cache-control": "private, no-store" }
+        });
+        expect(waiting.headers.location).toBeUndefined();
+        expect(waiting.body).toContain(
+          `<meta http-equiv="refresh" content="3">`
+        );
+        expect(waiting.body).toContain("bob.terrarium.test");
+        // Under a policy that would run no script, so it needs none.
+        expect(waiting.headers["content-security-policy"]).toContain(
+          "default-src 'none'"
+        );
+        expect(waiting.body).not.toMatch(/<script|terrarium-pass/u);
+      }
+
+      // Anyone else who asks waits for the same one.
+      await expect(
+        waitFor(shared, two, "bob.terrarium.test")
+      ).resolves.toMatchObject({ status: 503 });
+      expect(open).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      expect(shared.set.origin(pds(0))).toBeDefined();
+      // Said once, however many wait and however often they ask.
+      expect(
+        shared.events.filter(({ type }) =>
+          ["delayed", "unreachable"].includes(type)
+        )
+      ).toMatchObject([
+        { type: "delayed", host: "bob.terrarium.test", viewer: { id: one.id } }
+      ]);
+
+      asked.get("bob.terrarium.test")?.resolve(undefined);
+
+      await vi.waitFor(() => {
+        expect(shared.set.origin("bob.terrarium.test")).toBeDefined();
+      });
+
+      const { status, location } = await goTo(
+        shared,
+        one,
+        "bob.terrarium.test"
+      );
+      const { host, pathname, search } = new URL(location);
+
+      expect(status).toBe(302);
+      expect(host).toBe(shared.at("bob.terrarium.test"));
+      await expect(
+        ask(shared.tunnel, host, { path: `${pathname}${search}` })
+      ).resolves.toMatchObject({ status: 307 });
+    });
+
+    // With nobody's request left waiting on it, only the developer can be told why.
+    it("tell the developer when an address a viewer was kept waiting for never comes, and the viewer when they ask next", async () => {
+      await using shared = await sharing({ hosts: [] });
+      const viewer = await admitted(shared);
+      const { asked, open } = slowly(shared);
+
+      await waitFor(shared, viewer, "bob.terrarium.test");
+      asked
+        .get("bob.terrarium.test")
+        ?.reject(new Error("cloudflared stopped before it was there"));
+
+      await vi.waitFor(() => {
+        expect(shared.events.at(-1)).toMatchObject({
+          type: "unreachable",
+          host: "bob.terrarium.test"
+        });
+      });
+
+      open.mockRejectedValueOnce(new Error("nor now"));
+      await expect(
+        goTo(shared, viewer, "bob.terrarium.test")
+      ).resolves.toMatchObject({ status: 502 });
+    });
+
+    // One that's still being set up may be for minutes yet, and whoever took its place shouldn't wait for it.
+    it("give up an address that's still being set up at once, for the next its viewer asks for", async () => {
+      await using shared = await sharing({ hosts: [] });
+      const viewer = await admitted(shared);
+      const { asked, close } = slowly(shared);
+
+      for (let at = 0; at < ADDRESSES_EACH; at += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await waitFor(shared, viewer, pds(at));
+      }
+
+      await expect(
+        waitFor(shared, viewer, "bob.terrarium.test")
+      ).resolves.toMatchObject({ status: 503 });
+      expect(close).toHaveBeenCalledExactlyOnceWith(pds(0));
+      expect([...asked.keys()]).toEqual([
+        ...[1, 2, 3].map(pds),
+        "bob.terrarium.test"
+      ]);
     });
 
     // Looking in on an address is no more a claim to it than opening one: a viewer who did both could hold them all, and nobody new could sign in.

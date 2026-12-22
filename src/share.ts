@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { once } from "./lifetime";
 import {
   entrance,
+  LATER,
   rewrite,
   type Admission,
   type Arrival,
@@ -59,6 +60,9 @@ const OPENED_EACH = 2 * ADDRESSES_EACH;
 
 /** How often one viewer's trouble getting an address is told of. */
 const TOLD_EVERY = MINUTE;
+
+/** How long a viewer's request waits for an address that's being set up, before they're given a page that waits instead: most are there by then or won't be for a good while, and Cloudflare's edge gives up on a request after about 100 seconds. */
+const PATIENCE = 8 * SECOND;
 
 /** How long a pass is good for: as long as a browser takes to follow a redirect, with room to spare. */
 const PASS_LASTS = MINUTE;
@@ -216,7 +220,7 @@ interface Held {
   timer?: Disposable;
 }
 
-/** What a share tells of itself as it happens: its opening, with the app's address, its closing, one of the sandbox's hosts it couldn't get an address for when a viewer was sent there, and every viewer's every step. */
+/** What a share tells of itself as it happens: its opening, with the app's address, its closing, one of the sandbox's hosts it couldn't get an address for when a viewer was sent there, or whose address is taking long enough that a viewer is kept waiting for it, said once of each address, and every viewer's every step. */
 export type ShareEvent =
   | { readonly type: "opened"; readonly app: string }
   | { readonly type: "closed" }
@@ -224,6 +228,11 @@ export type ShareEvent =
       readonly type: "unreachable";
       readonly host: string;
       readonly error: unknown;
+    }
+  | {
+      readonly type: "delayed";
+      readonly host: string;
+      readonly viewer: Viewer;
     }
   | { readonly type: ViewerState; readonly viewer: Viewer };
 
@@ -308,8 +317,10 @@ interface Invited {
 interface Lent {
   readonly viewer: Held;
   used: number;
-  /** Settled once it's open, or never will be. */
-  opened: Promise<unknown>;
+  /** Settled once it's open, which may take minutes, or never will be. */
+  opened: Promise<string | undefined>;
+  /** Whether it's been told of that a viewer is kept waiting for it. */
+  told: boolean;
 }
 
 const REFUSED: Admission = { to: "refuse" };
@@ -678,7 +689,7 @@ export const share = ({
         clock.now() - (each.keeps.get(host) ?? -Infinity) < IDLE
     );
 
-  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't kept for anyone else where there are too many: one of their own where they've had their share, and otherwise anyone's. */
+  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't kept for anyone else where there are too many: one of their own where they've had their share, and otherwise anyone's. One that's being given already is waited for by whoever else asks, and counts once, for whoever asked first. */
   const give = async (
     viewer: Held,
     host: string
@@ -689,7 +700,9 @@ export const share = ({
       return undefined;
     }
 
-    if (!addresses.has(host)) {
+    const giving = addresses.get(host);
+
+    if (giving === undefined) {
       const theirs = [...addresses].filter(
         ([, lent]) => lent.viewer === viewer
       );
@@ -724,18 +737,16 @@ export const share = ({
       const lent: Lent = {
         viewer,
         used: now,
-        opened: Promise.resolve()
+        opened: Promise.resolve(undefined),
+        told: false
       };
       const open = async (): Promise<string | undefined> => {
         if (spare !== undefined) {
           const [gone, { opened }] = spare;
 
-          // One given up while it was still opening is there to close only once it's open.
+          // At once, so one given up while it was still opening isn't waited for, and then until it's settled: it may have been waiting on another in turn.
+          await faces?.close(gone);
           await opened.catch(() => undefined);
-
-          if (!addresses.has(gone)) {
-            await faces?.close(gone);
-          }
         }
 
         // Given up in turn, meanwhile.
@@ -749,35 +760,58 @@ export const share = ({
 
       lent.opened = waiting;
 
+      let origin: string | undefined;
+
       try {
-        return await waiting;
-      } catch (error) {
-        if (addresses.get(host) === lent) {
+        origin = await waiting;
+
+        return origin;
+      } finally {
+        // Asked for afresh the next time it's needed.
+        if (origin === undefined && addresses.get(host) === lent) {
           addresses.delete(host);
         }
-
-        throw error;
       }
     }
 
     use(viewer, host);
 
-    return faces.open(host);
+    return giving.opened;
   };
 
   const entering = (viewer: Held): Entering => ({
     to: "enter",
     async open(host) {
+      const giving = async (): Promise<string | undefined> => {
+        try {
+          return await give(viewer, host);
+        } catch (error) {
+          // Not each time: anyone let in can ask as often as they like.
+          if (clock.now() - (viewer.told ?? -Infinity) >= TOLD_EVERY) {
+            viewer.told = clock.now();
+            on?.({ type: "unreachable", host, error });
+          }
+
+          throw error;
+        }
+      };
+      const late = Promise.withResolvers<typeof LATER>();
+      const patience = clock.after(PATIENCE, () => {
+        late.resolve(LATER);
+      });
+
       try {
-        return await give(viewer, host);
-      } catch (error) {
-        // Not each time: anyone let in can ask as often as they like.
-        if (clock.now() - (viewer.told ?? -Infinity) >= TOLD_EVERY) {
-          viewer.told = clock.now();
-          on?.({ type: "unreachable", host, error });
+        const origin = await Promise.race([giving(), late.promise]);
+        const lent = addresses.get(host);
+
+        if (origin === LATER && lent?.told === false) {
+          lent.told = true;
+          on?.({ type: "delayed", host, viewer: view(viewer) });
         }
 
-        throw error;
+        return origin;
+      } finally {
+        patience[Symbol.dispose]();
       }
     },
     cross(url) {
