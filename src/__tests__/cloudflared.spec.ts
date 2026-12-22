@@ -191,7 +191,7 @@ describe("cloudflared", () => {
     ).rejects.toThrow(`terrarium: ${found} stopped`);
   });
 
-  // A dev server that crashes takes the share with it: no tunnel may be left reaching where it was. Checked as the process ends, after Terrarium's own goodbye: on Windows, Node's children die with it anyway, so only what's still running then says whether Terrarium stopped them, as it must where nothing else does.
+  // A dev server that crashes takes the share with it: no tunnel may be left reaching where it was. Elsewhere than on Windows, one that wasn't stopped goes on without it. On Windows, Node's children die with it anyway, so there it's asked as the process ends, after Terrarium's own goodbye, what's still running; which can't be asked elsewhere, where one that's stopped is still listed until the process that started it hears so.
   it("stops every tunnel it started when the process ends, even by a crash", async () => {
     const script = [
       `import { readFileSync } from "node:fs";`,
@@ -199,7 +199,7 @@ describe("cloudflared", () => {
       `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => true }).open("http://127.0.0.1:5173", new AbortController().signal);`,
       `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => true }).open("http://127.0.0.1:5173", new AbortController().signal);`,
       `const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };`,
-      `process.on("exit", () => {`,
+      `if (process.platform === "win32") process.on("exit", () => {`,
       `  const pids = readFileSync(${JSON.stringify(log)}, "utf8").trim().split("\\n").map((line) => JSON.parse(line).pid);`,
       `  const until = Date.now() + 5000;`,
       `  while (Date.now() < until && pids.some(alive)) {}`,
@@ -220,7 +220,11 @@ describe("cloudflared", () => {
     const pids = started().map(({ pid }) => pid);
 
     expect(crashed).toContain("the dev server crashed");
-    expect(crashed).toContain("still running as the process ended: 0");
+
+    if (process.platform === "win32") {
+      expect(crashed).toContain("still running as the process ended: 0");
+    }
+
     expect(pids).toHaveLength(2);
     await vi.waitFor(() => {
       expect(pids.filter(alive)).toEqual([]);
