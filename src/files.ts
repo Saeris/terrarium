@@ -17,7 +17,7 @@ const latest = new Map<string, Promise<void>>();
 const HELD = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 /** What went wrong, as the system names it: `ENOENT`. */
-const codeOf = (error: unknown): unknown =>
+export const codeOf = (error: unknown): unknown =>
   error instanceof Error && "code" in error ? error.code : undefined;
 
 /**

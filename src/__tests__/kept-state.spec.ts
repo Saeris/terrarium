@@ -31,7 +31,11 @@ vi.mock(import("../engines/cirrus"), async (original) => {
           const socket = await cirrus.upgrade(url, hear);
 
           if (killed.copy !== "") {
-            await cp(killed.dir, killed.copy, { recursive: true });
+            await cp(killed.dir, killed.copy, {
+              recursive: true,
+              // It names this process, which a sandbox killed wouldn't still be.
+              filter: (path) => !path.endsWith("sandbox.lock")
+            });
             killed.copy = "";
           }
 

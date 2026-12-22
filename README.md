@@ -972,6 +972,8 @@ Add your state directory to `.gitignore`: it holds every account's keys and pass
 
 A sandbox doesn't start from a state directory it can't read whole: a file that's held by another program, belongs to another user, or was cut short is an error naming it, and is left as it is, rather than taken for an empty sandbox and written over. Put back a good copy, such as a CI cache's, or delete the directory to start again. Killed while it was making an account, it leaves that account's data without the account: making it again is refused, saying what to delete first, rather than made over what's there.
 
+And a state directory is one sandbox's at a time: a second on it, such as another test file given the same `dir`, or `terrarium start` in a project whose dev server has a sandbox there, is refused at once with the process that has it, since each would write over what the other keeps. The directory's `sandbox.lock` says whose it is, and goes when the sandbox is disposed or its process ends. One left by a process that was killed doesn't have to be deleted: the next sandbox finds that process isn't running and takes the directory over.
+
 ## 🚧 Not yet
 
 Every service the atmosphere has, what the sandbox runs for each, and where it differs from the network are mapped in [the architecture document](./docs/architecture.md).

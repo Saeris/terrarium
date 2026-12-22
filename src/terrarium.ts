@@ -80,6 +80,7 @@ import {
   type JetstreamConnection
 } from "./jetstream-socket";
 import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { lockDirectory } from "./lock";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { once, undoing } from "./lifetime";
 import { createPlc, type PlcIdentity } from "./plc";
@@ -763,12 +764,24 @@ export const createTerrarium = async ({
   groupHost
 }: TerrariumOptions = {}): Promise<Terrarium> => {
   const stateFile = dir && join(dir, "terrarium.json");
+  /** The state directory, until `dispose` gives it up, or this does because the sandbox couldn't be made. */
+  const directory = new DisposableStack();
+  using unmade = new DisposableStack();
+
+  unmade.use(directory);
 
   if (dir) {
     await mkdir(dir, { recursive: true });
+    directory.use(await lockDirectory(dir));
   }
 
   const events = createEventLog(dir && join(dir, "events.jsonl"));
+
+  // What it has yet to write is written before the directory may be another sandbox's.
+  directory.defer(() => {
+    events.flush();
+  });
+
   /** Record an event in the sandbox's log. */
   const note = (event: NewEvent): TerrariumEvent => events.record(event);
   /** A component that didn't start, said in the event log and in the error, which names it: started beside others, it isn't simply the last to have said it was starting. */
@@ -1110,22 +1123,25 @@ export const createTerrarium = async ({
   };
 
   const save = async (): Promise<void> => {
-    if (!stateFile) {
+    // Once it's disposed, the directory may be another sandbox's.
+    if (!stateFile || lifecycle === "disposed") {
       return;
     }
 
-    await replaceFile(stateFile, () =>
-      JSON.stringify(
-        {
-          ...state,
-          // Left out when there's none, as a Terrarium before them left it out.
-          references:
-            storedReferences.size > 0
-              ? Object.fromEntries(storedReferences)
-              : undefined
-        },
-        null,
-        2
+    await track(
+      replaceFile(stateFile, () =>
+        JSON.stringify(
+          {
+            ...state,
+            // Left out when there's none, as a Terrarium before them left it out.
+            references:
+              storedReferences.size > 0
+                ? Object.fromEntries(storedReferences)
+                : undefined
+          },
+          null,
+          2
+        )
       )
     );
   };
@@ -2073,6 +2089,8 @@ export const createTerrarium = async ({
       })
     );
     engines.clear();
+    // Saves of what was made as it was disposed.
+    await Promise.allSettled(underway);
     // Closing a listener never fails.
     await Promise.all(
       [...references.values()].map(async (starting) =>
@@ -2085,7 +2103,7 @@ export const createTerrarium = async ({
       from: "terrarium",
       data: { state: "stopped" }
     });
-    events.flush();
+    directory.dispose();
 
     if (failures.length > 0) {
       throw new AggregateError(
@@ -2705,6 +2723,7 @@ export const createTerrarium = async ({
 
     // Started: disposing of it is the caller's now.
     startup.move();
+    unmade.move();
   }
 
   lifecycle = "ready";
