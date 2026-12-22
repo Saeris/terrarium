@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
+// Not the globals, which a test's fake timers take the place of in this process.
+import { setTimeout } from "node:timers";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   defs,

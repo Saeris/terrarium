@@ -1,3 +1,5 @@
+// Not the globals, which a test's fake timers take the place of in this process.
+import { clearTimeout, setTimeout } from "node:timers";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Miniflare } from "miniflare";
 

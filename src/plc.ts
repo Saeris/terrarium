@@ -396,17 +396,18 @@ export const createPlc = async ({
 
     const { ops, nullified } = result;
 
-    // `ops` is the whole canonical history; what it displaced stays in the audit log, marked nullified, as on plc.directory.
-    logs.set(
-      did,
-      [
-        ...ops,
-        ...(before ?? []).filter((entry) => entry.nullified),
-        ...nullified.map((entry) => ({ ...entry, nullified: true }))
-      ].toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
-    );
-    // The one just taken, last in its history.
-    accepted.push(...ops.slice(-1));
+    // The one just taken, last in the canonical history.
+    const taken = ops.slice(-1);
+    const displaced = new Set(nullified.map(({ cid }) => cid));
+
+    // In the order they were taken, whatever the clock said, since a test may set it back and the last is what the identity is now. What this one displaced stays in the audit log, marked nullified, as on plc.directory.
+    logs.set(did, [
+      ...(before ?? []).map((entry) =>
+        displaced.has(entry.cid) ? { ...entry, nullified: true } : entry
+      ),
+      ...taken
+    ]);
+    accepted.push(...taken);
     await save();
     record?.({ kind: "plc", to: "plc", data: { did, op: operation.type } });
 

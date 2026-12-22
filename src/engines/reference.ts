@@ -5,6 +5,8 @@ import { request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+// Not the globals, which a test's fake timers take the place of in this process.
+import { clearTimeout, setTimeout } from "node:timers";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";

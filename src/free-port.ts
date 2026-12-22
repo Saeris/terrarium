@@ -1,4 +1,6 @@
 import { createServer } from "node:net";
+// Not the globals, which a test's fake timers take the place of in this process.
+import { setTimeout } from "node:timers";
 import { START_MS } from "./engines/ready";
 
 /** A port nothing is listening on right now, as the system gives one. */

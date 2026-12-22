@@ -3,6 +3,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
+// Not the globals, which a test's fake timers take the place of in this process.
+import { clearTimeout, setTimeout } from "node:timers";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";

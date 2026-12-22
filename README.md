@@ -94,6 +94,8 @@ afterAll(async () => {
 
 Disposing again, or after `await using` has, waits on the first: it's done once. Once disposed, a sandbox refuses whatever it's asked to do, `createAccount`, `fetch`, `connect`, `seed` and the rest, with an error saying it has been disposed, and starts nothing. What only looks something up, `owns`, `internal`, `accounts`, `account`, `groups` and `group`, still answers, as interceptors ask it of every request, so a request to its addresses after it's gone gets that error rather than going to the network; and `events` stays readable. Everything else Terrarium hands out that has a lifetime can be let go the same way: `startServer`'s server, a Jetstream subscription, what `mount` and `route` return, a Wrangler app, a Cirrus engine, and an interception.
 
+A test that fakes the clock, with `vi.useFakeTimers()`, can go on using the sandbox: its identities, its PDSes and its Jetstream don't wait on the test's timers. Put the real ones back (`vi.useRealTimers()`) before disposing of it, since Miniflare waits on them to stop.
+
 ### In CI
 
 Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck.
