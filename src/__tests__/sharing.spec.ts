@@ -331,6 +331,11 @@ describe("sharing a dev server", () => {
 
     return { server, first: first ?? started()[0]!, status };
   };
+  /** How many requests the sandbox has routed. */
+  const requests = async (): Promise<number> =>
+    (await sandbox.terrarium.events.list({ kinds: ["request"], limit: 1000 }))
+      .length;
+
   it("opens a share from the option and the terminal, and never prints a secret but the invitation", async () => {
     process.env["TUNNEL_HTTP_HOST_HEADER"] = "localhost:5173";
 
@@ -532,9 +537,6 @@ describe("sharing a dev server", () => {
     });
     const link = await invited();
     const [tunnel] = started();
-    const requests = async (): Promise<number> =>
-      (await sandbox.terrarium.events.list({ kinds: ["request"], limit: 1000 }))
-        .length;
     const before = await requests();
 
     for (const host of [
