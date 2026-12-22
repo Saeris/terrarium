@@ -6,8 +6,13 @@ export default defineConfig({
   lint: mergeLint(lint, {
     overrides: [
       {
-        // The CLI and the reference PDS's process speak on stdout and stderr: what they print is what they're for.
-        files: ["src/cli.ts", "src/run.ts", "src/reference-child.ts"],
+        // The CLI and the processes Terrarium starts speak on stdout and stderr: what they print is what they're for.
+        files: [
+          "src/cli.ts",
+          "src/run.ts",
+          "src/reference-child.ts",
+          "src/dev-server-child.ts"
+        ],
         rules: { "no-console": "off" }
       }
     ]
@@ -32,12 +37,16 @@ export default defineConfig({
       "src/register.ts",
       "src/vite.ts",
       "src/vitest.ts",
+      "src/vitest-setup.ts",
+      "src/intercept.ts",
       "src/oauth.ts",
       "src/atcute.ts",
       // Loaded by a Worker, in workerd: nothing of Node's.
       "src/worker.ts",
       // Not imported: started as a process of its own by the reference PDS engine.
-      "src/reference-child.ts"
+      "src/reference-child.ts",
+      // Nor this: started as a process of its own by the Vitest global setup.
+      "src/dev-server-child.ts"
     ],
     clean: true,
     format: [`esm`],

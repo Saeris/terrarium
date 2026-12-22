@@ -66,18 +66,9 @@ const open = async (
   root: string
 ): Promise<Sandbox> => {
   // Loaded only now: a build reads this plugin too, and needs none of it.
-  const [
-    { DEFAULT_CONTROL_PORT, isRunning, startServer },
-    { DEFAULT_HOST },
-    { intercept }
-  ] = await Promise.all([
-    import("./server"),
-    import("./terrarium"),
-    import("./intercept")
-  ]);
-  const url =
-    process.env["TERRARIUM_URL"] ??
-    `http://${options.host ?? DEFAULT_HOST}:${String(options.port ?? DEFAULT_CONTROL_PORT)}`;
+  const [{ controlUrl, isRunning, startServer }, { intercept }] =
+    await Promise.all([import("./server"), import("./intercept")]);
+  const url = controlUrl(options);
   const started = (await isRunning(url))
     ? undefined
     : await startServer({ ...options, dir: resolve(root, dir) });
@@ -103,7 +94,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
     name: PLUGIN_NAME,
     apply: (_, { command }) =>
       command === "serve" && process.env["VITEST"] === undefined,
-    api: { options },
+    api: { options, entered: async () => entering },
     // Requests reach the dev server addressed to the app's host, which Vite refuses unless it's allowed.
     config: () =>
       options.app === undefined

@@ -373,6 +373,12 @@ const app = command(
     ),
     component,
     toggle(name("failed"), description("Only what went wrong")),
+    toggle(
+      name("expected"),
+      description(
+        "Only requests refused as the protocol expects, which --failed leaves out: a DPoP nonce asked for, an expired token, a record or handle that isn't there"
+      )
+    ),
     option(
       name("limit"),
       description("At most this many, the latest (default 50)"),

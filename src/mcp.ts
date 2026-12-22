@@ -84,6 +84,7 @@ const groupSchema = v.object({
   did: v.string(),
   handle: v.string(),
   endpoint: v.string(),
+  local: v.exactOptional(v.string()),
   founder: v.string()
 });
 
@@ -124,7 +125,14 @@ const accountLine = (
   ].join(" ");
 
 const groupLine = (group: v.InferOutput<typeof groupSchema>): string =>
-  `${group.name} ${group.handle} ${group.did} ${group.endpoint} founder=${group.founder}`;
+  [
+    group.name,
+    group.handle,
+    group.did,
+    group.endpoint,
+    ...(group.local === undefined ? [] : [`local=${group.local}`]),
+    `founder=${group.founder}`
+  ].join(" ");
 
 /** Only reads the sandbox: a client can allow it without asking. */
 const READS: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
@@ -185,7 +193,7 @@ const createMcpServer = (url: string): McpServer => {
     "events_summary",
     {
       description:
-        'Start here when something in the sandbox failed. Sums up the event log in a few lines: how many events of each kind, how many requests failed, went to the real network or were refused, the marks, and the last 20 failures, one line each as `#seq time ! kind from→to what` (a failed request\'s line has its status, error and how it was authenticated); then the requests in flight for over 2 s now, oldest first, each waiting for an answer or answered but not yet delivered to the browser, which is where a hang shows. Typical first call: { "since": "<the mark you dropped>" }, or {} for the whole log. Then call event with a failure\'s seq to see it in full.',
+        "Start here when something in the sandbox failed. Sums up the event log in a few lines: how many events of each kind, how many requests failed, went to the real network or were refused, how many were refused as the protocol expects (a DPoP nonce asked for, an expired token, a record or handle that isn't there: not failures, but many of one, or one you didn't expect, can be the cause), the marks, and the last 20 failures, one line each as `#seq time ! kind from→to what` (a failed request's line has its status, error and how it was authenticated); then the requests in flight for over 2 s now, oldest first, each waiting for an answer or answered but not yet delivered to the browser, which is where a hang shows. Typical first call: { \"since\": \"<the mark you dropped>\" }, or {} for the whole log. Then call event with a failure's seq to see it in full.",
       inputSchema: input<Bounds>({
         since: bound("after"),
         until: bound("before"),
@@ -207,6 +215,7 @@ const createMcpServer = (url: string): McpServer => {
         Bounds & {
           readonly kind?: readonly string[];
           readonly failed?: boolean;
+          readonly expected?: boolean;
           readonly limit?: number;
         }
       >({
@@ -222,7 +231,12 @@ const createMcpServer = (url: string): McpServer => {
         failed: {
           type: "boolean",
           description:
-            "Only what went wrong: requests answered 400 or more or never answered, refused PLC operations, processes that exited on their own."
+            "Only what went wrong: requests answered 400 or more, but for those refused as the protocol expects, or never answered; refused PLC operations; processes that exited on their own."
+        },
+        expected: {
+          type: "boolean",
+          description:
+            "Only requests refused as the protocol expects, which failed leaves out and their lines mark with ~: use_dpop_nonce, ExpiredToken, RecordNotFound, HandleNotFound, CursorTooOld, UpgradeRequired."
         },
         limit: {
           type: "integer",
@@ -309,7 +323,7 @@ const createMcpServer = (url: string): McpServer => {
     "groups",
     {
       description:
-        "The groups on the sandbox's group hosts (Atmosphere Groups), a line each: name (what the other tools take), handle, DID, host, and the account that founded it.",
+        "The groups on the sandbox's group hosts (Atmosphere Groups), a line each: name (what the other tools take), handle, DID, host, its local port, and the account that founded it.",
       annotations: READS
     },
     async () => {

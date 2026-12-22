@@ -19,14 +19,17 @@ const jwt = [
   .concat(secret)
   .join(".");
 
-/** Ask for a DID the directory doesn't have: a refusal the test itself never looks at. */
-const resolve = async (did: string): Promise<void> => {
-  const request = new Request(`https://plc.directory/${did}`, {
+const ask = async (url: string): Promise<void> => {
+  const request = new Request(url, {
     headers: { authorization: `Bearer ${jwt}`, cookie: `session=${secret}` }
   });
 
   await (terrarium ? terrarium.fetch(request) : fetch(request));
 };
+
+/** Ask for a DID the directory doesn't have: a refusal the test itself never looks at. */
+const resolve = async (did: string): Promise<void> =>
+  ask(`https://plc.directory/${did}`);
 
 /** A line on the reference PDS's stderr, as this process's sandbox records it. */
 const print = (line: string): void => {
@@ -69,6 +72,9 @@ describe("the fixture", () => {
 
   it("fails after a refusal", async () => {
     await resolve("did:plc:failsaaaaaaaaaaaaaaaaaaa");
+    await ask(
+      "https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle?handle=nobody.test"
+    );
     expect("signed in").toBe("signed out");
   });
 

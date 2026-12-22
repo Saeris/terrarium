@@ -60,6 +60,8 @@ export interface GroupHostEngine {
   upgrade(url: string): Promise<WebSocket | WorkerWebSocket>;
   /** Its console, when it has one: a request to `https://groups.internal`, or wherever its name puts it. */
   readonly console?: (request: Request) => Promise<Response>;
+  /** Where the host itself listens, on this machine. */
+  readonly origin: string;
   /** Where the host and its console really listen: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtimes: readonly string[];
   /** Stop the host and its console. Disposing again waits on the first. */
@@ -609,6 +611,7 @@ export const startGroupHost = async (
   ];
 
   return {
+    origin: host.origin,
     runtimes,
     ...(console && { console }),
     async fetch(request) {

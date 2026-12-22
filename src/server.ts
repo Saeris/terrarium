@@ -3,7 +3,7 @@ import type { WebSocket } from "ws";
 import { createApps, type Apps } from "./apps";
 import { control } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
-import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { once } from "./lifetime";
 import type { Proxy } from "./proxy";
 import {
@@ -53,6 +53,13 @@ export interface Server extends AsyncDisposable {
   /** Close every port and dispose of the sandbox, as the end of an `await using` scope does. Closing again waits on the first. Not something to wait for on Ctrl+C while a Cirrus account is running: Miniflare ends the process itself on SIGINT, SIGTERM and SIGHUP, as `Terrarium.dispose` says. */
   close(): Promise<void>;
 }
+
+/** Where the control API of the sandbox a Vite config describes is: `TERRARIUM_URL`, or the `host` and `port` it would start on. */
+export const controlUrl = ({
+  host = DEFAULT_HOST,
+  port = DEFAULT_CONTROL_PORT
+}: Pick<ServerOptions, "host" | "port">): string =>
+  process.env["TERRARIUM_URL"] ?? `http://${host}:${String(port)}`;
 
 /** Whether a sandbox's control API answers at `url`. */
 export const isRunning = async (url: string): Promise<boolean> => {
@@ -145,7 +152,12 @@ export const startServer = async ({
   const jetstream = starting.use(
     await serve(
       async (request) => terrarium.fetch(request, { from: "local" }),
-      { host, port: ports.jetstream, upgrade: subscribe }
+      {
+        host,
+        port: ports.jetstream,
+        upgrade: subscribe,
+        refuses: (url) => refusal(terrarium.jetstream, url) !== undefined
+      }
     )
   );
   // All started: the server owns them now, and closes them, its listeners first and the sandbox last.

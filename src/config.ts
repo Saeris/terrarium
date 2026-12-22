@@ -66,9 +66,13 @@ export interface TerrariumConfig extends ServerOptions {
   readonly app?: string;
 }
 
-export type TerrariumPlugin = Plugin<{ readonly options: TerrariumConfig }>;
+export type TerrariumPlugin = Plugin<{
+  readonly options: TerrariumConfig;
+  /** Once a dev server that's listening has gone inside the sandbox at `app`, or has failed to, which it says in its log. */
+  readonly entered: () => Promise<void>;
+}>;
 
-const accountSchema = v.object({
+export const accountSchema = v.object({
   name: v.string(),
   did: v.string(),
   handle: v.string(),
@@ -84,6 +88,7 @@ const groupSchema = v.object({
   did: v.string(),
   handle: v.string(),
   endpoint: v.string(),
+  local: v.exactOptional(v.string()),
   founder: v.string()
 });
 
