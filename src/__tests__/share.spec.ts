@@ -435,6 +435,20 @@ const admitted = async (
   return { id, cookie };
 };
 
+/** Send `viewer` to `host` by the door's path, and what they're told. */
+const goTo = async (
+  { tunnel, app }: Shared,
+  { cookie }: { cookie: string },
+  host: string
+): Promise<{ status: number; location: string }> => {
+  const { status, headers } = await ask(tunnel, app, {
+    path: `/@terrarium/go?to=${encodeURIComponent(`https://${host}/`)}`,
+    headers: { cookie }
+  });
+
+  return { status, location: headers.location ?? "" };
+};
+
 /** What's the same of every refusal: what a browser is told. */
 const told = ({ status, headers, body }: Answer): object => ({
   status,
@@ -1388,6 +1402,90 @@ describe("a share", () => {
       expect(greedy.state).toBe("closed");
     });
 
+    // Looking in on an address is no more a claim to it than opening one: a viewer who did both could hold them all, and nobody new could sign in.
+    it("keep no more of a share's addresses for a viewer than they may have opened, whoever opened them", async () => {
+      await using shared = await sharing({ hosts: [] });
+      const [one, two, greedy] = [
+        await admitted(shared),
+        await admitted(shared),
+        await admitted(shared)
+      ];
+      const visits = [
+        ...[0, 1, 2].map((at) => [one, pds(at)] as const),
+        ...[3, 4].map((at) => [two, pds(at)] as const),
+        ...[5, 6, 7, 8, 0, 1, 2, 3, 4].map((at) => [greedy, pds(at)] as const)
+      ];
+
+      for (const [viewer, host] of visits) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        const { location } = await goTo(shared, viewer, host);
+        const { host: at, pathname, search } = new URL(location);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        const entered = await ask(shared.tunnel, at, {
+          path: `${pathname}${search}`
+        });
+
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await ask(shared.tunnel, at, {
+          headers: { cookie: cookieIn(entered) }
+        });
+      }
+
+      expect(shared.board.size).toBe(ADDRESSES_MOST);
+
+      const newcomer = await admitted(shared);
+
+      await expect(
+        goTo(shared, newcomer, "alice.terrarium.test")
+      ).resolves.toMatchObject({ status: 302 });
+      // Of the greedy one's own, not of anyone's who is still using theirs.
+      for (const at of [0, 1, 2, 3, 4]) {
+        expect(shared.set.origin(pds(at))).toBeDefined();
+      }
+
+      // Whoever is let in no longer keeps nothing.
+      shared.share.revoke(one.id);
+      shared.share.revoke(greedy.id);
+
+      for (const at of [9, 10, 11]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await expect(goTo(shared, newcomer, pds(at))).resolves.toMatchObject({
+          status: 302
+        });
+      }
+    });
+
+    // A redirect takes a moment to follow, and longer where someone reads the page it's on.
+    it("keep an address for a viewer from when they're sent to it", async () => {
+      await using shared = await sharing({ hosts: [], app: signingIn });
+      const sent = await admitted(shared);
+
+      await goTo(shared, sent, "alice.terrarium.test");
+      shared.clock.advance(5 * MINUTE);
+
+      const others = [await admitted(shared), await admitted(shared)];
+
+      for (let at = 0; at < 2 * ADDRESSES_EACH; at += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await goTo(shared, others[at % 2]!, pds(at));
+      }
+
+      const { headers } = await ask(shared.tunnel, shared.app, {
+        path: "/sign-in",
+        headers: { cookie: sent.cookie }
+      });
+
+      await expect(
+        goTo(shared, await admitted(shared), "bob.terrarium.test")
+      ).resolves.toMatchObject({ status: 502 });
+
+      const { host, pathname, search } = new URL(headers.location ?? "");
+
+      await expect(
+        ask(shared.tunnel, host, { path: `${pathname}${search}` })
+      ).resolves.toMatchObject({ status: 307 });
+    });
+
     // Every address is a tunnel, and a viewer's link can ask for one by naming a host: one of them mustn't be able to leave the rest without an address to sign in at.
     it("give a share's addresses only to hosts the sandbox has servers at, and no viewer more than their share of them", async () => {
       await using shared = await sharing({ hosts: [] });
@@ -1427,7 +1525,13 @@ describe("a share", () => {
         Array.from({ length: 12 }, async (_, at) => go(greedy, pds(at)))
       );
 
-      expect(all.filter(([status]) => status >= 500)).toEqual([]);
+      // Going round and round them opens so many in a while, and is told of once.
+      expect(all.filter(([status]) => status === 502)).toHaveLength(
+        12 - 2 * ADDRESSES_EACH
+      );
+      expect(
+        shared.events.filter(({ type }) => type === "unreachable")
+      ).toHaveLength(1);
       // Theirs, and the app's.
       expect(shared.board.size).toBe(ADDRESSES_EACH + 1);
 
@@ -1451,10 +1555,6 @@ describe("a share", () => {
       // Full, and every one in use: nobody loses theirs to someone else's wish.
       const [last] = others;
 
-      await expect(go(greedy, "alice.terrarium.test")).resolves.toEqual([
-        302,
-        expect.any(String)
-      ]);
       await expect(
         go(await admitted(shared), "bob.terrarium.test")
       ).resolves.toEqual([502, expect.any(String)]);

@@ -51,8 +51,14 @@ export const ADDRESSES_MOST = 10;
 /** The most of them opened for one viewer: a sign-in goes to an account's PDS, or a group's host and its console, and one more is to spare. So it takes several viewers to fill them all, and one who goes on asking gives up their own. */
 export const ADDRESSES_EACH = 4;
 
-/** How long since anyone else used an address before it's given up for one that's wanted: longer than anyone stays on a sign-in page without a request. */
+/** How long an address is kept for whoever used it last: longer than anyone stays on a sign-in page without a request. */
 const IDLE = 5 * MINUTE;
+
+/** The most addresses opened for one viewer in that time, however many they've given up since: each is a process, and one who went round and round the sandbox's hosts would start one with every request. */
+const OPENED_EACH = 2 * ADDRESSES_EACH;
+
+/** How often one viewer's trouble getting an address is told of. */
+const TOLD_EVERY = MINUTE;
 
 /** How long a pass is good for: as long as a browser takes to follow a redirect, with room to spare. */
 const PASS_LASTS = MINUTE;
@@ -200,6 +206,12 @@ interface Held {
   expires: number;
   /** What they have open, WebSockets and responses on their way, closed when they're let in no longer. */
   readonly open: Set<Open>;
+  /** The hosts whose addresses are kept for them, each with when they last used it, the latest last: as many as they may have opened, whether they opened these or someone else did, so nobody holds more than their share by looking in on the rest. */
+  readonly keeps: Map<string, number>;
+  /** When each address opened for them lately was. */
+  opened: number[];
+  /** When their trouble getting an address was last told of. */
+  told?: number;
   /** Their expiry, once it's set. */
   timer?: Disposable;
 }
@@ -292,10 +304,10 @@ interface Invited {
   readonly invitation: Invitation;
 }
 
-/** An address one of the sandbox's other hosts has: whom it was opened for, and when each viewer last used it. */
+/** An address one of the sandbox's other hosts has: whom it was opened for, and when anyone last used it. */
 interface Lent {
   readonly viewer: Held;
-  readonly used: Map<Held, number>;
+  used: number;
   /** Settled once it's open, or never will be. */
   opened: Promise<unknown>;
 }
@@ -587,10 +599,6 @@ export const share = ({
         }
       }
 
-      for (const { used } of addresses.values()) {
-        used.delete(viewer);
-      }
-
       for (const pass of passes) {
         if (pass.viewer === viewer) {
           passes.delete(pass);
@@ -643,7 +651,34 @@ export const share = ({
     return key?.address === address ? key : undefined;
   };
 
-  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't in use where there are too many: one of their own where they've had their share, and otherwise anyone's. */
+  /** Note that `viewer` uses the address `host` has, or is on their way to it. */
+  const use = (viewer: Held, host: string): void => {
+    const lent = addresses.get(host);
+
+    if (lent === undefined) {
+      return;
+    }
+
+    lent.used = clock.now();
+    viewer.keeps.delete(host);
+    viewer.keeps.set(host, lent.used);
+
+    for (const [oldest] of viewer.keeps) {
+      if (viewer.keeps.size > ADDRESSES_EACH) {
+        viewer.keeps.delete(oldest);
+      }
+    }
+  };
+
+  /** Whether the address `host` has is kept for anyone but `viewer`. Whoever is let in no longer keeps nothing. */
+  const isKept = (host: string, viewer: Held): boolean =>
+    [...viewers.values()].some(
+      (each) =>
+        each !== viewer &&
+        clock.now() - (each.keeps.get(host) ?? -Infinity) < IDLE
+    );
+
+  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't kept for anyone else where there are too many: one of their own where they've had their share, and otherwise anyone's. */
   const give = async (
     viewer: Held,
     host: string
@@ -660,18 +695,20 @@ export const share = ({
       );
       const crowded = addresses.size >= ADDRESSES_MOST - 1;
 
+      viewer.opened = viewer.opened.filter((at) => now - at < IDLE);
+
+      if (viewer.opened.length >= OPENED_EACH) {
+        throw new Error(
+          `terrarium: viewer ${viewer.id} has had ${String(OPENED_EACH)} addresses opened in ${String(IDLE / MINUTE)} minutes, which is as many as anyone may.`
+        );
+      }
+
       let spare: [string, Lent] | undefined;
 
       if (theirs.length >= ADDRESSES_EACH || crowded) {
         [spare] = (theirs.length >= ADDRESSES_EACH ? theirs : [...addresses])
-          .filter(([, { used }]) =>
-            [...used].every(([by, at]) => by === viewer || now - at >= IDLE)
-          )
-          .toSorted(
-            ([, one], [, other]) =>
-              Math.max(0, ...one.used.values()) -
-              Math.max(0, ...other.used.values())
-          );
+          .filter(([each]) => !isKept(each, viewer))
+          .toSorted(([, one], [, other]) => one.used - other.used);
 
         if (spare === undefined) {
           throw new Error(
@@ -680,12 +717,13 @@ export const share = ({
         }
 
         addresses.delete(spare[0]);
+        viewer.keeps.delete(spare[0]);
       }
 
       // Counted from here on, before anything is waited for.
       const lent: Lent = {
         viewer,
-        used: new Map([[viewer, now]]),
+        used: now,
         opened: Promise.resolve()
       };
       const open = async (): Promise<string | undefined> => {
@@ -703,7 +741,9 @@ export const share = ({
         // Given up in turn, meanwhile.
         return addresses.get(host) === lent ? faces?.open(host) : undefined;
       };
+      viewer.opened.push(now);
       addresses.set(host, lent);
+      use(viewer, host);
 
       const waiting = open();
 
@@ -720,7 +760,7 @@ export const share = ({
       }
     }
 
-    addresses.get(host)?.used.set(viewer, now);
+    use(viewer, host);
 
     return faces.open(host);
   };
@@ -731,7 +771,12 @@ export const share = ({
       try {
         return await give(viewer, host);
       } catch (error) {
-        on?.({ type: "unreachable", host, error });
+        // Not each time: anyone let in can ask as often as they like.
+        if (clock.now() - (viewer.told ?? -Infinity) >= TOLD_EVERY) {
+          viewer.told = clock.now();
+          on?.({ type: "unreachable", host, error });
+        }
+
         throw error;
       }
     },
@@ -752,6 +797,14 @@ export const share = ({
         address: carried.host,
         expires: now + PASS_LASTS
       });
+
+      // On their way there, so it's kept for them from here, not only once they arrive.
+      const host = faces?.host(carried.host);
+
+      if (host !== undefined) {
+        use(viewer, host);
+      }
+
       carried.search = `${carried.search === "" ? "?" : `${carried.search}&`}${PASS}=${token}`;
 
       return carried.href;
@@ -821,7 +874,9 @@ export const share = ({
       invited,
       since: clock.now(),
       expires: 0,
-      open: new Set()
+      open: new Set(),
+      keeps: new Map(),
+      opened: []
     };
 
     lasting(viewer, approval ? KNOCK_LASTS : sessionExpiresIn);
@@ -976,7 +1031,7 @@ export const share = ({
       strip(request);
 
       if (host !== undefined) {
-        addresses.get(host)?.used.set(key.viewer, clock.now());
+        use(key.viewer, host);
       }
 
       return entering(key.viewer);

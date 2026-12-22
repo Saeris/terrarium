@@ -3,7 +3,6 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { Readable, type Duplex } from "node:stream";
 import * as v from "valibot";
-import { actsHere, isOwnPage } from "./acts-here";
 import { replaceFile } from "./files";
 import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
@@ -71,17 +70,6 @@ export const forwardTo =
   (origin: string) =>
   async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-
-    // Here, so it holds for every app, whether or not its dev server knows of Terrarium.
-    if (
-      actsHere(`${url.pathname}${url.search}`) &&
-      !isOwnPage(request.headers.get("sec-fetch-site"))
-    ) {
-      return new Response(
-        `${url.pathname} acts on the machine ${url.host} runs on: only its own page may ask for it.`,
-        { status: 403 }
-      );
-    }
 
     const headers: Record<string, string> = {};
 

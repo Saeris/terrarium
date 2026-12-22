@@ -925,6 +925,17 @@ const unshared = (response: ServerResponse): void => {
 const isPath = (target: string | undefined): target is string =>
   target !== undefined && /^\/(?![/\\])/u.test(target);
 
+/** Whether a target is an XRPC method's, however it's written. It's the one kind of request a server passes on to another as it was made, which its headers go with: what a browser says there of where it came from would be taken for the next server's own page asking. Nothing answers to those headers there. The pages a PDS signs people in with do, and its script's requests, all of them elsewhere, so those keep theirs. */
+const isXrpc = (target: string): boolean => {
+  const { pathname } = new URL(target, "http://localhost");
+
+  try {
+    return /^\/xrpc(?:\/|$)/iu.test(decodeURIComponent(pathname));
+  } catch {
+    return true;
+  }
+};
+
 /** The dev server an entrance leads into, once whoever arrived is let in. */
 export interface Inside extends DoorOptions {
   readonly server: EventEmitter;
@@ -1033,8 +1044,14 @@ export const entrance = async ({
 
     if (host !== undefined) {
       // Asked for at its address here, whatever the `Host` it came with.
+      const xrpc = isXrpc(request.url ?? "/");
+
       rewrite(request, (name, value) =>
-        isForwarding(name) ? undefined : name === "host" ? address : value
+        isForwarding(name) || (xrpc && name.startsWith("sec-fetch-"))
+          ? undefined
+          : name === "host"
+            ? address
+            : value
       );
       await face(into.control, host, request, response, translate, STEER_BY_GO);
 

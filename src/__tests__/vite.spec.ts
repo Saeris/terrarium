@@ -575,6 +575,56 @@ describe("the Vite plugin", () => {
             });
           }
 
+          // Nor by a service it proxies to, which redirects there: Cirrus passes on the headers it was given, and follows.
+          const proxied: string[] = [];
+
+          {
+            // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+            using _view = running.terrarium.mount(
+              "view.internal",
+              async (request) => {
+                const { pathname } = new URL(request.url);
+
+                proxied.push(pathname);
+
+                return pathname === "/.well-known/did.json"
+                  ? Response.json({
+                      "@context": ["https://www.w3.org/ns/did/v1"],
+                      id: "did:web:view.internal",
+                      service: [
+                        {
+                          id: "#view",
+                          type: "AppView",
+                          serviceEndpoint: "https://view.internal"
+                        }
+                      ]
+                    })
+                  : new Response(null, {
+                      status: 302,
+                      headers: {
+                        location:
+                          "https://web.internal/__open-in-editor?file=main.js"
+                      }
+                    });
+              }
+            );
+
+            await running.terrarium.fetch(
+              `${account.endpoint}/xrpc/com.example.x`,
+              {
+                headers: {
+                  "atproto-proxy": "did:web:view.internal#view",
+                  "sec-fetch-site": "same-origin"
+                }
+              }
+            );
+          }
+
+          // The reference PDS proxies only for someone signed in.
+          if (engine === "cirrus") {
+            expect(proxied).toContain("/xrpc/com.example.x");
+          }
+
           // It does ask, so the second would have come too.
           expect(asked).toContain("/client.json");
           expect(asked.filter((url) => url.includes("editor"))).toEqual([]);
