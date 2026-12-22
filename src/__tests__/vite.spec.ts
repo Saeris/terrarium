@@ -858,7 +858,7 @@ describe("the Vite plugin", () => {
       }
     }, 60_000);
 
-    // The whole of what a teammate does with a shared link, in a real browser: nothing until they're invited and the developer admits them, then the app, a sign-in at the account's own address (each a host of its own, which a cookie doesn't span, so the gate hands them a pass each way), hot reloading, and nothing again once they're let go.
+    // The whole of what a teammate does with a shared link, in a real browser: nothing until they're invited and the developer admits them, then the app, a sign-in at the account's own address, which a tunnel may take minutes to set up, so a page waits for it and goes on by itself (each a host of its own, which a cookie doesn't span, so the gate hands them a pass each way), hot reloading, and nothing again once they're let go.
     it.each<EngineName>(["cirrus", "reference"])(
       "lets a viewer in by invitation and the host's approval, through a sign-in at another of the share's addresses and hot reloading, on %s",
       async (engine) => {
@@ -918,9 +918,37 @@ describe("the Vite plugin", () => {
           app: addressOf(tunnel.port, "app", { secure: true })
         };
         const knocked: Viewer[] = [];
+        /** Settled once the account's own address is set up. */
+        const there = Promise.withResolvers<undefined>();
         await using shared = share({
           inside: () => inside,
-          faces: tunnels(tunnel.port, board, [], { secure: true }),
+          faces: async (opening) => {
+            const found = await tunnels(tunnel.port, board, [], {
+              secure: true
+            })(opening);
+
+            return {
+              ...found,
+              open: async (host) => {
+                await there.promise;
+
+                return found.open(host);
+              }
+            };
+          },
+          // As time goes, but for the seconds a request waits for an address.
+          clock: {
+            now: () => Date.now(),
+            after: (ms, then) => {
+              const timer = setTimeout(then, ms < 10_000 ? 10 : ms);
+
+              return {
+                [Symbol.dispose]: () => {
+                  clearTimeout(timer);
+                }
+              };
+            }
+          },
           on: (event) => {
             if (event.type === "knocking") {
               knocked.push(event.viewer);
@@ -1002,6 +1030,10 @@ describe("the Vite plugin", () => {
           await page.waitForURL(`${set.app}/`, { timeout: 10_000 });
 
           await page.getByRole("button", { name: "Sign in" }).click();
+          await page
+            .getByText(`An address for ${pds} is being set up`)
+            .waitFor();
+          there.resolve(undefined);
           await signIn(page, {
             ...account,
             endpoint: addressOf(tunnel.port, pds, { secure: true })
