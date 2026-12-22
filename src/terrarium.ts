@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -820,6 +821,9 @@ export const createTerrarium = async ({
     readonly handle: string;
     readonly pds?: string | undefined;
   }> = [];
+  /** Where a Cirrus account's data is kept, with a state directory. */
+  const storageOf = (name: string): string | undefined =>
+    dir === undefined ? undefined : resolve(dir, "pds", name);
   /** When each account and group was asked for. */
   const turns = new WeakMap<object, number>();
   let asked = 0;
@@ -1694,6 +1698,7 @@ export const createTerrarium = async ({
     const component = `pds:${account.name}`;
     const report = reporter(events, component);
     const { kemKey } = account;
+    const storage = storageOf(account.name);
 
     try {
       // Let go, last first, if it isn't followed in the end: put at its host, then its `workerd`.
@@ -1713,7 +1718,7 @@ export const createTerrarium = async ({
               signingKey: account.signingKey,
               kemKey
             },
-            ...(dir && { persist: resolve(dir, "pds", account.name) }),
+            ...(storage !== undefined && { persist: storage }),
             outbound: async (request) => route(request, component),
             output: workerdLogs(report),
             ...(listen && { listen: { host, port: account.port } })
@@ -1744,6 +1749,21 @@ export const createTerrarium = async ({
       starting.move();
     } catch (error) {
       throw notStarted(component, error);
+    }
+  };
+
+  /** Start the PDS of an account being made, and if it doesn't start, remove whatever it had written, so the account can be asked for again. */
+  const startNew = async (account: StoredAccount): Promise<void> => {
+    try {
+      await start(account);
+    } catch (error) {
+      const storage = storageOf(account.name);
+
+      if (storage !== undefined) {
+        await rm(storage, { recursive: true, force: true, maxRetries: 5 });
+      }
+
+      throw error;
     }
   };
 
@@ -2263,8 +2283,13 @@ export const createTerrarium = async ({
           );
 
           if (!created.ok) {
+            const why = await created.text();
+
+            // Nothing in the sandbox has the handle, or it would have been refused above.
             throw new Error(
-              `The reference PDS ${onPds} refused ${name}: ${await created.text()}`
+              dir !== undefined && why.includes("Handle already taken")
+                ? `The reference PDS ${onPds} already has an account at ${accountHandle} that isn't in ${String(stateFile)}: someone signed up there through an app, or a sandbox was stopped while it was making it. Give this one another name or handle, or delete ${dir} to start the whole sandbox afresh.`
+                : `The reference PDS ${onPds} refused ${name}: ${why}`
             );
           }
 
@@ -2282,6 +2307,15 @@ export const createTerrarium = async ({
           await save();
 
           return publicView(account);
+        }
+
+        const storage = storageOf(name);
+
+        // An account is on its PDS before it's in the state file, so a kill in between leaves the one without the other.
+        if (storage !== undefined && existsSync(storage)) {
+          throw new Error(
+            `${storage} has data of an account called ${name} that isn't in ${String(stateFile)}: a sandbox was stopped while it was making it, or that file was deleted or put back from before it. Its keys are gone, so it can't be used, and another can't be made over it: delete that directory to make ${name} afresh.`
+          );
         }
 
         if (groupHosts.has(name)) {
@@ -2345,7 +2379,7 @@ export const createTerrarium = async ({
           kemKey
         };
 
-        await track(start(account));
+        await track(startNew(account));
         inTurn(stored, account, turn);
         await save();
 

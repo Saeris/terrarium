@@ -970,7 +970,7 @@ The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstr
 
 Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 
-A sandbox doesn't start from a state directory it can't read whole: a file that's held by another program, belongs to another user, or was cut short is an error naming it, and is left as it is, rather than taken for an empty sandbox and written over. Put back a good copy, such as a CI cache's, or delete the directory to start again.
+A sandbox doesn't start from a state directory it can't read whole: a file that's held by another program, belongs to another user, or was cut short is an error naming it, and is left as it is, rather than taken for an empty sandbox and written over. Put back a good copy, such as a CI cache's, or delete the directory to start again. Killed while it was making an account, it leaves that account's data without the account: making it again is refused, saying what to delete first, rather than made over what's there.
 
 ## 🚧 Not yet
 
