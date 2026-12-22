@@ -66,7 +66,7 @@ export interface TerrariumConfig extends ServerOptions {
    */
   readonly app?: string;
   /**
-   * Share the dev server with someone on another device as soon as it's listening, through a cloudflared quick tunnel for each of its addresses, behind an invitation link and your approval: `true`, or how. Whoever you let in reaches the whole sandbox, every account in it, and the project's source through the dev server. The plugin only: `terrarium start` ignores it.
+   * Share the dev server with someone on another device as soon as it's listening, through a cloudflared quick tunnel for each of its addresses, behind an invitation link and your approval: `true`, or how. Whoever you let in reaches the whole sandbox, every account in it, and the project's source through the dev server. The plugin only: `terrarium start` ignores it, and so does the dev server a Vitest global setup starts (`@saeris/terrarium/vitest/setup`).
    */
   readonly share?: boolean | ShareConfig;
 }
@@ -97,10 +97,12 @@ export interface Sharing {
 
 export type TerrariumPlugin = Plugin<{
   readonly options: TerrariumConfig;
+  /** Once a dev server that's listening has gone inside the sandbox at `app`, or has failed to, which it says in its log. */
+  readonly entered: () => Promise<void>;
   readonly share: Sharing;
 }>;
 
-const accountSchema = v.object({
+export const accountSchema = v.object({
   name: v.string(),
   did: v.string(),
   handle: v.string(),
@@ -116,6 +118,7 @@ const groupSchema = v.object({
   did: v.string(),
   handle: v.string(),
   endpoint: v.string(),
+  local: v.exactOptional(v.string()),
   founder: v.string()
 });
 

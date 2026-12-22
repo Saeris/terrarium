@@ -135,15 +135,16 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
-`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `GET /accounts/:name` gives it.
+`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `sandboxAt` or `GET /accounts/:name` gives it.
 
 ```ts
 import { chromium } from "playwright";
+import { sandboxAt } from "@saeris/terrarium/atcute";
 import { launchOptions, signIn } from "@saeris/terrarium/playwright";
 
 const control = "http://127.0.0.1:2580";
 const browser = await chromium.launch(await launchOptions(control));
-const alice = await (await fetch(`${control}/accounts/alice`)).json();
+const alice = await sandboxAt(control).account("alice");
 ```
 
 Its pages reach the sandbox through the proxy as [`terrarium browser`](#on-a-lan)'s do, apps at `.internal` hosts included, with no TLS or DNS of their own to set up. For Edge, see what it needs [on a LAN](#on-a-lan).
@@ -202,6 +203,18 @@ await using app = await oauthSession(terrarium, alice, {
 
 Each helper loads its atcute package when it's first called, and they're optional peer dependencies: install `@atcute/password-session` for `passwordSession` and a handler without a scope, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession`, a handler with a scope, and `actorResolver`. `terrarium.handler` needs none.
 
+A session an app has already, such as one read from its session store after a sign-in in a browser, is a client in a line too, with `storedSession`. It takes what the app's OAuth client stored as it is, whether that's `@atcute/oauth-node-client`, `@atcute/oauth-browser-client` or `@atproto/oauth-client-node`:
+
+```ts
+import { storedSession } from "@saeris/terrarium/atcute";
+
+const app = new Client({
+  handler: storedSession(terrarium, await sessions.get(alice.did))
+});
+```
+
+It acts as whoever the session is signed in as, an account or a [group](#atmosphere-groups), at the server its token is for, proving each request with the session's DPoP key and answering the server's demand for a nonce. It needs no atcute package, and none of the app's client keys. The session stays the app's: it's never refreshed, since a refresh token works once and spending it would sign the app out, so a token that has expired or been revoked gets the server's 401.
+
 An app's own OAuth client, such as one whose session store a test reads afterwards, has its sign-in approved the same way, with `approve`:
 
 ```ts
@@ -217,7 +230,24 @@ const { session } = await app.callback(
 
 `approve` does over HTTP what `signIn` does in a page: on Cirrus, its consent form with the account's password; on the reference PDS, the API its sign-in page calls. It ticks the "I understand" box Cirrus makes a person tick before a broad grant, such as `space:*?authority=*`, as `signIn` does; the reference PDS's box is its page's alone, and its API grants without it. It resolves to where the PDS sends the browser back: the app's callback with a code, or with the error the PDS sends back instead, as the reference PDS does for a request approved already. When the PDS shows a refusal on its page, such as a wrong password, it throws with what the page says. The reference PDS's API isn't public, so its errors name the step that failed, what the PDS answered and the version of `@atproto/pds` it runs, and `signIn` approves through the page itself. As for `signIn`, the app's client must be inside the sandbox for the PDS to fetch its metadata.
 
-In a process pointed at a sandbox elsewhere with [`@saeris/terrarium/register`](#in-another-node-process), an account as `GET /accounts/:name` gives it is its data alone, with no `handler`: pass that process's own `fetch` instead, `passwordSession({ fetch }, account)`. Both sessions work there on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
+A test whose sandbox is in another process, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in the app's dev server, holds no `terrarium`. `sandboxAt` stands in for it, given the sandbox's control API, in everything above that takes one, and reads the same from there:
+
+```ts
+import { sandboxAt } from "@saeris/terrarium/atcute";
+
+const sandbox = sandboxAt("http://127.0.0.1:2580");
+const alice = await sandbox.account("alice");
+
+const rpc = new Client({ handler: await alice.handler() });
+const app = new Client({
+  handler: await alice.handler({ scope: "atproto repo:com.example.note" })
+});
+const anyone = new Client({ handler: sandbox.handler(alice) });
+```
+
+`account` throws when the sandbox has none by that name, and `accounts` gives every one. Only what's asked through it goes to the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone. To point all of the process at the sandbox instead, see [`intercept`](#in-another-node-process).
+
+An account as `GET /accounts/:name` gives it is its data alone, with no `handler`: in a process pointed at the sandbox with [`@saeris/terrarium/register` or `intercept`](#in-another-node-process), `passwordSession({ fetch }, account)` signs it in through that process's own `fetch`. From another process, either way, both sessions work on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
 
 ### In another Node process
 
@@ -228,6 +258,18 @@ TERRARIUM_URL=http://127.0.0.1:2580 node --import @saeris/terrarium/register ser
 ```
 
 That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, whether it opens them with the global `WebSocket` or the `ws` package (as `@atproto/ws-client`, and so `@bsky/jetstream`, does in Node), and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
+
+A process that can't be preloaded, or shouldn't be for all of its life, such as a test runner's, points itself at the sandbox with `intercept`, which the preload calls too:
+
+```ts
+import { intercept } from "@saeris/terrarium/intercept";
+
+await intercept({ control: "http://127.0.0.1:2580", unowned: "refuse" }); // in a Vitest setup file, say
+
+using interception = await intercept({ control }); // or until the end of a scope
+```
+
+A second call for the same sandbox changes nothing, its `unowned` included, so a setup file can run for every test file, and letting it go leaves the first in place. One for another sandbox throws, since a process is pointed at one at a time.
 
 Or let `terrarium run` do both, in one shell:
 
@@ -284,6 +326,38 @@ enter({ control: "http://127.0.0.1:2580" }); // before anything that might keep 
 
 It carries `fetch` alone: a WebSocket the Worker opens, Jetstream's included, goes where it was going.
 
+#### Testing against the dev server, with Vitest
+
+Under Vitest the plugin stays out, but tests can have the dev server itself, in its sandbox, from a [global setup](https://vitest.dev/config/globalsetup) file:
+
+```ts
+import { globalSetup } from "@saeris/terrarium/vitest/setup";
+
+export default globalSetup();
+```
+
+It starts the project's dev server from its Vite config, in a process of its own, waits until it's inside the sandbox, and stops both when the run ends, even if the run is killed. The tests are told where they are:
+
+```ts
+import { inject } from "vitest";
+import { sandboxAt } from "@saeris/terrarium/atcute";
+
+const { url, control, app } = inject("terrarium"); // http://localhost:5173, http://127.0.0.1:2580, https://myapp.internal
+
+const alice = await sandboxAt(control).account("alice");
+const rpc = new Client({ handler: await alice.handler() });
+```
+
+| Option   | Does                                                                                                                                               |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config` | Names the Vite config, when it isn't the one Vite finds                                                                                            |
+| `root`   | The project's directory, when it isn't the Vitest project's                                                                                        |
+| `env`    | Is set in the dev server's environment, which has none of Vitest's own variables                                                                   |
+| `fresh`  | Directories in the project to delete first, such as the plugin's `dir` and the app's database, so each run starts from nothing                     |
+| `ready`  | Is called with the same addresses before the first test, for what else has to happen by then; if it throws, the run fails and the dev server stops |
+
+With the plugin's `app`, a dev server already in its sandbox there, such as one started by hand to watch the tests in, is used as it is and left running, and neither `fresh` nor `ready` is done. If the dev server doesn't come up, the run fails with the last of what it printed. A page of the tests' own opens in Chromium on the sandbox's proxy, with [`launchOptions`](#in-a-browser-with-playwright).
+
 ### Sharing the dev server with another device
 
 To show someone what you're working on without deploying it, as a preview link: a teammate on their own laptop, or you on a phone. Ask the Vite plugin to share the dev server, and it opens a [cloudflared quick tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) to it as it starts and prints an invitation once its address can be opened, usually within half a minute:
@@ -296,7 +370,7 @@ terrarium({ app: "myapp.internal", accounts: { alice: {} }, share: true });
   ➜  Shared: https://quiet-river-amber.trycloudflare.com/@terrarium/join?invite=… (an invitation, good for anyone you admit, while the share is open: …)
 ```
 
-Pass the link around as you would a preview's. It opens a page that asks for a name, which they may leave empty, and a button that asks to join: they wait while the terminal asks you about them (the name they typed, which nothing checks, what their browser says it is, and their address as the tunnel reports it), and you press `a` + enter to admit them or `d` + enter to deny them. It asks about one person at a time, and those keys decide on whoever it last asked about, however many are waiting. Once in, they use the app as you do, signing in with the sandbox's accounts. Each account's PDS gets a tunnel of its own the first time a sign-in goes there, and the dev server carries them between those addresses. With the `share` option set, the share's shortcuts sit beside Vite's own (`h` + enter lists them): `s` + enter shares the dev server or stops sharing it, `i` + enter makes another invitation, and `n` + enter takes back every invitation still out, with whoever waits by one, and makes a new one, for a link that's got to someone it shouldn't have. `share: false` gives you the shortcuts without sharing anything yet. Vite binds them only in a terminal a person is at. Code does the same through the plugin's `api.share`, option or not: `start()`, `stop()`, `replaceInvitation()`, and `current`, the open share, whose `invite()`, `invitations()`, `viewers()`, `admit(id)`, `deny(id)` and `revoke(id)` the shortcuts use. Each viewer has a random id that isn't a secret and is never used twice, and who they are: `{ kind: "anonymous" }`, or `{ kind: "named", name }` with the name they typed.
+Pass the link around as you would a preview's. It opens a page that asks for a name, which they may leave empty, and a button that asks to join: they wait while the terminal asks you about them (the name they typed, which nothing checks, what their browser says it is, and their address as the tunnel reports it), and you press `a` + enter to admit them or `d` + enter to deny them. It asks about one person at a time, and those keys decide on whoever it last asked about, however many are waiting. Once in, they use the app as you do, signing in with the sandbox's accounts. Each account's PDS gets a tunnel of its own the first time a sign-in goes there, and the dev server carries them between those addresses. With the `share` option set, the share's shortcuts sit beside Vite's own (`h` + enter lists them): `s` + enter shares the dev server or stops sharing it, `i` + enter makes another invitation, and `n` + enter takes back every invitation still out, with whoever waits by one, and makes a new one, for a link that's got to someone it shouldn't have. `share: false` gives you the shortcuts without sharing anything yet. Vite binds them only in a terminal a person is at. The dev server [a Vitest global setup starts](#testing-against-the-dev-server-with-vitest) shares nothing, whatever its config says. Code does the same through the plugin's `api.share`, option or not: `start()`, `stop()`, `replaceInvitation()`, and `current`, the open share, whose `invite()`, `invitations()`, `viewers()`, `admit(id)`, `deny(id)` and `revoke(id)` the shortcuts use. Each viewer has a random id that isn't a secret and is never used twice, and who they are: `{ kind: "anonymous" }`, or `{ kind: "named", name }` with the name they typed.
 
 ```ts
 terrarium({
@@ -357,6 +431,7 @@ By default, as with Mock Service Worker, what Terrarium doesn't own goes where i
 | Mock Service Worker  | `server.listen({ onUnhandledFrame: "error" })`                   |
 | Playwright           | `route(context, terrarium, { unowned: "refuse" })`               |
 | Another Node process | `TERRARIUM_UNOWNED=refuse` beside `TERRARIUM_URL`                |
+| `intercept`          | `intercept({ control, unowned: "refuse" })`                      |
 | Miniflare            | `outbound(terrarium, { unowned: "refuse" })`                     |
 | Wrangler             | `startWranglerApp(terrarium, { ...options, unowned: "refuse" })` |
 
@@ -403,7 +478,7 @@ An account comes back as:
 }
 ```
 
-A running sandbox also answers on local ports, for clients nothing intercepts, such as `curl`: each PDS at its `local` address, the PLC directory at `http://127.0.0.1:2582` and Jetstream at `ws://127.0.0.1:2584/subscribe`. Signing in with the password works (`com.atproto.server.createSession`).
+A running sandbox also answers on local ports, for clients nothing intercepts, such as `curl`: each PDS at its `local` address, a group's host at the group's (on the sandbox's own machine alone), the PLC directory at `http://127.0.0.1:2582` and Jetstream at `ws://127.0.0.1:2584/subscribe`. Signing in with the password works (`com.atproto.server.createSession`).
 
 ### Jetstream
 
@@ -414,7 +489,7 @@ Its v2 stream, which `@bsky/jetstream` reads, is at `/xrpc/network.bsky.jetstrea
 - Frames are the lexicon's `{ $type: "message", payload }`.
 - Every event carries a `seq` to resume from, inclusively. A `cursor` of 10¹⁵ or more is a time in microseconds instead, and one older than what's kept is clamped, with an `OutdatedCursor` notice first. A time up to a minute before the sandbox started (with a state directory, first started there) gets no notice while nothing has been dropped, since a client starting with the sandbox often asks for what happened a little before now, and Bluesky's, which keeps far longer, would say nothing of it.
 - The filters are `kinds`, `dids` and `collections`, and `collections` narrows only commits.
-- What it refuses closes the socket at once, with code 1008 and the error as the reason: `CursorTooOld: …` for a seq older than what's kept, or `InvalidRequest: v2 takes dids, not wantedDids.` for v1's names. Bluesky's answers these with an HTTP 400 before the socket opens.
+- What it refuses gets an HTTP 400 before the socket opens, as on Bluesky's, with the error by name: `{ "error": "CursorTooOld", … }` for a seq older than what's kept, or `InvalidRequest` for v1's parameter names. A plain `GET` is answered the same way, or with a 426 when the socket would open, so a client can ask before it subscribes. Where the socket has already opened by the time the sandbox hears of it (under Mock Service Worker, which is also how a preloaded process's global `WebSocket` is carried, Playwright, and `terrarium.connect`), it's closed at once instead, with code 1008 and `CursorTooOld: …` as the reason.
 - A client sending anything ends the stream, as it does on Bluesky's.
 
 Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes`, and `#sync` events.
@@ -700,7 +775,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /reference-pdses`, `POST /reference-pdses` `{ name? }`, or a list, started at once | The reference PDSes, and a new one with no accounts yet     |
 | `GET /reference-pdses/:name`                                                            | One reference PDS                                           |
 | `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` | The group hosts' groups, and a new one, or several at once  |
-| `GET /groups/:name`                                                                     | One group                                                   |
+| `GET /groups/:name`                                                                     | One group, with its host's `local` address                  |
 | `POST /groups/:name/join` `{ account }`, `/admit` `{ account, roles? }`                 | An account asks to join, then its founder lets it in        |
 | `POST /groups/:name/confirm` `{ account }`                                              | The account's side of its membership, as its app writes it  |
 | `GET /jetstream`                                                                        | Which faults are switched on                                |
@@ -710,7 +785,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /apps`, `POST /apps` `{ host, url }`                                               | Apps elsewhere on the LAN, put inside the sandbox           |
 | `DELETE /apps/:host`                                                                    | Take an app out                                             |
 | `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |
-| `GET /events?since&until&kind&component&failed&limit&format=text`                       | The [event log](#the-event-log), filtered                   |
+| `GET /events?since&until&kind&component&failed&expected&limit&format=text`              | The [event log](#the-event-log), filtered                   |
 | `GET /events/summary?since&until&component&format=text`                                 | Counts, the latest failures, and what's in flight           |
 | `GET /events/:seq`                                                                      | One event in full                                           |
 | `POST /events/marks` `{ label }`                                                        | A mark, to read since                                       |
@@ -722,6 +797,7 @@ Everything the sandbox sees goes in one log, always on, so finding out why somet
 
 ```bash
 terrarium events --failed                   # what went wrong: the latest 50
+terrarium events --expected                 # what was refused as the protocol expects, which --failed leaves out
 terrarium events mark "signs in"            # then, after doing it:
 terrarium events --since "signs in" --component host:groups
 terrarium events summary --since "signs in" # how many of each, the latest failures, and what's in flight
@@ -733,6 +809,15 @@ terrarium events show 36                    # one event in full, as JSON: its he
 ```
 
 That's alice's PDS proxying an app's call to a group host, which refused it. `!` marks what went wrong, and a failed request's line says how it was authenticated: each JWT's claims (a bearer token, a DPoP proof, an OAuth client assertion in a form body), with `iat` and `exp` beside the sandbox's clock when the request arrived. `iat=now+0.004s` is a token stamped four milliseconds in the sandbox's future, which a server checking against that clock refuses. Times are UTC. `--json` prints events as JSON.
+
+A refusal isn't always a failure: some are the protocol working, and every correct client meets them. Those are marked `~` instead, left out of `--failed` and of what a summary counts as failed, and counted by name on a line of their own (`refused as the protocol expects: 4 use_dpop_nonce, 1 RecordNotFound`), since many of one can still be a client that isn't learning from it, and a missing record can still be the cause:
+
+| `expected`                         | What was refused                                                                                                                                                                             |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use_dpop_nonce`                   | A DPoP client's first request to a server, which it sends again with the nonce it's given                                                                                                    |
+| `ExpiredToken`                     | A token that had run out, whatever the server calls it, which the client refreshes. One refused before then, or whose expiry the log can't read, such as Cirrus's OAuth tokens, is a failure |
+| `RecordNotFound`, `HandleNotFound` | A lookup of a record or handle that isn't there                                                                                                                                              |
+| `CursorTooOld`, `UpgradeRequired`  | Jetstream telling a client to backfill, and answering a plain `GET` that it takes a WebSocket there                                                                                          |
 
 A request goes in the log once it's answered, so a hang would leave nothing there. The summary ends with the requests in flight for over two seconds now, oldest first, the first five: each one still waiting for its answer, or answered but not yet delivered by the proxy for browsers, which keeps a request in flight until its answer has been written to the browser's connection or the browser has gone:
 
@@ -763,7 +848,7 @@ const summary = await terrarium.events.summary({ since: "signs in" });
 const full = await terrarium.events.get(failures[0].seq);
 ```
 
-`list` takes `since` and `until` (a seq, or the label of a mark, its latest), `kinds` (`request`, `lifecycle`, `output`, `plc`, `firehose`, `jetstream`, `mark`), `component` (`pds:alice`, or `pds` for every PDS, `host` for every group host), `failed`, and `limit` (the latest 50 by default). A list never carries headers or bodies; `get` does, for one event. An event is `{ seq, time, kind, from?, to?, failed?, data }`, where `data` depends on its kind, and `time` is the sandbox's clock in milliseconds. `formatEvent` and `formatSummary` give the lines the CLI prints.
+`list` takes `since` and `until` (a seq, or the label of a mark, its latest), `kinds` (`request`, `lifecycle`, `output`, `plc`, `firehose`, `jetstream`, `mark`), `component` (`pds:alice`, or `pds` for every PDS, `host` for every group host), `failed`, `expected`, and `limit` (the latest 50 by default). A list never carries headers or bodies; `get` does, for one event. An event is `{ seq, time, kind, from?, to?, failed?, expected?, data }`, where `data` depends on its kind, and `time` is the sandbox's clock in milliseconds. `formatEvent` and `formatSummary` give the lines the CLI prints.
 
 No token, password, cookie, DPoP proof or client assertion is ever kept: an event says one was sent, and a JWT's `iss`, `sub`, `aud`, `lxm`, `iat` and `exp`, never the JWT. Secret-looking headers and query parameters are kept as `[redacted]`. Bodies aren't read, but for a refusal's first 4 KB and a form body's `client_assertion`, each from a copy, so the real reader gets its body as it comes.
 
@@ -818,7 +903,7 @@ TerrariumEvents: During this test the sandbox saw 2 events (#9–#10: 2 request)
 More: terrarium.events.list({ since: "a profile > shows the display name after saving it" })
 ```
 
-It shows the first ten failures and the last five lines on stderr since the mark, counts the rest, and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A line printed more than once is shown once, where it was first printed, with how many times (`(×3)`), so a process that prints the same lines for every request, as the reference PDS does in a dev server for each first DPoP request, can't push out a line printed between them. Then come the requests in flight for over two seconds, as in [the summary](#the-event-log), so a test that timed out waiting on a request the sandbox never answered, or one the proxy never delivered, says so:
+It shows the first ten failures and the last five lines on stderr since the mark, counts the rest and what was [refused as the protocol expects](#the-event-log), and says how to read more: the mark's label is a `since` for `events.list`, or for `terrarium events` with a sandbox at a URL. A line printed more than once is shown once, where it was first printed, with how many times (`(×3)`), so a process that prints the same lines for every request, as the reference PDS does in a dev server for each first DPoP request, can't push out a line printed between them. Then come the requests in flight for over two seconds, as in [the summary](#the-event-log), so a test that timed out waiting on a request the sandbox never answered, or one the proxy never delivered, says so:
 
 ```text
  FAIL  src/feed.spec.ts > a feed > shows the timeline
@@ -888,7 +973,7 @@ Every service the atmosphere has, what the sandbox runs for each, and where it d
 - **A page's own requests at the dev server's address**: the Vite plugin translates where a browser is sent, by a redirect or by a page's script, not what a page's script fetches from a PDS or a form it posts there. Where a script sends it is translated only in a browser with the Navigation API (Chrome and Edge 102, Firefox 147, Safari 26.2), and none of it for a browser that doesn't take `.localhost` names to be this machine.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
-- **An OAuth session as a group through atcute**: `oauthSession` signs an app in as an account, and `approve` approves on an account's own PDS, not on a group host's console. Under Playwright, `signInAsGroup` approves there.
+- **An OAuth session as a group through atcute**: `oauthSession` signs an app in as an account, and `approve` approves on an account's own PDS, not on a group host's console. Under Playwright, `signInAsGroup` approves there, and `storedSession` then acts with the session the app stored.
 - **Approving an OAuth sign-in on the reference PDS from another Node process**: `approve` and `oauthSession` work there on Cirrus alone, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, which the reference PDS's sign-in page refuses.
 - **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
 - **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).

@@ -23,7 +23,9 @@ import type { Apps } from "./apps";
 import { observe } from "./events";
 import { replaceFile } from "./files";
 import { DOH_HOSTS, JETSTREAM_HOSTS, refuse, type Unowned } from "./hosts";
+import { refusal } from "./jetstream-v2";
 import { once } from "./lifetime";
+import { answering } from "./serve";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -407,6 +409,23 @@ export const startProxy = async (
     const url = new URL(`wss://${target}${incoming.url ?? "/"}`);
 
     if (JETSTREAM_HOSTS.has(url.hostname)) {
+      // Over HTTP, before any socket opens, as Bluesky's refuses.
+      if (refusal(terrarium.jetstream, url)) {
+        const outgoing = answering(incoming, socket);
+
+        void respond(outgoing, async () =>
+          answer(
+            await toRequest(
+              incoming,
+              `https://${target}${incoming.url ?? "/"}`
+            ),
+            outgoing
+          )
+        );
+
+        return;
+      }
+
       sockets.handleUpgrade(incoming, socket, head, (ws) => {
         upgrade(url, ws);
       });

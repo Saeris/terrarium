@@ -51,6 +51,10 @@ export default {
       const response = await fetch("https://jetstream2.us-east.bsky.network/xrpc/network.bsky.jetstream.subscribeEvents?kinds=commit&collections=${NOTE}&dids=" + url.searchParams.get("did") + "&cursor=" + url.searchParams.get("cursor"), { headers: { upgrade: "websocket" } });
       const socket = response.webSocket;
 
+      if (!socket) {
+        return response;
+      }
+
       socket.accept();
 
       const first = await new Promise((resolve) => {
@@ -153,9 +157,10 @@ describe("terrarium as a Worker's network", () => {
         record: { text: "hello, worker" }
       }
     });
-    await expect(refused.json()).resolves.toEqual({
-      code: 1008,
-      reason: expect.stringContaining("CursorTooOld")
+    // An HTTP 400 in place of a socket, as Bluesky's answers a Worker.
+    expect(refused.status).toBe(400);
+    await expect(refused.json()).resolves.toMatchObject({
+      error: "CursorTooOld"
     });
   });
 

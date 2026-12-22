@@ -38,6 +38,8 @@ interface State {
   asked?: { readonly id: string; readonly at: number } | undefined;
   /** Whether the terminal has the share's shortcuts, which a knock says to press. */
   pressable: boolean;
+  /** Whether nobody's there to share for, so no option opens a share. */
+  withheld?: boolean;
   /** Whether what becomes of each viewer goes unsaid, since it's said of all of them together. */
   quiet?: boolean;
 }
@@ -416,12 +418,17 @@ export const closeWith = async (
   await stopSharing();
 };
 
+/** Have no option open a share in this process, whose dev servers are for tests to run against: a run would open tunnels to the internet each time, with nobody there to admit anyone. The plugin's `api` still can. */
+export const withholdSharing = (): void => {
+  state.withheld = true;
+};
+
 /** Open the share a dev server's options ask for, once it's listening, unless one is open already. */
 export const shareOnce = async (
   host: Host,
   config: ShareConfig
 ): Promise<void> => {
-  if (state.share !== undefined) {
+  if (state.share !== undefined || state.withheld === true) {
     return;
   }
 

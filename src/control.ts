@@ -6,9 +6,9 @@ import {
   formatSummary,
   type EventQuery
 } from "./events";
-import { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./hosts";
+import { isLoopback, PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./hosts";
 import type { Proxy } from "./proxy";
-import type { Account, ReferencePds, Terrarium } from "./terrarium";
+import type { Account, Group, ReferencePds, Terrarium } from "./terrarium";
 import { together } from "./together";
 
 /**
@@ -20,7 +20,7 @@ import { together } from "./together";
  * - `POST /accounts/:name/records` `[{ collection, rkey?, record }]`: write records to its repo.
  * - `POST /accounts/:name/lexicons` `[{ lexicon: 1, id, defs }]`: publish lexicons from it, as the network finds them.
  * - `GET /reference-pdses`, `POST /reference-pdses` `{ name? }` or a list of them, started at once, `GET /reference-pdses/:name`: the sandbox's reference PDSes, and one started with no accounts on it yet, `reference` unless it's given another name.
- * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` or a list of them, made at once and listed in the order given, `GET /groups/:name`: groups on the sandbox's group hosts.
+ * - `GET /groups`, `POST /groups` `{ name, founder, joinPolicy?, roles?, members?, host? }` or a list of them, made at once and listed in the order given, `GET /groups/:name`: groups on the sandbox's group hosts, each with its host's local address for a caller on this machine.
  * - `POST /groups/:name/join` `{ account, invite? }`, `POST /groups/:name/admit` `{ account, roles? }`: an account asks to join, with an invite's URI to redeem or without, and the group's founder lets it in.
  * - `POST /groups/:name/invite` `{ account }`: the group's founder invites an account, `{ invite }` the URI its join redeems.
  * - `POST /groups/:name/confirm` `{ account }`: the account's side of its membership, as its app writes it.
@@ -30,8 +30,8 @@ import { together } from "./together";
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
  * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
  * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
- * - `GET /events?since&until&kind&component&failed&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
- * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, and the latest failures.
+ * - `GET /events?since&until&kind&component&failed&expected&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
+ * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, how many were refused as the protocol expects, and the latest failures.
  * - `GET /events/:seq`: one event in full, with its headers and the start of a refusal's body.
  * - `POST /events/marks` `{ label }`: a mark, to read since.
  * - `GET /health`
@@ -203,16 +203,17 @@ const referencePdses = async (
   );
 };
 
-/** The group host's groups: listed, made, and joined. */
+/** The group host's groups: listed, made, and joined, each as `shown` gives it. */
 const groups = async (
   terrarium: Terrarium,
   request: Request,
   name: string | undefined,
-  action: string | undefined
+  action: string | undefined,
+  shown: (group: Group) => Group
 ): Promise<Response> => {
   if (name === undefined || name === "") {
     if (request.method !== "POST") {
-      return json(terrarium.groups());
+      return json(terrarium.groups().map(shown));
     }
 
     const asked = v.parse(newGroupsSchema, await request.json());
@@ -220,10 +221,12 @@ const groups = async (
     // Each asked for in the order given, which is the order they're listed in, whichever is made first.
     return json(
       Array.isArray(asked)
-        ? await together(
-            asked.map(async (group) => terrarium.createGroup(group))
-          )
-        : await terrarium.createGroup(asked),
+        ? (
+            await together(
+              asked.map(async (group) => terrarium.createGroup(group))
+            )
+          ).map(shown)
+        : shown(await terrarium.createGroup(asked)),
       201
     );
   }
@@ -277,7 +280,7 @@ const groups = async (
     return json({ admitted: account });
   }
 
-  return json(group);
+  return json(shown(group));
 };
 
 const markSchema = v.object({ label: v.pipe(v.string(), v.minLength(1)) });
@@ -288,13 +291,16 @@ const kindsSchema = v.array(v.picklist(EVENT_KINDS));
 const bound = (value: string | null): number | string | undefined =>
   value === null ? undefined : /^\d+$/u.test(value) ? Number(value) : value;
 
-/** An event query from a query string: `since` and `until` as a seq or a mark's label, `kind` as a list or repeated, `component`, `failed`, `limit`. */
+/** A switch in a query string: on when it's there, but for `false` and `0`. */
+const on = (value: string | null): boolean =>
+  value !== null && value !== "false" && value !== "0";
+
+/** An event query from a query string: `since` and `until` as a seq or a mark's label, `kind` as a list or repeated, `component`, `failed`, `expected`, `limit`. */
 const eventQueryOf = (params: URLSearchParams): EventQuery => {
   const kinds = params
     .getAll("kind")
     .flatMap((kind) => kind.split(","))
     .filter(Boolean);
-  const failed = params.get("failed");
   const limit = params.get("limit");
 
   return {
@@ -302,7 +308,8 @@ const eventQueryOf = (params: URLSearchParams): EventQuery => {
     until: bound(params.get("until")),
     ...(kinds.length > 0 && { kinds: v.parse(kindsSchema, kinds) }),
     component: params.get("component") ?? undefined,
-    failed: failed !== null && failed !== "false" && failed !== "0",
+    failed: on(params.get("failed")),
+    expected: on(params.get("expected")),
     ...(limit !== null && {
       limit: v.parse(
         v.pipe(v.string(), v.toNumber(), v.integer(), v.minValue(1)),
@@ -399,6 +406,13 @@ const proxy = async (
   );
 };
 
+/** Whether whoever asked is on this machine, by the host they reached the control API at: where a group host is for them, since it listens at `127.0.0.1` alone. */
+const onThisMachine = (request: Request): boolean => {
+  const host = request.headers.get("host");
+
+  return host === null || isLoopback(new URL(`http://${host}`).hostname);
+};
+
 /**
  * A sandbox listening on every interface has its local ports at 0.0.0.0, which is nowhere to a client on another laptop (or, on Windows, on this one). Each is given at the host the caller reached the control API by instead, which is one they can reach.
  */
@@ -430,6 +444,15 @@ export const control =
         : { ...account, local: reachable(account.local) };
     const shownPds = (pds: ReferencePds): ReferencePds =>
       pds.local === undefined ? pds : { ...pds, local: reachable(pds.local) };
+    const shownGroup = (group: Group): Group => {
+      if (onThisMachine(request)) {
+        return group;
+      }
+
+      const { local: _, ...elsewhere } = group;
+
+      return elsewhere;
+    };
 
     try {
       if (area === "health") {
@@ -496,7 +519,7 @@ export const control =
       }
 
       if (area === "groups") {
-        return await groups(terrarium, request, name, sub);
+        return await groups(terrarium, request, name, sub, shownGroup);
       }
 
       if (area !== "accounts") {

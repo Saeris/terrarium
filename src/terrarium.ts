@@ -67,13 +67,14 @@ import {
 import { appview, type Profile } from "./appview";
 import { cdn } from "./cdn";
 import { slingshot } from "./slingshot";
+import { accountIn } from "./account";
 import { createJetstream, type Jetstream } from "./jetstream";
 import {
   accept,
   SUBSCRIBE,
   type JetstreamConnection
 } from "./jetstream-socket";
-import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { once, undoing } from "./lifetime";
 import { createPlc, type PlcIdentity } from "./plc";
@@ -266,7 +267,7 @@ export interface AccountSession extends AsyncDisposable {
 }
 
 /**
- * An account as a sandbox in this process hands it out: its data, and `handler`. `handler` isn't one of its enumerable properties, so the account is still equal to its data, and copied and serialised as that alone: in JSON, by a structured clone, through Vitest's `provide`. An account from a sandbox in another process, read from its control API, is that data, with no `handler`: `passwordSession({ fetch }, account)` from `@saeris/terrarium/atcute` signs it in there.
+ * An account as a sandbox hands it out, whether it's in this process or reached through `sandboxAt` from `@saeris/terrarium/atcute`: its data, and `handler`. `handler` isn't one of its enumerable properties, so the account is still equal to its data, and copied and serialised as that alone: in JSON, by a structured clone, through Vitest's `provide`. What the control API's `GET /accounts/:name` answers is that data alone.
  */
 export interface InProcessAccount extends Account {
   /**
@@ -354,6 +355,8 @@ export interface Group {
   readonly handle: string;
   /** Its host, as its DID document names its PDS. */
   readonly endpoint: string;
+  /** The same host on a local port, when the sandbox runs as a server: for clients nothing intercepts, such as `curl`, on the sandbox's own machine, since a group host listens at `127.0.0.1` alone. */
+  readonly local?: string;
   /** The account that started it. */
   readonly founder: string;
 }
@@ -887,26 +890,10 @@ export const createTerrarium = async ({
     };
   };
 
-  /** An account as callers in this process see it: its data, and `handler`, which isn't enumerable, so the account is still equal to its data, and copied and serialised as that alone. */
-  const publicView = (account: StoredAccount): InProcessAccount => {
-    const data = dataOf(account);
-    const view: InProcessAccount = {
-      ...data,
-      async handler(options) {
-        const { oauthSession, passwordSession } = await import("./atcute");
-        // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks.
-        const sandbox = terrarium;
-
-        return options === undefined
-          ? passwordSession(sandbox, data)
-          : oauthSession(sandbox, data, options);
-      }
-    };
-
-    Object.defineProperty(view, "handler", { enumerable: false });
-
-    return view;
-  };
+  /** An account as callers in this process see it. */
+  const publicView = (account: StoredAccount): InProcessAccount =>
+    // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks for one.
+    accountIn(terrarium, dataOf(account));
 
   /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
   const follow = async (engine: Engine, endpoint: string): Promise<void> => {
@@ -996,9 +983,22 @@ export const createTerrarium = async ({
   const byHandle = (handle: string): StoredAccount | undefined =>
     stored.find((account) => account.handle === handle.toLowerCase());
 
+  /** The sandbox's group host at an endpoint, such as the one a group's DID document names. */
+  const groupHostAt = (endpoint: string): GroupHostRunning | undefined =>
+    [...groupHosts.values()].find(
+      ({ names }) =>
+        URL.canParse(endpoint) && new URL(endpoint).host === names.host
+    );
+
   /** A group as callers see it, as its DID document says now. */
-  const groupOf = (group: v.InferOutput<typeof storedGroupSchema>): Group =>
-    groupView(group, plc.current(group.did));
+  const groupOf = (group: v.InferOutput<typeof storedGroupSchema>): Group => {
+    const view = groupView(group, plc.current(group.did));
+    const origin = listen
+      ? groupHostAt(view.endpoint)?.engine.origin
+      : undefined;
+
+    return origin === undefined ? view : { ...view, local: origin };
+  };
 
   /** The group host whose handle domain a name is under, which vouches for the handles there, as it answers their `/.well-known/atproto-did`. */
   const handleHostOf = (name: string): GroupHostRunning | undefined =>
@@ -1135,7 +1135,10 @@ export const createTerrarium = async ({
     if (isJetstream(url)) {
       trace.to = "jetstream";
 
-      return new Response("Jetstream speaks WebSocket.", { status: 426 });
+      return (
+        refusal(jetstream, url) ??
+        new Response("Jetstream speaks WebSocket.", { status: 426 })
+      );
     }
 
     if (APPVIEW_HOSTS.has(url.hostname)) {
@@ -1702,10 +1705,7 @@ export const createTerrarium = async ({
     group: v.InferOutput<typeof storedGroupSchema>
   ): GroupHostRunning => {
     const { endpoint } = groupOf(group);
-    const found = [...groupHosts.values()].find(
-      ({ names }) =>
-        URL.canParse(endpoint) && new URL(endpoint).host === names.host
-    );
+    const found = groupHostAt(endpoint);
 
     if (!found) {
       throw new Error(

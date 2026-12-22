@@ -23,7 +23,7 @@ import {
   vi
 } from "vite-plus/test";
 import { WebSocket } from "ws";
-import type { Sharing, TerrariumConfig } from "../config";
+import type { Sharing, TerrariumConfig, TerrariumPlugin } from "../config";
 import { resolves } from "../resolving";
 import { startServer, type Server } from "../server";
 import { terrarium } from "../vite";
@@ -118,16 +118,21 @@ const restartWith = async (
   await outsideVitest(async () => server.restart());
 };
 
-const apiOf = (server: ViteDevServer): Sharing => {
-  const api = server.config.plugins.find(({ name }) => name === "terrarium")
-    ?.api as { share: Sharing } | undefined;
+const pluginOf = (
+  server: ViteDevServer
+): NonNullable<TerrariumPlugin["api"]> => {
+  const plugin = server.config.plugins.find(
+    (each): each is TerrariumPlugin => each.name === "terrarium"
+  );
 
-  if (api === undefined) {
+  if (plugin?.api === undefined) {
     throw new Error("The dev server has no Terrarium plugin.");
   }
 
-  return api.share;
+  return plugin.api;
 };
+
+const apiOf = (server: ViteDevServer): Sharing => pluginOf(server).share;
 
 /** Vite's shortcuts bound to a terminal a person is at, and a way to press one. */
 const terminalOf = (
@@ -527,6 +532,10 @@ describe("sharing a dev server", () => {
     });
     const link = await invited();
     const [tunnel] = started();
+    const requests = async (): Promise<number> =>
+      (await sandbox.terrarium.events.list({ kinds: ["request"], limit: 1000 }))
+        .length;
+    const before = await requests();
 
     for (const host of [
       link.host,
@@ -545,6 +554,9 @@ describe("sharing a dev server", () => {
         body: "This address is open only to those invited to it.\n"
       });
     }
+
+    // Whoever is turned away never got as far as the sandbox, so its event log has nothing of them, as failures or as refusals the protocol expects.
+    await expect(requests()).resolves.toBe(before);
   }, 60_000);
 
   describe("through a restart", () => {
@@ -684,6 +696,10 @@ describe("sharing a dev server", () => {
 
   it("shows nothing of sharing in the terminal without the option, and has it from the api all the same", async () => {
     const { server } = await develop(options());
+
+    // The plugin's `api` has this beside whatever else it has.
+    await expect(pluginOf(server).entered()).resolves.toBeUndefined();
+    expect(sandbox.apps.list()).toMatchObject([{ host: "web.internal" }]);
 
     {
       using press = terminalOf(server);

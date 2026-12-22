@@ -1,10 +1,6 @@
-import {
-  createHash,
-  generateKeyPairSync,
-  randomBytes,
-  sign
-} from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import * as v from "valibot";
+import { b64, prover, type Prover } from "./dpop";
 
 /**
  * Making and filling groups on a group host, as a member's own app does: over the network alone, with service auth from each person's own PDS and a group token from the host, never by reaching into the host's database. So the same calls drive any host that implements Atmosphere Groups' methods.
@@ -129,39 +125,9 @@ const call = async (
     })
   );
 
-const b64 = (bytes: Buffer | string): string =>
-  Buffer.from(bytes).toString("base64url");
-
-/** A DPoP key, and the proofs it signs for POSTs to the host, each at `htu`, the URL as the host names it. */
-const prover = (): ((
-  htu: string,
-  nonce?: string,
-  token?: string
-) => string) => {
-  const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const jwk = keys.publicKey.export({ format: "jwk" });
-
-  return (htu, nonce, token) => {
-    const header = { typ: "dpop+jwt", alg: "ES256", jwk };
-    const claims = {
-      jti: b64(randomBytes(12)),
-      htm: "POST",
-      htu,
-      iat: Math.floor(Date.now() / 1000),
-      ...(nonce !== undefined && { nonce }),
-      ...(token !== undefined && {
-        ath: b64(createHash("sha256").update(token).digest())
-      })
-    };
-    const body = `${b64(JSON.stringify(header))}.${b64(JSON.stringify(claims))}`;
-    const signature = sign("sha256", Buffer.from(body), {
-      key: keys.privateKey,
-      dsaEncoding: "ieee-p1363"
-    });
-
-    return `${body}.${b64(signature)}`;
-  };
-};
+/** The proofs of a DPoP key of its own. */
+const ownProver = (): Prover =>
+  prover(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey);
 
 /** A write as the group in one of its spaces, as `com.atproto.space.applyWrites` takes it. */
 export interface SpaceWrite {
@@ -193,7 +159,7 @@ export const writeAsGroup = async (
       )
     ).json()
   );
-  const proof = prover();
+  const proof = ownProver();
   let nonce: string | undefined;
   /** A POST with a fresh proof, once more with the host's nonce if it asks for one. */
   const post = async (
@@ -211,7 +177,7 @@ export const writeAsGroup = async (
             "content-type": "application/json",
             authorization,
             // As the host names itself.
-            dpop: proof(`${resource}/xrpc/${nsid}`, nonce, token)
+            dpop: proof("POST", `${resource}/xrpc/${nsid}`, nonce, token)
           },
           body: JSON.stringify(body)
         })
@@ -321,7 +287,7 @@ export const groupSession = async (
     resourceSchema,
     await read("/.well-known/oauth-protected-resource")
   );
-  const proof = prover();
+  const proof = ownProver();
   let nonce: string | undefined;
   /** A POST to `url` with a fresh proof, once more with the host's nonce if it asks for one: its authorization server as OAuth asks (a 400, `use_dpop_nonce`), its methods as a resource does (a 401 saying so). */
   const post = async (
@@ -337,7 +303,7 @@ export const groupSession = async (
           method: "POST",
           headers: {
             "content-type": type,
-            dpop: proof(url, nonce, token),
+            dpop: proof("POST", url, nonce, token),
             ...(token !== undefined && { authorization: `DPoP ${token}` })
           },
           body
@@ -456,7 +422,7 @@ export const groupSession = async (
             headers: {
               "content-type": "application/json",
               authorization: `DPoP ${token}`,
-              dpop: proof(proved, nonce, token)
+              dpop: proof("POST", proved, nonce, token)
             },
             body: JSON.stringify(input)
           })

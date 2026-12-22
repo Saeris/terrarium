@@ -12,6 +12,7 @@ import {
 } from "./bridge";
 import { observe } from "./events";
 import { refuse, type Unowned } from "./hosts";
+import { refusal } from "./jetstream-v2";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -85,7 +86,18 @@ export const outbound =
       request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
       terrarium.owns(request.url)
     ) {
-      return socketTo(terrarium, request.url);
+      if (!refusal(terrarium.jetstream, new URL(request.url))) {
+        return socketTo(terrarium, request.url);
+      }
+
+      const refused = await terrarium.fetch(await fromWorker(request), {
+        from
+      });
+
+      // Miniflare stops reading a connection that asked to upgrade, and `workerd` would send the Worker's next request on it, never to be answered.
+      refused.headers.set("connection", "close");
+
+      return responseToWorker(refused);
     }
 
     const standard = await fromWorker(request);
