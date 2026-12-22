@@ -142,6 +142,8 @@ export const startWorkerHost = async (
         ))
       },
       ...(dir !== undefined && { resourcePersistencePath: dir }),
+      // Miniflare's own fixed `request.cf`, rather than one it asks Cloudflare for.
+      cf: false,
       host: "127.0.0.1",
       ...(port !== undefined && { port }),
       // Everything it asks of anyone, from the sandbox, and nothing from anywhere else.

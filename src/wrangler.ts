@@ -109,6 +109,8 @@ export const startWranglerApp = async (
         ...Object.entries(workerOptions.bindings ?? {}),
         ...Object.entries(vars)
       ]),
+      // Miniflare's own fixed `request.cf`, the same on every machine, rather than one it asks Cloudflare for.
+      cf: false,
       outboundService: outbound(terrarium, { unowned })
     })
   );
