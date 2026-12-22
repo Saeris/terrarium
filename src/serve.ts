@@ -15,6 +15,7 @@ export interface Listening extends AsyncDisposable {
 
 export interface ServeOptions {
   readonly host: string;
+  /** The port to listen on, or 0 for any free one, which `url` then has. */
   readonly port: number;
   /** Accept WebSocket upgrades, and hand each socket over with the URL it was opened with. */
   readonly upgrade?: (url: URL, socket: WebSocket) => void;
@@ -74,7 +75,8 @@ export const serve = async (
   handler: (request: Request) => Promise<Response>,
   { host, port, upgrade, refuses }: ServeOptions
 ): Promise<Listening> => {
-  const origin = `http://${host}:${String(port)}`;
+  /** Where it listens: with the port it was given, until it knows the one it got. */
+  let origin = `http://${host}:${String(port)}`;
   const sockets = upgrade && new WebSocketServer({ noServer: true });
   const answer = (
     incoming: IncomingMessage,
@@ -133,6 +135,12 @@ export const serve = async (
     server.once("error", reject);
     server.listen(port, host, resolve);
   });
+
+  const address = server.address();
+
+  if (typeof address === "object" && address !== null) {
+    origin = `http://${host}:${String(address.port)}`;
+  }
 
   const close = once(
     async () =>

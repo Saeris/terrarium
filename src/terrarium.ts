@@ -288,6 +288,7 @@ export interface TerrariumOptions {
   readonly ports?: {
     readonly plc: number;
     readonly jetstream: number;
+    /** The first PDS's, and each other's the next one up; or 0 for any free one each, found again every time the sandbox starts. */
     readonly pds: number;
   };
   /** Have each PDS answer on its own port too, for clients outside this process that nothing intercepts. */
@@ -781,6 +782,18 @@ export const createTerrarium = async ({
     : { version: VERSION, accounts: [] };
   const stored: StoredAccount[] = state.accounts;
   state.groups ??= [];
+
+  // Whatever has the ports they were on last time has as much right to them.
+  if (listen && ports.pds === 0) {
+    for (const kept of [
+      ...stored,
+      ...Object.values(state.references ?? {}),
+      ...(state.reference ? [state.reference] : [])
+    ]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another, as they're handed out.
+      kept.port = await freePort();
+    }
+  }
 
   const storedGroups = state.groups;
   /** Each reference PDS the sandbox has started, by name, in the order they were first asked for: kept in the state file as `references`. */
@@ -1389,7 +1402,8 @@ export const createTerrarium = async ({
         delete state.reference;
       } else {
         // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
-        const port = listen ? nextPdsPort() : await freePort();
+        const port =
+          listen && ports.pds !== 0 ? nextPdsPort() : await freePort();
 
         if (listen) {
           reserved.add(port);
@@ -2091,7 +2105,7 @@ export const createTerrarium = async ({
         }
 
         // Taken before anything here waits, so an account asked for meanwhile is given the next.
-        port = nextPdsPort();
+        port = ports.pds === 0 ? await freePort() : nextPdsPort();
         reserved.add(port);
 
         const endpoint = `https://${name}.${PDS_DOMAIN}`;

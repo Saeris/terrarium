@@ -7,7 +7,12 @@ import {
   formatSummary,
   type EventQuery
 } from "./events";
-import { isLoopback, PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./hosts";
+import {
+  isLoopback,
+  PLC_HOST,
+  PROXY_UNOWNED_HEADER,
+  PROXY_URL_HEADER
+} from "./hosts";
 import type { Proxy } from "./proxy";
 import type { Account, Group, ReferencePds, Terrarium } from "./terrarium";
 import { together } from "./together";
@@ -49,6 +54,39 @@ export interface ControlOptions {
   /** Who the requests forwarded to `/_proxy` come from, in the event log: `preload` when left out, as any preloaded process's do. */
   readonly from?: string;
 }
+
+/** The part of what `GET /health` answers that every sandbox's does and nothing else's would. */
+const healthSchema = v.object({
+  plc: v.literal(`https://${PLC_HOST}`),
+  jetstream: v.string(),
+  accounts: v.number(),
+  /** Left out by one that isn't listening. */
+  local: v.optional(v.object({ jetstream: v.string() }))
+});
+
+/** How long a sandbox has to say it's there: longer than one was seen to be too busy to answer, and no longer, since what never answers isn't one. */
+const HEALTH_MS = 10_000;
+
+/** What the sandbox whose control API is at `url` says of itself. Rejects when nothing answers there in time, or what does isn't a sandbox. */
+export const healthOf = async (
+  url: string
+): Promise<v.InferOutput<typeof healthSchema>> => {
+  const response = await fetch(`${url}/health`, {
+    signal: AbortSignal.timeout(HEALTH_MS)
+  });
+  const said = v.safeParse(
+    v.pipe(v.string(), v.parseJson(), healthSchema),
+    await response.text()
+  );
+
+  if (!response.ok || !said.success) {
+    throw new Error(
+      `what answers there, with a ${String(response.status)}, isn't a Terrarium sandbox's control API`
+    );
+  }
+
+  return said.output;
+};
 
 const newAccountSchema = v.object({
   name: v.string(),
