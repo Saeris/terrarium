@@ -4,8 +4,11 @@ import {
   readFileSync,
   writeFileSync
 } from "node:fs";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { styleText } from "node:util";
 import * as v from "valibot";
+import { inert } from "./inert";
 import {
   redactHeaders,
   redactQuery,
@@ -769,6 +772,13 @@ export const outputLines = (
   };
 };
 
+/** Print what a component does as it comes, on this process's stderr, as the settings that show a component's own logs ask: a line at a time, since a command GitHub's runner would read could be in two chunks. */
+export const echo = (from: Readable): void => {
+  createInterface({ input: from }).on("line", (line) => {
+    process.stderr.write(`${inert(line)}\n`);
+  });
+};
+
 /** What Miniflare hands a Worker's `console` output and `workerd`'s own messages to: each one reported, and still printed as Miniflare prints them, through `console`, so whatever manages this process's console (a test runner, which keeps a passing run quiet) still does. Written straight to the process's streams they went round it, and every Worker's warnings landed in every test run's output. */
 export const workerdLogs =
   (report: Reporter) =>
@@ -784,10 +794,12 @@ export const workerdLogs =
     // As Miniflare prints them when no one else takes them: errors and warnings in red.
     if (level === "error" || level === "warn") {
       // oxlint-disable-next-line eslint/no-console -- the Worker's own console, passed on to this process's as Miniflare passes it.
-      console.error(styleText("red", message, { stream: process.stderr }));
+      console.error(
+        styleText("red", inert(message), { stream: process.stderr })
+      );
     } else {
       // oxlint-disable-next-line eslint/no-console -- likewise.
-      console.log(message);
+      console.log(inert(message));
     }
   };
 

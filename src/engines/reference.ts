@@ -9,7 +9,8 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";
-import { outputLines, type Reporter } from "../events";
+import { echo, outputLines, type Reporter } from "../events";
+import { inert } from "../inert";
 import { once } from "../lifetime";
 import {
   DEFAULT_REFERENCE_PDS,
@@ -263,11 +264,11 @@ export const startReference = async ({
     }
 
     errors?.(chunk);
-
-    if (LOG_LEVEL !== undefined) {
-      process.stderr.write(chunk);
-    }
   });
+
+  if (LOG_LEVEL !== undefined && child.stderr) {
+    echo(child.stderr);
+  }
 
   const exited = new Promise<number | null>((resolve) => {
     child.once("exit", resolve);
@@ -310,7 +311,7 @@ export const startReference = async ({
     const timer = setTimeout(() => {
       reject(
         new Error(
-          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped. It printed:\n${printed.join("")}`
+          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped. It printed:\n${inert(printed.join(""))}`
         )
       );
     }, readyMs);
@@ -331,7 +332,7 @@ export const startReference = async ({
       report?.({ kind: "output", data: { stream: "stdout", line } });
 
       if (LOG_LEVEL !== undefined) {
-        process.stderr.write(`${line}\n`);
+        process.stderr.write(`${inert(line)}\n`);
       }
     });
     child.once("exit", (code) => {
@@ -339,7 +340,7 @@ export const startReference = async ({
         clearTimeout(timer);
         reject(
           new Error(
-            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${printed.join("")}`
+            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${inert(printed.join(""))}`
           )
         );
       }

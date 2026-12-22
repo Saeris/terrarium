@@ -110,6 +110,8 @@ When a run goes red, a failing test's output carries what went wrong in the sand
   with: { name: terrarium-events, path: .terrarium/events.jsonl }
 ```
 
+GitHub's runner reads a job's log for [workflow commands](https://docs.github.com/actions/reference/workflow-commands-for-github-actions), such as `::error::`, and what a service answered can look like one. So under GitHub Actions (`GITHUB_ACTIONS`), what the CLI, a failing test's evidence, the `TERRARIUM_*_LOG` settings and Terrarium's errors quote from outside is printed with any command in it broken up: `##[` as `##\u005b`, `::` at the start of a line as `\u003a:`, and a carriage return by itself as `\r`. The log itself keeps what was said, and so do `formatEvent` and `formatSummary`: a test that prints their lines prints them as they are.
+
 ### In a browser, with Playwright
 
 ```ts
