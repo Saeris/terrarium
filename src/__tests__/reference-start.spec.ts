@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { startReference } from "../engines/reference";
 import type { Reporter } from "../events";
+import { createTerrarium } from "../terrarium";
 
 /**
  * The reference PDS runs in a process of its own, which the sandbox starts and waits on until it says it's ready. Whatever that process does on the way, the process holding the sandbox has to carry on: a line it prints mustn't crash it, a start that never finishes mustn't hang it, and one that fails mustn't leave its data behind. A stand-in child says what each case needs, in place of `@atproto/pds`.
@@ -104,4 +105,42 @@ describe("the reference PDS's process, starting", () => {
     expect(pid).toBeGreaterThan(0);
     expect(() => process.kill(pid, 0)).toThrow();
   }, 20_000);
+
+  // A test that fails or is cancelled while the reference PDS loads, which has taken over a minute, goes on to its `afterAll`: waiting there for the start to finish runs past the hook's limit, and Vitest leaves the process running.
+  it("is stopped at once when the sandbox is disposed, rather than waited for", async () => {
+    child.mode = "loading";
+
+    const terrarium = await createTerrarium();
+    const starting = Promise.allSettled([terrarium.startReferencePds()]);
+    let line: string | undefined;
+
+    await vi.waitFor(
+      async () => {
+        const [said] = await terrarium.events.list({ kinds: ["output"] });
+
+        line = said?.kind === "output" ? said.data.line : undefined;
+        expect(line).toBeDefined();
+      },
+      { timeout: 15_000 }
+    );
+
+    const asked = performance.now();
+
+    await terrarium.dispose();
+
+    // Well short of the five seconds it's given to stop on its own once it's ready, when it may have something to write.
+    expect(performance.now() - asked).toBeLessThan(4000);
+    await expect(starting).resolves.toMatchObject([
+      {
+        reason: { message: expect.stringMatching(/pds:reference.*disposed/su) }
+      }
+    ]);
+
+    const pid = Number(
+      /as process (?<pid>\d+)/u.exec(line ?? "")?.groups?.["pid"]
+    );
+
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  }, 30_000);
 });

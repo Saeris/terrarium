@@ -64,6 +64,8 @@ export interface ReferenceOptions {
   readonly report?: Reporter | undefined;
   /** How long it has to say it's ready before its start is given up on. `READY_MS` when left out. */
   readonly readyMs?: number | undefined;
+  /** Aborted to give up on its start, which fails with the reason. Once it's ready, `dispose` stops it. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface ReferenceEngine {
@@ -191,7 +193,8 @@ export const startReference = async ({
   control,
   dir,
   report,
-  readyMs = READY_MS
+  readyMs = READY_MS,
+  signal
 }: ReferenceOptions): Promise<ReferenceEngine> => {
   if (!hasMsw()) {
     throw new Error(
@@ -286,23 +289,25 @@ export const startReference = async ({
     }
   });
 
-  // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung.
+  // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung. One that never got as far as ready is signalled at once: until it has loaded it doesn't hear its input close, and it has nothing to finish.
   starting.defer(async () => {
     stopping = true;
     child.stdin?.end();
 
+    const grace = ready ? 5000 : 0;
     const timeout = setTimeout(() => {
       child.kill();
-    }, 5000);
+    }, grace);
     const kill = setTimeout(() => {
       child.kill("SIGKILL");
-    }, 6000);
+    }, grace + 1000);
 
     await exited;
     clearTimeout(timeout);
     clearTimeout(kill);
   });
 
+  signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     // Read to the end, not just to the ready line: a pipe nobody reads fills up and stops the PDS mid-write.
     const lines = createInterface({ input: child.stdout ?? process.stdin });
@@ -314,6 +319,11 @@ export const startReference = async ({
         )
       );
     }, readyMs);
+
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(signal.reason as Error);
+    });
 
     lines.on("line", (line) => {
       if (!ready && saysReady(line)) {

@@ -943,6 +943,8 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 
 `dispose()`, which the end of an `await using` scope calls, stops every PDS and lets go of every port, but a program can't wait for it on Ctrl+C while a Cirrus account is running. Miniflare, which runs each Cirrus's `workerd`, listens for SIGINT, SIGTERM and SIGHUP in the process from the first one on, and on any of them stops every `workerd` and ends the process there and then, with 130, 143 or 129. So a handler of the program's own, to close its browsers before the sandbox, say, runs only as far as its first `await` if it was added before the sandbox started, and not at all if it was added after. Miniflare has no option to leave the signal to the program. Nothing is left running either way: Miniflare stops `workerd` when the process exits, and the reference PDS stops when the process that started it does.
 
+If something won't stop, such as a PDS whose temporary directory another program has open, `dispose()` lets go of everything else before it rejects, with an `AggregateError` naming each that didn't. A reference PDS that's still starting is stopped at once, and whatever was waiting on it is told the sandbox was disposed.
+
 ## 🎛 Configuration
 
 | Option                               | Vite plugin       | CLI                 | Default                                                        |

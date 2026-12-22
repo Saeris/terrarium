@@ -861,6 +861,8 @@ export const createTerrarium = async ({
       );
     }
   };
+  /** Aborted by `dispose`, for a start that would otherwise hold it up. */
+  const stopping = new AbortController();
   /** Starts under way, which `dispose` waits for: each then finds the sandbox disposing, and stops what it started rather than leave it running. */
   const underway = new Set<Promise<unknown>>();
   const track = async <T>(starting: Promise<T>): Promise<T> => {
@@ -1461,7 +1463,8 @@ export const createTerrarium = async ({
             : name === DEFAULT_REFERENCE_PDS
               ? resolve(dir, "reference")
               : resolve(dir, "reference-pdses", name),
-        report
+        report,
+        signal: stopping.signal
       });
 
       starting.defer(async () => engine.dispose());
@@ -1866,18 +1869,37 @@ export const createTerrarium = async ({
     });
     // Its subscribers are told first, as a server's clients are when it goes.
     jetstream.close();
+    // Given up on rather than waited out: a reference PDS may be a minute from ready.
+    stopping.abort(new Error("the sandbox was disposed before it was ready."));
     await Promise.allSettled(underway);
+
+    /** What wouldn't stop, and why. Everything else is let go of first: one that won't mustn't leave the rest running, or a port listening that keeps the process from ever exiting. */
+    const failures: Error[] = [];
+
     await Promise.all(
       [...engines.values()].map(async (engine) => {
-        await engine.dispose();
-        note({
-          kind: "lifecycle",
-          from: engine.component,
-          data: { state: "stopped" }
-        });
+        try {
+          await engine.dispose();
+          note({
+            kind: "lifecycle",
+            from: engine.component,
+            data: { state: "stopped" }
+          });
+        } catch (error) {
+          const message = `${engine.component} didn't stop cleanly: ${error instanceof Error ? error.message : String(error)}`;
+
+          failures.push(new Error(message, { cause: error }));
+          note({
+            kind: "lifecycle",
+            from: engine.component,
+            failed: true,
+            data: { state: "stopped", message }
+          });
+        }
       })
     );
     engines.clear();
+    // Closing a listener never fails.
     await Promise.all(
       [...references.values()].map(async (starting) =>
         (await starting.catch(() => undefined))?.api.close()
@@ -1890,6 +1912,13 @@ export const createTerrarium = async ({
       data: { state: "stopped" }
     });
     events.flush();
+
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures,
+        `The sandbox was disposed, but ${failures.map(({ message }) => message).join("; ")}`
+      );
+    }
   });
 
   const terrarium: Terrarium = {
