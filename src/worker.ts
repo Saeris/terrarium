@@ -8,6 +8,7 @@ import {
   refuse,
   type Unowned
 } from "./hosts";
+import { redirectedHeaders } from "./redirect";
 
 /**
  * Terrarium inside a Worker, while it's being developed: `enter` points the Worker's own `fetch` at a running sandbox, as `@saeris/terrarium/register` points a Node process's. A Worker makes its requests from `workerd`, where nothing that patches Node reaches, and a dev server such as `@cloudflare/vite-plugin`'s gives no way to Miniflare's `outboundService`, so the Worker asks the sandbox itself: what it sends to the sandbox's addresses goes to the sandbox's control API, and everything else where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine.
@@ -33,7 +34,7 @@ const MAX_REDIRECTS = 20;
 
 const REDIRECTS: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
-/** Where a redirect the sandbox answered `request` with sends it, as `fetch` would ask for it: a 303, and a POST answered with a 301 or 302, is asked for again with GET and no body. */
+/** Where a redirect the sandbox answered `request` with sends it, as `fetch` would ask for it: a 303, and a POST answered with a 301 or 302, is asked for again with GET and no body, and one that changes origin without its credentials. */
 const redirected = (
   request: Request,
   answer: Response,
@@ -44,7 +45,8 @@ const redirected = (
     answer.status === 303
       ? request.method !== "HEAD"
       : [301, 302].includes(answer.status) && request.method === "POST";
-  const headers = new Headers(request.headers);
+  const to = new URL(location, request.url);
+  const headers = redirectedHeaders(request.headers, request.url, to);
 
   if (reads) {
     for (const name of ["content-length", "content-type"]) {
@@ -52,7 +54,7 @@ const redirected = (
     }
   }
 
-  return new Request(new URL(location, request.url), {
+  return new Request(to, {
     method: reads ? "GET" : request.method,
     headers,
     redirect: request.redirect,
@@ -112,14 +114,13 @@ export const enter = ({
         ? undefined
         : await request.clone().arrayBuffer();
 
-    // One of the sandbox's addresses, answered by the sandbox, its redirects followed as the request asked. Each hop is routed again, since a redirect may leave the sandbox.
-    if (isSandboxAddress(url)) {
-      const answer = await ask(
-        request.url,
-        request.method,
-        request.headers,
-        body
-      );
+    const owned = isSandboxAddress(url);
+
+    // One of the sandbox's addresses, answered by the sandbox, its redirects followed as the request asked. Each hop is routed again, since a redirect may leave the sandbox. So may one from this machine, which `fetch` would follow out by itself, so when nothing may leave, its redirects are followed here too.
+    if (owned || (unowned === "refuse" && !outside(url))) {
+      const answer = await (owned
+        ? ask(request.url, request.method, request.headers, body)
+        : network(new Request(request, { redirect: "manual" })));
       const location = answer.headers.get("location");
 
       if (
@@ -162,7 +163,7 @@ export const enter = ({
       }
     }
 
-    return unowned === "refuse" && outside(url)
+    return unowned === "refuse"
       ? new Response(refuse(request.url), { status: 502 })
       : network(request);
   };

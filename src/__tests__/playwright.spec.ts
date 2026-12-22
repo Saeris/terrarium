@@ -1,5 +1,10 @@
+import dns from "node:dns";
 import { existsSync } from "node:fs";
-import { createServer } from "node:http";
+import {
+  createServer,
+  type IncomingHttpHeaders,
+  type Server as HttpServer
+} from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,7 +15,7 @@ import {
 } from "@atcute/identity-resolver";
 import { MemoryStore, OAuthClient } from "@atcute/oauth-node-client";
 import { chromium, type Browser, type BrowserContext } from "playwright-core";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { launchOptions, route, signIn } from "../playwright";
 import { startServer, type Server } from "../server";
 import { createTerrarium, type Account, type Terrarium } from "../terrarium";
@@ -418,6 +423,175 @@ describe("terrarium inside a Playwright browser", () => {
 
     await strict.close();
     local.close();
+  });
+
+  // Playwright can't route a request that follows a redirect inside `fetch`, so `route` follows it from this process, where nothing but `route` itself keeps it off the network, or keeps what the page sent one server from the next.
+  describe("a redirect inside fetch that leaves the sandbox", () => {
+    const OUTSIDE = "outside.example.org";
+    /** What reached the server standing in for the internet: a listener on this machine, at a public name only this process's own lookups know. */
+    const arrived: IncomingHttpHeaders[] = [];
+    let internet: HttpServer;
+    let outside: string;
+
+    beforeAll(async () => {
+      internet = createServer((request, response) => {
+        arrived.push(request.headers);
+        response.end("outside");
+      });
+      await new Promise<void>((resolve) => {
+        internet.listen(0, "127.0.0.1", resolve);
+      });
+      outside = `http://${OUTSIDE}:${String((internet.address() as AddressInfo).port)}`;
+
+      const { lookup } = dns;
+
+      vi.spyOn(dns, "lookup").mockImplementation(
+        (name: string, ...rest: unknown[]) => {
+          Reflect.apply(lookup, dns, [
+            name === OUTSIDE ? "127.0.0.1" : name,
+            ...rest
+          ]);
+        }
+      );
+
+      const credentials = async (request: Request): Promise<Response> =>
+        Response.json({
+          authorization: request.headers.get("authorization"),
+          cookie: request.headers.get("cookie"),
+          proxy: request.headers.get("proxy-authorization")
+        });
+
+      terrarium.mount("leaving.example.internal", async (request) => {
+        const { pathname, searchParams } = new URL(request.url);
+
+        return pathname === "/to"
+          ? new Response(null, {
+              status: 302,
+              headers: { location: searchParams.get("url") ?? "" }
+            })
+          : credentials(request);
+      });
+      terrarium.mount("beside.example.internal", credentials);
+    });
+
+    afterAll(async () => {
+      vi.restoreAllMocks();
+      await new Promise((resolve) => {
+        internet.close(resolve);
+      });
+    });
+
+    /** What a page signed in to an app gets when it asks the app for something the app says is at `to`. */
+    const ask = async (
+      from: BrowserContext,
+      to: string
+    ): Promise<{ status: number; text: string }> => {
+      await from.addCookies([
+        {
+          name: "session",
+          value: "secret",
+          url: "https://leaving.example.internal"
+        }
+      ]);
+
+      const page = await from.newPage();
+
+      await page.goto("https://leaving.example.internal/");
+
+      const answer = await page.evaluate(
+        async (path) => {
+          const response = await fetch(path, {
+            headers: { authorization: "Bearer secret" }
+          });
+
+          return { status: response.status, text: await response.text() };
+        },
+        `/to?url=${encodeURIComponent(to)}`
+      );
+
+      await page.close();
+
+      return answer;
+    };
+
+    it("is refused as a request straight there is, when the page is kept off the internet", async () => {
+      const said = vi.spyOn(console, "error").mockImplementation(() => {
+        // Heard here, not printed.
+      });
+      const strict = await browser.newContext();
+      const mark = terrarium.events.mark("a redirect out");
+
+      arrived.length = 0;
+
+      try {
+        await route(strict, terrarium, { unowned: "refuse" });
+
+        const refusal = `Terrarium refused a request to ${outside}, which it doesn't own.`;
+
+        await expect(ask(strict, `${outside}/out`)).resolves.toEqual({
+          status: 502,
+          text: refusal
+        });
+        expect(arrived).toEqual([]);
+        expect(said).toHaveBeenCalledWith(refusal);
+        await expect(
+          terrarium.events.list({ since: mark.seq, component: "playwright" })
+        ).resolves.toContainEqual(
+          expect.objectContaining({
+            to: "refused",
+            failed: true,
+            data: expect.objectContaining({
+              url: `${outside}/out`,
+              status: 502
+            })
+          })
+        );
+      } finally {
+        said.mockRestore();
+        await strict.close();
+      }
+    });
+
+    it("reaches this machine, where the app's other services are, even then", async () => {
+      const strict = await browser.newContext();
+
+      try {
+        await route(strict, terrarium, { unowned: "refuse" });
+        await expect(
+          ask(strict, outside.replace(OUTSIDE, "127.0.0.1"))
+        ).resolves.toEqual({ status: 200, text: "outside" });
+      } finally {
+        await strict.close();
+      }
+    });
+
+    it("goes to the network by default, without the credentials the page sent the app", async () => {
+      arrived.length = 0;
+
+      await expect(ask(context, `${outside}/out`)).resolves.toEqual({
+        status: 200,
+        text: "outside"
+      });
+      expect(arrived).toHaveLength(1);
+      expect(arrived[0]).not.toHaveProperty("authorization");
+      expect(arrived[0]).not.toHaveProperty("cookie");
+    });
+
+    it("keeps credentials on the app's own origin, and drops them on the way to another of the sandbox's", async () => {
+      const landing = async (origin: string): Promise<unknown> =>
+        JSON.parse((await ask(context, `${origin}/credentials`)).text);
+
+      await expect(
+        landing("https://leaving.example.internal")
+      ).resolves.toEqual({
+        authorization: "Bearer secret",
+        cookie: "session=secret",
+        proxy: null
+      });
+      await expect(landing("https://beside.example.internal")).resolves.toEqual(
+        { authorization: null, cookie: null, proxy: null }
+      );
+    });
   });
 
   // A page that reaches the real network, or is kept from it, says nothing of it: the sandbox's event log has to.
