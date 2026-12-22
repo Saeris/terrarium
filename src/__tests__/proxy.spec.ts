@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
+import type { IncomingMessage } from "node:http";
 import { connect, createServer, Socket, type Server } from "node:net";
 import { createInterface } from "node:readline";
+import { buffer } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   connect as tlsConnect,
@@ -410,6 +412,41 @@ describe("an answer the proxy has yet to deliver", () => {
       jetstream.close();
       await streamed.body?.cancel();
     }
+  }, 30_000);
+});
+
+describe("jetstream through the proxy for browsers", () => {
+  // As Bluesky's does, so a client that reads the refusal reads the same one here, and a page's socket fails to open rather than opening and closing.
+  it("refuses a cursor older than it keeps before the socket opens", async () => {
+    await using terrarium = await createTerrarium();
+    await using proxy = await startProxy(terrarium, {
+      host: "127.0.0.1",
+      port: 0,
+      upgrade: () => {
+        throw new Error("It opened.");
+      }
+    });
+    const socket = await tunnel(proxy, `${JETSTREAM}:443`);
+    const subscriber = new WebSocket(
+      `wss://${JETSTREAM}/xrpc/network.bsky.jetstream.subscribeEvents?cursor=0`,
+      {
+        createConnection: () =>
+          tlsConnect({ socket, servername: JETSTREAM, ca: proxy.ca })
+      }
+    );
+    const refused = await new Promise<IncomingMessage>((resolve, reject) => {
+      subscriber.once("unexpected-response", (_, response) => {
+        resolve(response);
+      });
+      subscriber.once("error", reject);
+    });
+
+    expect(refused.statusCode).toBe(400);
+    expect(JSON.parse((await buffer(refused)).toString())).toMatchObject({
+      error: "CursorTooOld"
+    });
+    // Answered, not left waiting on a connection that has gone.
+    await expect.poll(() => terrarium.events.inFlight()).toEqual([]);
   }, 30_000);
 });
 

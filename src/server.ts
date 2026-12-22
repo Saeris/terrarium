@@ -3,7 +3,7 @@ import type { WebSocket } from "ws";
 import { createApps, type Apps } from "./apps";
 import { control } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
-import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { once } from "./lifetime";
 import type { Proxy } from "./proxy";
 import {
@@ -145,7 +145,12 @@ export const startServer = async ({
   const jetstream = starting.use(
     await serve(
       async (request) => terrarium.fetch(request, { from: "local" }),
-      { host, port: ports.jetstream, upgrade: subscribe }
+      {
+        host,
+        port: ports.jetstream,
+        upgrade: subscribe,
+        refuses: (url) => refusal(terrarium.jetstream, url) !== undefined
+      }
     )
   );
   // All started: the server owns them now, and closes them, its listeners first and the sandbox last.

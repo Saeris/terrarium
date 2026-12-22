@@ -4,7 +4,7 @@ import type { JetstreamClient, JetstreamConnection } from "./jetstream-socket";
 /**
  * Jetstream's v2 stream, `network.bsky.jetstream.subscribeEvents`: the same events as `/subscribe`, in the lexicon's shape. Each frame is `{ $type: "message", payload }`, every event carries a `seq` to resume from, and the filters are `kinds`, `dids` and `collections`. It's server-push only.
  *
- * Where Bluesky's refuses a request with an HTTP 400 before the socket opens (`CursorTooOld`, `InvalidRequest`), this one has already opened it, so it closes it at once with code 1008 and the error's name and message as the reason. Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes` (ignored), and `#sync` events, which the sandbox's PDSes don't send.
+ * Where Bluesky's refuses a request with an HTTP 400 before the socket opens (`CursorTooOld`, `InvalidRequest`), so does this one wherever it's asked over HTTP (`refusal`): a plain request, the local port, the proxy for browsers and a Worker. An interceptor inside the page or process under test has already opened the socket, so there it's closed at once with code 1008 and the error's name and message as the reason. Not emulated: compression (`zstdDictionary` is refused), `maxMessageSizeBytes` (ignored), and `#sync` events, which the sandbox's PDSes don't send.
  */
 
 export const SUBSCRIBE_EVENTS = "/xrpc/network.bsky.jetstream.subscribeEvents";
@@ -81,15 +81,15 @@ const askedFor = (url: URL, jetstream: Jetstream): Asked | Refused => {
   };
   const cursor = query.get("cursor");
 
-  if (cursor === null) {
+  if (cursor === null || cursor === "") {
     return { filter };
   }
 
   const position = Number(cursor);
   const { floor, next, since } = jetstream.history;
 
-  if (!Number.isSafeInteger(position)) {
-    return invalid(`cursor is an integer, not ${cursor}.`);
+  if (!Number.isSafeInteger(position) || position < 0) {
+    return invalid(`cursor is an integer from 0, not ${cursor}.`);
   }
 
   if (position >= TIMESTAMP) {
@@ -122,6 +122,20 @@ const askedFor = (url: URL, jetstream: Jetstream): Asked | Refused => {
   }
 
   return { filter: { ...filter, seq: position } };
+};
+
+/** How v2 refuses a request, as Bluesky's does before the socket opens: an HTTP 400 with the error by name, which a client that can't read why a socket failed asks for first with a plain `GET`. Undefined when it takes the request, and for any other path. */
+export const refusal = (
+  jetstream: Jetstream,
+  url: URL
+): Response | undefined => {
+  if (url.pathname !== SUBSCRIBE_EVENTS) {
+    return undefined;
+  }
+
+  const asked = askedFor(url, jetstream);
+
+  return "error" in asked ? Response.json(asked, { status: 400 }) : undefined;
 };
 
 /** An event as v2's lexicon has it. */

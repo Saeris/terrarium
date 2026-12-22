@@ -51,6 +51,9 @@ const socketFrameSchema = v.object({
   connection: v.object({ client: v.object({ url: v.instance(URL) }) })
 });
 
+/** How Jetstream's v2 stream refuses a request. */
+const refusalSchema = v.object({ error: v.string(), message: v.string() });
+
 /** The records in a DNS-over-HTTPS answer, each a quoted string. */
 const dohAnswerSchema = v.object({
   Answer: v.optional(v.array(v.object({ data: v.string() })))
@@ -78,6 +81,24 @@ const isJetstreamUpgrade = (options: unknown): options is RequestOptions => {
         String(value).toLowerCase() === "websocket"
     )
   );
+};
+
+/** Why the sandbox's Jetstream refused a socket at `address`, in a close reason's 123 bytes: what it answers a plain `GET` there. Undefined when it didn't refuse it. */
+const whyRefused = async (address: URL): Promise<string | undefined> => {
+  const url = new URL(address);
+
+  url.protocol = "http:";
+
+  try {
+    const { error, message } = v.parse(
+      refusalSchema,
+      await (await fetch(url)).json()
+    );
+
+    return `${error}: ${message}`.slice(0, 123);
+  } catch {
+    return undefined;
+  }
 };
 
 /** The TLS session Mock Service Worker makes up for each connection it answers: what it ends with, alone or inside the wrapping Node gives the sessions it hands out. */
@@ -225,13 +246,17 @@ export const intercept = async ({
         ? [
             jetstream.addEventListener("connection", ({ client }) => {
               // The same path and query on the sandbox's own Jetstream port.
-              const upstream = new WebSocket(
-                new URL(
-                  `${client.url.pathname}${client.url.search}`,
-                  jetstreamUrl
-                )
+              const address = new URL(
+                `${client.url.pathname}${client.url.search}`,
+                jetstreamUrl
               );
+              const upstream = new WebSocket(address);
+              /** Whether it ended in an error, as one refused over HTTP does: Mock Service Worker has said it's open by then. */
+              let errored = false;
 
+              upstream.addEventListener("error", () => {
+                errored = true;
+              });
               upstream.addEventListener(
                 "message",
                 (event: { data: unknown }) => {
@@ -242,11 +267,18 @@ export const intercept = async ({
               upstream.addEventListener(
                 "close",
                 ({ code, reason }: { code: number; reason: string }) => {
-                  if (code === 1005 || code === 1006) {
-                    client.close();
-                  } else {
-                    client.close(code, reason);
-                  }
+                  void (async (): Promise<void> => {
+                    // The client's is open already, so it's told why as one in the sandbox's own process is.
+                    const why = errored ? await whyRefused(address) : undefined;
+
+                    if (why !== undefined) {
+                      client.close(1008, why);
+                    } else if (code === 1005 || code === 1006) {
+                      client.close();
+                    } else {
+                      client.close(code, reason);
+                    }
+                  })();
                 }
               );
               client.addEventListener("message", ({ data }) => {

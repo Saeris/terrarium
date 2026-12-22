@@ -1,11 +1,13 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { setupServer } from "msw/node";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { WebSocket as WsWebSocket } from "ws";
 import { intercept } from "../intercept";
 import { createJetstream, type Jetstream } from "../jetstream";
-import { subscribeEvents } from "../jetstream-v2";
+import { refusal, subscribeEvents } from "../jetstream-v2";
 import { handlers } from "../msw";
 import { startServer } from "../server";
 import {
@@ -136,6 +138,31 @@ const firstOn = async (socket: WebSocket): Promise<Frame | Closed> =>
     });
   });
 
+/** What a server answers the `ws` package's upgrade with, when it won't open the socket: what `@atproto/ws-client` reads a refusal from. */
+const refusedOn = async (
+  url: string
+): Promise<{ status: number | undefined; body: unknown }> =>
+  new Promise((resolve, reject) => {
+    const socket = new WsWebSocket(url);
+
+    socket.on("unexpected-response", (_, response) => {
+      void (async (): Promise<void> => {
+        resolve({
+          status: response.statusCode,
+          body: JSON.parse((await buffer(response)).toString())
+        });
+        socket.terminate();
+      })();
+    });
+    socket.on("open", () => {
+      socket.terminate();
+      reject(new Error("It opened."));
+    });
+    socket.on("error", () => {
+      // Hung up on, above, before it opened.
+    });
+  });
+
 describe("jetstream's v2 stream", () => {
   let terrarium: Terrarium;
   let alice: Account;
@@ -253,6 +280,33 @@ describe("jetstream's v2 stream", () => {
     expect(feed.frames).toEqual([]);
   });
 
+  // A client can't read why its socket failed, so one that has to know, as Contrail does before it reads on from its cursor, asks first with a plain `GET`: 426 is a cursor it can open with, and `CursorTooOld` says to backfill what it missed. Answered 426 whatever the cursor, its way back from having missed events never ran in a sandbox.
+  it.for([
+    ["cursor=0", 400, "CursorTooOld"],
+    ["cursor=-5", 400, "InvalidRequest"],
+    ["cursor=1.5", 400, "InvalidRequest"],
+    ["wantedDids=did:plc:x", 400, "InvalidRequest"],
+    ["cursor=1", 426, undefined],
+    ["cursor=", 426, undefined],
+    ["kinds=commit", 426, undefined]
+  ] as const)(
+    "answers a plain GET with %s as it would refuse the socket, %i",
+    async ([query, status, error]) => {
+      const response = await terrarium.fetch(
+        `${V2.replace("wss:", "https:")}?${query}`
+      );
+
+      expect(response.status).toBe(status);
+
+      if (error !== undefined) {
+        await expect(response.json()).resolves.toEqual({
+          error,
+          message: expect.any(String)
+        });
+      }
+    }
+  );
+
   it("resumes from a time, as the first event at or after it", async () => {
     const since = Date.now() * 1000;
 
@@ -334,6 +388,16 @@ describe("jetstream's v2 stream", () => {
         "OutdatedCursor"
       ]);
       expect(notices(jetstream, oldest)).toEqual([]);
+
+      // By seq, the one it dropped is refused, naming the oldest it can resume from, and that one isn't.
+      const tooOld = refusal(jetstream, new URL(`${V2}?cursor=1`));
+
+      expect(tooOld?.status).toBe(400);
+      await expect(tooOld?.json()).resolves.toEqual({
+        error: "CursorTooOld",
+        message: "The oldest event kept is seq 2."
+      });
+      expect(refusal(jetstream, new URL(`${V2}?cursor=2`))).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 5 });
     }
@@ -486,9 +550,15 @@ describe("jetstream's v2 stream", () => {
       });
       socket.close();
 
+      // Open before the sandbox hears of it, so closed with why, as under Mock Service Worker.
       await expect(firstOn(new WebSocket(`${V2}?cursor=0`))).resolves.toEqual({
         code: 1008,
         reason: expect.stringMatching(/^CursorTooOld: /u)
+      });
+      // The `ws` package's goes to the sandbox's port itself, and is refused before it opens, as on the network.
+      await expect(refusedOn(`${V2}?cursor=0`)).resolves.toEqual({
+        status: 400,
+        body: { error: "CursorTooOld", message: expect.any(String) }
       });
     } finally {
       interception.close();
