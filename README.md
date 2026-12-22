@@ -424,7 +424,7 @@ await page.goto(app.url); // with route(context, terrarium)
 
 ### Keeping everything off the network
 
-By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To catch a test that reaches for the network, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through.
+By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To catch a test that reaches for the network, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through, except from a Worker given `outbound` or started by `startWranglerApp`, where those are refused too.
 
 | Where                | How                                                              |
 | -------------------- | ---------------------------------------------------------------- |
