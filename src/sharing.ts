@@ -56,6 +56,13 @@ everywhere[STATE] = state;
 /** How soon after the terminal asks about someone an answer can't yet be about them: it was typed for whoever was asked about before. */
 const TOO_SOON = 300;
 
+/** How long the share's address may take to work before the terminal says it's still to come. */
+const SLOW = 20_000;
+
+/** How long Cloudflare takes to give an address, as it's been seen to, for whoever is waiting on one. */
+const HOW_LONG =
+  "which has taken anywhere from under a minute to over ten minutes";
+
 /** What's thrown at whoever was opening a share that was stopped meanwhile, which is no failure. */
 const STOPPED = new Error(
   "terrarium: the share was stopped before it was open."
@@ -87,7 +94,7 @@ export const current = (): Share | undefined => state.share;
 export const sharedAt = (): string | undefined => state.at;
 
 /** An invitation, beside the dev server's addresses: the one secret of the share's ever printed, since it's for the developer to give out. */
-const announce = ({ url, uses, expires }: Invitation, ready = true): void => {
+const announce = ({ url, uses, expires }: Invitation): void => {
   const good =
     uses === Infinity
       ? "for anyone you admit"
@@ -100,7 +107,7 @@ const announce = ({ url, uses, expires }: Invitation, ready = true): void => {
       : `until ${new Date(expires).toLocaleTimeString()}`;
 
   state.latest?.server.config.logger.info(
-    `  ${styleText("green", "➜")}  ${styleText("bold", "Shared")}: ${styleText("cyan", url)} ${styleText("dim", `(an invitation, good ${good}, ${until}: whoever you let in reaches the whole sandbox, and the project's source${ready ? "" : ". Its address isn't answering yet, and may take a few more seconds"})`)}`
+    `  ${styleText("green", "➜")}  ${styleText("bold", "Shared")}: ${styleText("cyan", url)} ${styleText("dim", `(an invitation, good ${good}, ${until}: whoever you let in reaches the whole sandbox, and the project's source)`)}`
   );
 };
 
@@ -175,6 +182,13 @@ const tell = (event: ShareEvent): void => {
 
       return;
     }
+    case "delayed": {
+      say(
+        `${who(event.viewer)} was sent to ${event.host}, whose address Cloudflare hasn't finished publishing, ${HOW_LONG}. They're on a page that goes on to it by itself once it works.`
+      );
+
+      return;
+    }
     case "knocking": {
       const asked = waiting().find(({ id }) => id === state.asked?.id);
 
@@ -227,7 +241,7 @@ const tell = (event: ShareEvent): void => {
   askNext();
 };
 
-/** Share `host`'s dev server through cloudflared, and print an invitation once its address can be opened. */
+/** Share `host`'s dev server through cloudflared, and make and print an invitation once its address has been seen to work, however long that takes, unless the share is stopped first. */
 export const startSharing = async (
   host: Host | undefined,
   config: ShareConfig
@@ -251,7 +265,6 @@ export const startSharing = async (
     );
   }
 
-  let ready = false;
   // Imported with what's made of it, so there's a share from here on, for another start to find and a stop to stop.
   const { share } = await import("./share");
 
@@ -262,18 +275,16 @@ export const startSharing = async (
   const opening = share({
     inside: () => state.host?.inside,
     faces: async (given) => {
-      const [{ through }, { cloudflared }, { resolves }] = await Promise.all([
-        import("./transport"),
-        import("./cloudflared"),
-        import("./resolving")
-      ]);
-      const found = await through(
-        cloudflared({ command: config.cloudflared, resolves })
+      const [{ through }, { cloudflared }, { answers, resolves }] =
+        await Promise.all([
+          import("./transport"),
+          import("./cloudflared"),
+          import("./resolving")
+        ]);
+
+      return through(
+        cloudflared({ command: config.cloudflared, resolves, answers })
       )(given);
-
-      ({ ready } = found);
-
-      return found;
     },
     ...(config.approval !== undefined && { approval: config.approval }),
     ...(config.sessionExpiresIn !== undefined && {
@@ -284,8 +295,14 @@ export const startSharing = async (
 
   Object.assign(state, { share: opening, config, host, asked: undefined });
   say(
-    "opening a tunnel to share the dev server, which takes a few seconds to be reachable…"
+    "opening a tunnel to share the dev server: an invitation is printed here once its address works…"
   );
+
+  const slow = setTimeout(() => {
+    say(
+      `Cloudflare hasn't finished publishing the share's address yet, ${HOW_LONG}. The invitation will be printed here once it works.`
+    );
+  }, SLOW);
 
   try {
     await opening.open();
@@ -294,7 +311,7 @@ export const startSharing = async (
       throw STOPPED;
     }
 
-    announce(opening.invite(config.invite), ready);
+    announce(opening.invite(config.invite));
 
     return opening;
   } catch (error) {
@@ -305,16 +322,29 @@ export const startSharing = async (
     state.share = undefined;
     await opening.close();
     throw error;
+  } finally {
+    clearTimeout(slow);
   }
+};
+
+/** The share, if anyone can be invited to it: not while its address doesn't work yet, since whoever opened a link to it would be told there's no such place, and go on being told so for a while after there is. */
+const inviting = (): Share => {
+  const { share } = state;
+
+  if (share?.state !== "open") {
+    throw new Error(
+      share?.state === "opening"
+        ? "terrarium: the share's address doesn't work yet, so nobody can be invited to it: an invitation will be printed once it does."
+        : "terrarium: nothing is shared, so nobody is invited."
+    );
+  }
+
+  return share;
 };
 
 /** Take back every invitation still out, turn away everyone waiting, and print another: for a link that's got to someone it shouldn't have. */
 export const replaceInvitation = (): Invitation => {
-  const { share } = state;
-
-  if (share?.state !== "open") {
-    throw new Error("terrarium: nothing is shared, so nobody is invited.");
-  }
+  const share = inviting();
 
   // By whatever link, one that's used up or out of date included: there's no telling who else has it.
   const gone = waiting();
@@ -476,11 +506,7 @@ const shortcuts = (): Array<CLIShortcut<ViteDevServer>> => {
       key: "i",
       description: "invite someone else to the share",
       run: () => {
-        if (state.share?.state === "open") {
-          announce(state.share.invite(configNow().invite));
-        } else {
-          say("nothing is shared yet, so there's nothing to invite anyone to.");
-        }
+        announce(inviting().invite(configNow().invite));
       }
     },
     {

@@ -87,9 +87,9 @@ export interface ShareConfig {
 export interface Sharing {
   /** The share open now, if one is. */
   readonly current: Share | undefined;
-  /** Share the dev server, once it's listening, and print an invitation to it. */
+  /** Share the dev server, once it's listening, and print an invitation to it. Settled once its address works, which can take minutes: until then `current` is there to close, but invites nobody. */
   start(config?: ShareConfig): Promise<Share>;
-  /** Make every invitation still out no good, turn away everyone waiting, and print a new one: for a link that's got to someone it shouldn't have. Whoever was let in stays. */
+  /** Make every invitation still out no good, turn away everyone waiting, and print a new one: for a link that's got to someone it shouldn't have. Whoever was let in stays. Throws while the share's address doesn't work yet. */
   replaceInvitation(): Invitation;
   /** Close the share open now, if one is. */
   stop(): Promise<void>;

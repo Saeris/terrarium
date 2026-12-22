@@ -4,7 +4,11 @@ import { delimiter, join } from "node:path";
 import type { Opened, Transport } from "./transport";
 
 /**
- * Addresses from Cloudflare's quick tunnels: `cloudflared tunnel --url <target>`, which needs no Cloudflare account and gives each tunnel a random name under `trycloudflare.com`. Cloudflare's edge ends TLS for every tunnel, so Cloudflare can read all that passes through it. A quick tunnel takes up to 200 requests in flight, carries no Server-Sent Events, and is meant for trying things out, with no uptime promised. Terrarium runs the `cloudflared` it's given or finds on `PATH`, and never downloads one, and what it runs is trusted with every request.
+ * Addresses from Cloudflare's quick tunnels: `cloudflared tunnel --url <target>`, which needs no Cloudflare account and gives each tunnel a random name under `trycloudflare.com`. Cloudflare's edge ends TLS for every tunnel, so Cloudflare can read all that passes through it. A quick tunnel takes up to 200 requests in flight, and is meant for trying things out, with no uptime promised. A response that streams, Server-Sent Events or any other, is held back until it ends, so one that never does delivers nothing; a WebSocket passes in 8 to 17 ms a message, and is closed once nothing has been said on it for about 125 seconds.
+ *
+ * cloudflared says where a tunnel is well before it works: Cloudflare has been measured taking from 39 seconds to about 16 minutes to publish the name on one day, and 11 to 21 seconds on others, and answering with errors of its own for 9 to 30 seconds after that. So an address is ready only once cloudflared has said it's connected, the name resolves, and the edge answers through the tunnel (`./resolving`), and never by a time limit.
+ *
+ * Terrarium runs the `cloudflared` it's given or finds on `PATH`, and never downloads one, and what it runs is trusted with every request.
  *
  * It's run on its own terms, not the developer's: a config file of theirs may say where tunnels lead, over whatever `--url` says, and a `TUNNEL_` variable of theirs may rewrite each request's `Host`, both meant for tunnels of their own.
  */
@@ -22,12 +26,18 @@ const CONNECTED = /Registered tunnel connection/u;
 export interface CloudflaredOptions {
   /** The cloudflared to run: its path, or a command that runs it, as `[file, ...arguments]`. Found on `PATH` unless given. */
   readonly command?: string | readonly [string, ...string[]] | undefined;
-  /** Whether a tunnel's name can be looked up yet, waiting for it as long as is worth waiting (`./resolving`). */
+  /** The addresses a tunnel's name has, once it can be looked up (`./resolving`). */
   readonly resolves: (
     hostname: string,
     signal: AbortSignal
-  ) => Promise<boolean>;
-  /** How long a tunnel may take to say where it is, and as long again to be connected, in milliseconds: 30 seconds unless said. */
+  ) => Promise<readonly string[]>;
+  /** Settled once the tunnel answers at those addresses (`./resolving`). */
+  readonly answers: (
+    hostname: string,
+    addresses: readonly string[],
+    signal: AbortSignal
+  ) => Promise<void>;
+  /** How long a tunnel may take to say where it is, in milliseconds: 30 seconds unless said. */
   readonly timeout?: number;
 }
 
@@ -83,6 +93,7 @@ const tail = (said: string): string => {
 export const cloudflared = ({
   command,
   resolves,
+  answers,
   timeout = 30_000
 }: CloudflaredOptions): Transport => ({
   async open(target, abandoned) {
@@ -129,8 +140,18 @@ export const cloudflared = ({
       await exited;
     };
     let said = "";
-    /** Settled once the tunnel is connected, or it's no use waiting any longer. */
-    const connected = Promise.withResolvers<boolean>();
+    /** Settled once the tunnel is connected. */
+    const connected = Promise.withResolvers<undefined>();
+    const read = (chunk: Buffer): void => {
+      said += String(chunk);
+
+      if (CONNECTED.test(said)) {
+        connected.resolve(undefined);
+      }
+    };
+
+    child.stdout.on("data", read);
+    child.stderr.on("data", read);
 
     try {
       const origin = await new Promise<string>((resolve, reject) => {
@@ -141,21 +162,14 @@ export const cloudflared = ({
             )
           );
         }, timeout);
-        const read = (chunk: Buffer): void => {
-          // Kept only until it's connected: after that, what it says is let go.
-          said += String(chunk);
-
+        const look = (): void => {
           const found = ADDRESS.exec(said)?.groups?.["origin"];
 
           if (found !== undefined) {
             clearTimeout(timer);
+            child.stdout.off("data", look);
+            child.stderr.off("data", look);
             resolve(found);
-
-            if (CONNECTED.test(said)) {
-              child.stdout.off("data", read).resume();
-              child.stderr.off("data", read).resume();
-              connected.resolve(true);
-            }
           }
         };
 
@@ -163,8 +177,8 @@ export const cloudflared = ({
           clearTimeout(timer);
           reject(new Error("terrarium: no longer opening a tunnel."));
         });
-        child.stdout.on("data", read);
-        child.stderr.on("data", read);
+        child.stdout.on("data", look);
+        child.stderr.on("data", look);
         child.once("error", (error) => {
           clearTimeout(timer);
           reject(
@@ -183,30 +197,56 @@ export const cloudflared = ({
         });
       });
 
-      const late = setTimeout(() => {
-        connected.resolve(false);
-      }, timeout);
-
-      child.once("exit", () => {
-        connected.resolve(false);
-      });
-      abandoned.addEventListener("abort", () => {
-        connected.resolve(false);
-      });
-
-      const isConnected = await connected.promise;
-
-      clearTimeout(late);
-
       if (abandoned.aborted) {
         throw new Error("terrarium: no longer opening a tunnel.");
       }
 
+      /** Rejected, with why, once there's nothing left to wait for, when whatever is waiting stops. */
+      const ended = Promise.withResolvers<never>();
+      const over = new AbortController();
+      const end = (why: Error): void => {
+        ended.reject(why);
+        over.abort(why);
+      };
+
+      abandoned.addEventListener("abort", () => {
+        end(new Error("terrarium: no longer opening a tunnel."));
+      });
+      child.once("exit", (code, signal) => {
+        end(
+          new Error(
+            `terrarium: ${file} stopped (${signal ?? `exit code ${String(code)}`}) before ${origin} worked.${tail(said)}`
+          )
+        );
+      });
+
+      const works = async (): Promise<void> => {
+        await connected.promise;
+
+        const { hostname } = new URL(origin);
+
+        await answers(
+          hostname,
+          await resolves(hostname, over.signal),
+          over.signal
+        );
+      };
+      const ready = (async (): Promise<void> => {
+        try {
+          await Promise.race([works(), ended.promise]);
+        } finally {
+          // Kept only until then, to show with what went wrong: after that, what it says is let go.
+          child.stdout.off("data", read).resume();
+          child.stderr.off("data", read).resume();
+        }
+      })();
+
+      // Whoever asked for the tunnel may let go of it without waiting, and then nobody hears that it failed.
+      void Promise.allSettled([ready]);
+
       return {
         origin,
-        // cloudflared has the name before anyone can look it up, and a browser sent there too soon says there's no such place.
-        ready:
-          isConnected && (await resolves(new URL(origin).hostname, abandoned)),
+        ready,
         [Symbol.asyncDispose]: stop
       } satisfies Opened;
     } catch (error) {

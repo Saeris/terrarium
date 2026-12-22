@@ -24,15 +24,16 @@ import {
 } from "vite-plus/test";
 import { WebSocket } from "ws";
 import type { Sharing, TerrariumConfig, TerrariumPlugin } from "../config";
-import { resolves } from "../resolving";
+import { answers, type resolves } from "../resolving";
 import { startServer, type Server } from "../server";
 import { terrarium } from "../vite";
 import { PROCESS_HOOK_MS } from "./hooks";
 import { freePorts, sandboxPorts } from "./ports";
 
 vi.mock(import("../resolving"), () => ({
-  // The stand-in's names are nobody's to look up.
-  resolves: vi.fn<typeof resolves>(async () => true)
+  // The stand-in's names are nobody's to look up, nor to ask anything at.
+  resolves: vi.fn<typeof resolves>(async () => ["192.0.2.1"]),
+  answers: vi.fn<typeof answers>(async () => undefined)
 }));
 
 /**
@@ -173,6 +174,34 @@ const terminalOf = (
       }
     }
   );
+};
+
+/** Have the next address take until the test says to work, and the terminal's patience with it be short. */
+const slowly = (): PromiseWithResolvers<undefined> => {
+  const there = Promise.withResolvers<undefined>();
+  const wait = globalThis.setTimeout;
+
+  vi.mocked(answers).mockImplementationOnce(async (_, __, signal) => {
+    const stopped = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        reject(new Error("stopped waiting"));
+      });
+    });
+
+    await Promise.race([there.promise, stopped]);
+  });
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    then: () => void,
+    ms?: number,
+    ...rest: unknown[]
+  ) =>
+    Reflect.apply(wait, globalThis, [
+      then,
+      ms === 20_000 ? 50 : ms,
+      ...rest
+    ])) as typeof setTimeout);
+
+  return there;
 };
 
 describe("sharing a dev server", () => {
@@ -363,7 +392,7 @@ describe("sharing a dev server", () => {
     expect(said()).toContain(
       "(an invitation, good for anyone you admit, while the share is open:"
     );
-    expect(said()).not.toContain("isn't answering yet");
+    expect(said()).not.toContain("hasn't finished publishing");
 
     using press = terminalOf(server);
 
@@ -689,15 +718,98 @@ describe("sharing a dev server", () => {
     }, 60_000);
   });
 
-  it("says so when an address isn't answering by the time it's given out", async () => {
-    vi.mocked(resolves).mockResolvedValueOnce(false);
-    await develop(options({ cloudflared: [...FAKE] }));
-    await invited();
+  describe("while its address doesn't work yet", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
 
-    expect(said()).toContain(
-      "Its address isn't answering yet, and may take a few more seconds"
+    // Cloudflare has taken a quarter of an hour. A link opened before then is dead, and goes on being dead for whoever opened it; and one that's good once, for ten minutes, would run out before it could be used.
+    it("prints no invitation, and makes none for anyone who asks, but says once that it's still to come", async () => {
+      const there = slowly();
+      const { server } = await develop(
+        options({ cloudflared: [...FAKE], approval: false })
+      );
+
+      using press = terminalOf(server);
+
+      await vi.waitFor(() => {
+        expect(said()).toContain(
+          "Cloudflare hasn't finished publishing the share's address yet, which has taken anywhere from under a minute to over ten minutes. The invitation will be printed here once it works."
+        );
+      });
+
+      const { current } = apiOf(server);
+
+      await press("i");
+      await press("n");
+      await vi.waitFor(() => {
+        expect(
+          lines.filter((line) => line.includes("nobody can be invited to it"))
+        ).toHaveLength(2);
+      });
+      expect(() => apiOf(server).replaceInvitation()).toThrow(
+        "the share's address doesn't work yet"
+      );
+      expect(() => current?.invite()).toThrow(
+        "a share that's opening invites nobody"
+      );
+      expect(current?.invitations()).toEqual([]);
+
+      // What asks whether it works yet is refused as anyone is, and nobody hears of it.
+      const before = lines.length;
+
+      await expect(
+        ask(ends(started()[0]!), started()[0]?.host ?? "", "/")
+      ).resolves.toMatchObject({ status: 403 });
+      expect(current?.viewers()).toEqual([]);
+      expect(lines).toHaveLength(before);
+      expect(invitations()).toEqual([]);
+
+      const at = Date.now();
+
+      there.resolve(undefined);
+      await invited();
+
+      const [invitation] = current?.invitations() ?? [];
+
+      expect(invitation?.expires).toBeGreaterThanOrEqual(at + 10 * 60 * 1000);
+      expect(
+        lines.filter((line) => line.includes("hasn't finished publishing"))
+      ).toHaveLength(1);
+    }, 60_000);
+
+    it.each<[string, (server: ViteDevServer) => Promise<void>]>([
+      ["the share", async (server) => apiOf(server).stop()],
+      ["the dev server", async (server) => server.close()]
+    ])(
+      "stops waiting at once when %s is stopped, leaving no tunnel and nothing at the end of one",
+      async (_, stop) => {
+        slowly();
+
+        const { server } = await develop(options({ cloudflared: [...FAKE] }));
+
+        await vi.waitFor(() => {
+          expect(started()).toHaveLength(1);
+          expect(vi.mocked(answers).mock.lastCall?.[0]).toBe(
+            started()[0]?.host
+          );
+        });
+
+        const [tunnel] = started();
+
+        await stop(server);
+
+        expect(started().filter(alive)).toEqual([]);
+        await expect(
+          ask(ends(tunnel!), tunnel?.host ?? "", "/")
+        ).resolves.toMatchObject({ status: 0 });
+        expect(vi.mocked(answers).mock.lastCall?.[2].aborted).toBe(true);
+        expect(invitations()).toEqual([]);
+        expect(apiOf(server).current).toBeUndefined();
+      },
+      60_000
     );
-  }, 60_000);
+  });
 
   // Its requests are HTTP/2's, which nothing here reads: better no share than one nobody has thought through.
   it("shares no dev server that serves https itself", async () => {
