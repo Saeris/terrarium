@@ -7,6 +7,9 @@ on:
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
+# Nothing unless a job asks for it.
+permissions: {}
+
 jobs:
   # Works out what `ci release` would do, with no write access or publish credentials.
   plan:
@@ -14,22 +17,26 @@ jobs:
     # Repos created from this template release themselves; the template never does.
     if: github.repository == 'Saeris/terrarium'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # This job only reads.
+          persist-credentials: false
 
-      - uses: voidzero-dev/setup-vp@v1.22.0
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "lts"
           cache: true
 
+      # Bumpy is the copy yarn.lock pins, with its checksum, in every job here: never whatever the registry serves on the day.
       - id: plan
-        run: vp dlx @varlock/bumpy ci plan
+        run: yarn bumpy ci plan
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -38,20 +45,21 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.mode == 'version-pr'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: voidzero-dev/setup-vp@v1.22.0
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "lts"
-          cache: true
+          # No cache where the token can write: a cache is filled by earlier runs, and this job would run on whatever they left.
 
-      - run: vp dlx @varlock/bumpy ci release --expect-mode version-pr
+      - run: yarn bumpy ci release --expect-mode version-pr
         env:
           GH_TOKEN: ${{ github.token }}
           BUMPY_GH_TOKEN: ${{ secrets.BUMPY_GH_TOKEN }}
@@ -63,18 +71,19 @@ jobs:
     if: needs.plan.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     environment: publish
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: voidzero-dev/setup-vp@v1.22.0
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "lts"
-          cache: true
+          # No cache in the job that publishes, for the same reason.
           registry-url: "https://registry.npmjs.org"
 
       # The package ships the Cirrus engine's bundle, which nothing else builds.
@@ -82,7 +91,7 @@ jobs:
 
       - run: vp pack
 
-      - run: vp dlx @varlock/bumpy ci release --expect-mode publish
+      - run: yarn bumpy ci release --expect-mode publish
         env:
           GH_TOKEN: ${{ github.token }}
           BUMPY_GH_TOKEN: ${{ secrets.BUMPY_GH_TOKEN }}

@@ -6,10 +6,21 @@ on:
   pull_request:
     branches: [main]
 
+# The token reads the repository and nothing else: a pull request's code runs here.
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. Runs on main are left to finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   ci:
     name: Check & Test (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
+    # A run takes about four minutes. Without a limit, a step that hangs holds the job for six hours.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -18,9 +29,13 @@ jobs:
         # Node major reaches LTS status.
         node-version: ["24", "lts", "latest"]
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned to a commit, since a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Otherwise the token stays in .git/config, where the tests could read it.
+          persist-credentials: false
 
-      - uses: voidzero-dev/setup-vp@v1.22.0
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: true
@@ -30,6 +45,8 @@ jobs:
       - run: vp check
       # The preload is tested as a built file, in a child process.
       - run: vp pack
-      # playwright-core brings no browser of its own: the one its version drives, headless.
+      # playwright-core brings no browser of its own: the one its version drives, headless. Its download has hung before, so it has a limit of its own.
       - run: yarn playwright-core install --with-deps --only-shell chromium
+        timeout-minutes: 5
       - run: vp test
+        timeout-minutes: 10
