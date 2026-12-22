@@ -358,6 +358,39 @@ const rpc = new Client({ handler: await alice.handler() });
 
 With the plugin's `app`, a dev server already in its sandbox there, such as one started by hand to watch the tests in, is used as it is and left running, and neither `fresh` nor `ready` is done. If the dev server doesn't come up, the run fails with the last of what it printed. A page of the tests' own opens in Chromium on the sandbox's proxy, with [`launchOptions`](#in-a-browser-with-playwright).
 
+### Sharing the dev server with another device
+
+To show someone what you're working on without deploying it, as a preview link: a teammate on their own laptop, or you on a phone. Ask the Vite plugin to share the dev server, and it opens a [cloudflared quick tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) to it as it starts and prints an invitation once it has seen its address work. How long that takes is up to Cloudflare: publishing a new tunnel's name took 11 to 21 seconds on some days we tried it, and from 39 seconds to about 16 minutes on another. The terminal says so if it's slow, and there's no invitation to give anyone until then:
+
+```ts
+terrarium({ app: "myapp.internal", accounts: { alice: {} }, share: true });
+```
+
+```text
+  ➜  Shared: https://quiet-river-amber.trycloudflare.com/@terrarium/join?invite=… (an invitation, good for anyone you admit, while the share is open: …)
+```
+
+Pass the link around as you would a preview's. It opens a page that asks for a name, which they may leave empty, and a button that asks to join: they wait while the terminal asks you about them (the name they typed, which nothing checks, what their browser says it is, and their address as the tunnel reports it), and you press `a` + enter to admit them or `d` + enter to deny them. It asks about one person at a time, and those keys decide on whoever it last asked about, however many are waiting. Once in, they use the app as you do, signing in with the sandbox's accounts. Each account's PDS gets a tunnel of its own the first time a sign-in goes there, and the dev server carries them between those addresses. So the first sign-in at each PDS waits for Cloudflare as the invitation did: the viewer sees a page that says the address is being set up and goes on by itself once it works, and the terminal tells you they're waiting. A sign-in itself expires after five minutes, so if it takes longer than that they go back and start it again, with the address there this time. With the `share` option set, the share's shortcuts sit beside Vite's own (`h` + enter lists them): `s` + enter shares the dev server or stops sharing it, `i` + enter makes another invitation, and `n` + enter takes back every invitation still out, turns away everyone waiting, and makes a new one, for a link that's got to someone it shouldn't have. `share: false` gives you the shortcuts without sharing anything yet. Vite binds them only in a terminal a person is at. The dev server [a Vitest global setup starts](#testing-against-the-dev-server-with-vitest) shares nothing, whatever its config says. Code does the same through the plugin's `api.share`, option or not: `start()`, `stop()`, `replaceInvitation()`, and `current`, the open share, whose `invite()`, `invitations()`, `viewers()`, `admit(id)`, `deny(id)` and `revoke(id)` the shortcuts use. Each viewer has a random id that isn't a secret and is never used twice, and who they are: `{ kind: "anonymous" }`, or `{ kind: "named", name }` with the name they typed.
+
+```ts
+terrarium({
+  share: {
+    approval: true, // the default: you admit each person who opens an invitation
+    sessionExpiresIn: 8 * 60 * 60 * 1000, // how long someone you admit stays in: the default
+    invite: { expiresIn: 60 * 60 * 1000, uses: 5 }, // each invitation: by default, anyone, while the share is open
+    cloudflared: "/opt/homebrew/bin/cloudflared" // found on PATH unless given
+  }
+});
+```
+
+Terrarium doesn't download cloudflared: install it first (`brew install cloudflared` on macOS, or from [Cloudflare's downloads](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)). A quick tunnel needs no Cloudflare account.
+
+**What someone you let in can reach: everything the dev server can.** That's the whole sandbox, every account in it (each one's password is `password`), every other app in it if several share one, and, through Vite, the project's source and whatever else Vite's [`server.fs`](https://vite.dev/config/server-options#server-fs-strict) rules let it serve. To the dev server they look like you, at `localhost`: Terrarium keeps them from the parts of Vite 8 that act on your machine, such as opening a file in your editor, and keeps the sandbox's servers from them too, since a viewer can have a PDS ask, but another plugin's dev-only pages, or a backend behind `server.proxy`, may take them for you too. Invite only people you'd give the source to. While you approve each person, as you do unless you set `approval: false`, an invitation is good for anyone you admit for as long as the share is open, since it gets nobody in by itself; without approval it's good once, for ten minutes, unless you say otherwise. Someone you admit stays in for eight hours, until you stop the share, or until the dev server closes, and stopping the share or revoking them turns away their next request and cuts whatever they have open. Everyone else, someone holding a spent or expired invitation included, gets the same refusal, which says nothing about the project. Someone you deny can't ask again with that link from that browser, but nothing stops them from another. An invitation has twenty waiting at most, and denying a flood of them doesn't free their places until each would have lapsed, ten minutes after it came: if someone keeps at it, replace the link, and give the people you meant it for the new one. Opening an invitation's link doesn't spend it, so a chat app's link preview can't; only its button does.
+
+**What Cloudflare can see: all of it.** Cloudflare's edge ends TLS for a quick tunnel, so Cloudflare can read everything that passes through, sign-ins and the project's source included. Terrarium tells it, and any cache on the way, to keep none of it.
+
+**Limits.** Each quick tunnel has one random hostname, new every time it opens, so every share has new addresses and new invitations. A quick tunnel takes up to 200 requests in flight (more get a `429`), has no uptime guarantee and is meant for testing and development. Any response that streams, such as Server-Sent Events or text sent in parts, is held back until it ends, and one that never ends delivers nothing. WebSockets do pass, at 8 to 17 ms a message when we measured it, but one that nothing is said on is closed after about 125 seconds. Only the app's address takes them, so a PDS's firehose can't be reached at the PDS's. A share opens ten tunnels at most, and four at most for one person. cloudflared is the only tunnel for now, and it's run without your own cloudflared config or `TUNNEL_*` settings, which are meant for tunnels of yours. A dev server with `server.https` set can't be shared yet. A restart, as an edited config brings, keeps the share and everyone in it only while the `share` option stays exactly as it was; otherwise the share is closed. Tunnels never lead to the dev server itself but to a gate in the same process, so when the share or the process ends, there's nothing at the end of one. How the gate works, and what it doesn't protect against, is in [the architecture document](./docs/architecture.md#sharing-a-dev-server).
+
 ### On Cloudflare Workers, with Miniflare
 
 A Worker makes its requests from `workerd`, where nothing that patches Node reaches. Give Miniflare Terrarium as its outbound network, and mount the app inside the sandbox when PDSes need to reach it too, as an OAuth sign-in does:
@@ -925,6 +958,7 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 | The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                          |
 | A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
 | Groups, their roles and members      | `groups`          |                     | None                                                           |
+| Sharing the dev server               | `share`           |                     | Not shared until asked                                         |
 
 The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out. `groupHost` can be a list of [several hosts](#several-group-hosts), each with its own ports.
 

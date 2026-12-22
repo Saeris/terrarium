@@ -9,6 +9,9 @@ import * as v from "valibot";
 import { createServer } from "vite";
 import { loadConfig, PLUGIN_NAME, type TerrariumPlugin } from "./config";
 import { controlUrl, isRunning } from "./server";
+import { withholdSharing } from "./sharing";
+
+withholdSharing();
 
 const { config, fresh } = v.parse(
   v.object({ config: v.exactOptional(v.string()), fresh: v.array(v.string()) }),

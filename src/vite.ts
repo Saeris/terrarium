@@ -1,3 +1,4 @@
+import type { AddressInfo } from "node:net";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { styleText } from "node:util";
@@ -8,11 +9,27 @@ import {
   type TerrariumPlugin
 } from "./config";
 import type { Interception } from "./intercept";
+import type { Inside } from "./outside";
 import type { Server } from "./server";
+import {
+  bindShortcuts,
+  closeWith,
+  current as shared,
+  made,
+  replaceInvitation,
+  restarting,
+  sharedAt,
+  shareOnce,
+  startSharing,
+  stopSharing,
+  type Host
+} from "./sharing";
 
 export type {
   AccountConfig,
   GroupConfig,
+  ShareConfig,
+  Sharing,
   TerrariumConfig,
   TerrariumPlugin
 } from "./config";
@@ -59,6 +76,7 @@ const open = async (
     accounts: _,
     app: __,
     groups: ___,
+    share: ____,
     unowned = "network",
     dir = ".terrarium",
     ...options
@@ -86,15 +104,64 @@ const open = async (
   }
 };
 
+/** Where the dev server listening at `address` is reached on this machine: listening on every address, it's on the loopback too. */
+const loopback = ({ address }: AddressInfo): string =>
+  ["0.0.0.0", "::"].includes(address)
+    ? "127.0.0.1"
+    : address.includes(":")
+      ? `[${address}]`
+      : address;
+
+/** What a page may ask of Vite over its WebSocket that's done to the developer's side of it rather than the page's: printing to the terminal, and running a module as the dev server's own code would. */
+const ACTS_HERE: ReadonlySet<unknown> = new Set([
+  "vite:forward-console",
+  "vite:invoke"
+]);
+
+const actsHere = (message: unknown): boolean => {
+  try {
+    const said: unknown = JSON.parse(String(message));
+
+    return (
+      typeof said === "object" &&
+      said !== null &&
+      "event" in said &&
+      ACTS_HERE.has(said.event)
+    );
+  } catch {
+    return false;
+  }
+};
+
 export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
   /** The dev server going into the sandbox, once it's listening. */
   let entering: Promise<void> | undefined;
+  /** This plugin, as the share knows it by. */
+  const plugin = {};
+  const sharing = typeof options.share === "object" ? options.share : {};
+  const wanted =
+    options.share === undefined || options.share === false
+      ? undefined
+      : sharing;
+  /** The dev server made last with this plugin. */
+  let hosting: Host | undefined;
 
   return {
     name: PLUGIN_NAME,
     apply: (_, { command }) =>
       command === "serve" && process.env["VITEST"] === undefined,
-    api: { options, entered: async () => entering },
+    api: {
+      options,
+      entered: async () => entering,
+      share: {
+        get current() {
+          return shared();
+        },
+        start: async (config = sharing) => startSharing(hosting, config),
+        replaceInvitation,
+        stop: stopSharing
+      }
+    },
     // Requests reach the dev server addressed to the app's host, which Vite refuses unless it's allowed.
     config: () =>
       options.app === undefined
@@ -149,11 +216,21 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       );
 
       if (httpServer === null) {
+        hosting = { plugin, server, inside: undefined, wanted };
+        made(hosting);
+
+        if (wanted !== undefined) {
+          server.config.logger.error(
+            "terrarium: the dev server can't be shared in middleware mode, where it has no port of its own.",
+            { timestamp: true }
+          );
+        }
+
         return;
       }
 
       // Before a framework's middlewares, and Vite's own but for the few it puts ahead of every plugin's, its host check among them.
-      const { door } = await import("./outside");
+      const { door, hasArrived } = await import("./outside");
       const outside = {
         control: sandbox.url,
         app,
@@ -168,16 +245,65 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
 
       server.middlewares.use(door(outside));
 
-      // Who can sign in, and with what, where someone about to is looking: with the dev server's addresses. The sandbox's passwords are nobody's secret.
-      if (accounts.length > 0) {
-        const print = server.printUrls.bind(server);
+      const inside: Inside = { ...outside, server: httpServer };
 
-        server.printUrls = (): void => {
-          print();
+      hosting = { plugin, server, inside, wanted };
+      made(hosting);
+
+      // The one way to know a restart of this dev server from the making of another, and what came of it.
+      const restart = server.restart.bind(server);
+
+      server.restart = async (force): Promise<void> =>
+        restarting(plugin, async () => restart(force));
+
+      // Vite can't tell a viewer from the developer, and does what either asks.
+      server.ws.on("connection", (socket, request) => {
+        if (!hasArrived(request)) {
+          return;
+        }
+
+        const emit = socket.emit.bind(socket);
+
+        Object.defineProperty(socket, "emit", {
+          value: (event: string, ...args: unknown[]): boolean =>
+            event === "message" && actsHere(args[0])
+              ? true
+              : Reflect.apply(emit, undefined, [event, ...args])
+        });
+      });
+
+      const print = server.printUrls.bind(server);
+
+      server.printUrls = (): void => {
+        print();
+
+        // Who can sign in, and with what, where someone about to is looking: with the dev server's addresses. The sandbox's passwords are nobody's secret.
+        if (accounts.length > 0) {
           server.config.logger.info(
             `  ${styleText("green", "➜")}  ${styleText("bold", "Sign in")}: ${accounts.map(({ handle, password }) => `${styleText("cyan", handle)} ${styleText("dim", `(password: ${password})`)}`).join(", ")}`
           );
-        };
+        }
+
+        const at = sharedAt();
+
+        if (at !== undefined) {
+          server.config.logger.info(
+            `  ${styleText("green", "➜")}  ${styleText("bold", "Shared")}: at ${styleText("cyan", at)} ${styleText("dim", "(by invitation only)")}`
+          );
+        }
+      };
+
+      // Where the option isn't given, nothing about sharing shows, though it's always there from the plugin's `api`.
+      if (options.share !== undefined) {
+        bindShortcuts(server);
+      }
+
+      if (wanted !== undefined) {
+        const own = hosting;
+
+        httpServer.once("listening", () => {
+          void shareOnce(own, sharing);
+        });
       }
 
       if (app === undefined) {
@@ -193,12 +319,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
             throw new Error(`it listens on ${String(address)}, not a port`);
           }
 
-          // Listening on every address, it's on the loopback too.
-          const host = ["0.0.0.0", "::"].includes(address.address)
-            ? "127.0.0.1"
-            : address.address.includes(":")
-              ? `[${address.address}]`
-              : address.address;
+          const host = loopback(address);
           const added = await fetch(`${sandbox.url}/apps`, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -229,6 +350,8 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       });
     },
     async closeServer({ reason }) {
+      await closeWith(plugin, reason === "restart");
+
       // A restart's new server is already using the sandbox.
       if (reason === "restart" || current === undefined) {
         return;

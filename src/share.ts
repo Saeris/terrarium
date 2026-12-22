@@ -239,7 +239,7 @@ export type ShareEvent =
 /** What a share gives whoever finds it addresses. */
 export interface Opening {
   /** Open the entrance for `host`, one of the sandbox's, or for the app when it's undefined: where an address given to it has to lead, and nowhere else. It's the share's, which closes it, but one whose address never came can be disposed of sooner. */
-  listen(host: string | undefined): Promise<Entrance>;
+  readonly listen: (host: string | undefined) => Promise<Entrance>;
   /** Aborted when the share closes, whatever is still being opened. */
   readonly signal: AbortSignal;
 }

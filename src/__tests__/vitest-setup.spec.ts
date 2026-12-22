@@ -103,10 +103,14 @@ describe("a Vitest global setup that starts the project's dev server", () => {
   it(
     "starts it in a fresh sandbox, tells the tests where both are, and stops both",
     async () => {
-      const { passed, printed } = await run();
+      const log = join(state, "..", `.cloudflared-${String(port)}`);
+      const { passed, printed } = await run({ FAKE_CLOUDFLARED_LOG: log });
 
       expect(printed).toMatch(/Tests {2}3 passed \(3\)/u);
       expect(passed).toBe(true);
+      // Its config shares the dev server, which a run's never is: there's nobody to let anyone in.
+      expect(existsSync(log)).toBe(false);
+      await rm(log, { force: true });
       // `ready` ran with the app answering, before the tests did.
       await expect(readFile(ready, "utf8")).resolves.toBe("200");
       expect(existsSync(join(state, "stale"))).toBe(false);

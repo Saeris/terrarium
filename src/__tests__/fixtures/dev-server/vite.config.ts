@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { terrarium } from "../../../vite";
 
@@ -32,6 +33,13 @@ export default defineConfig({
   plugins: [
     terrarium({
       app: "notes.internal",
+      // As a developer who shares what they work on has it, with a cloudflared that would say it was run.
+      share: {
+        cloudflared: [
+          process.execPath,
+          fileURLToPath(new URL("../cloudflared.js", import.meta.url))
+        ]
+      },
       dir: `node_modules/.terrarium-${String(port)}`,
       port,
       ports: {
