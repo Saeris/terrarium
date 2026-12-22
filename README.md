@@ -135,15 +135,16 @@ await page.getByRole("button", { name: "Sign in" }).click();
 await signIn(page, alice);
 ```
 
-`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `GET /accounts/:name` gives it.
+`route` answers from a sandbox in the test's own process. For one in another, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in an app's dev server or `terrarium start` runs, launch Chromium on the sandbox's proxy instead: `launchOptions` asks its control API for the switches `terrarium browser` starts a browser with, and `signIn` takes an account as `sandboxAt` or `GET /accounts/:name` gives it.
 
 ```ts
 import { chromium } from "playwright";
+import { sandboxAt } from "@saeris/terrarium/atcute";
 import { launchOptions, signIn } from "@saeris/terrarium/playwright";
 
 const control = "http://127.0.0.1:2580";
 const browser = await chromium.launch(await launchOptions(control));
-const alice = await (await fetch(`${control}/accounts/alice`)).json();
+const alice = await sandboxAt(control).account("alice");
 ```
 
 Its pages reach the sandbox through the proxy as [`terrarium browser`](#on-a-lan)'s do, apps at `.internal` hosts included, with no TLS or DNS of their own to set up. For Edge, see what it needs [on a LAN](#on-a-lan).
@@ -202,6 +203,18 @@ await using app = await oauthSession(terrarium, alice, {
 
 Each helper loads its atcute package when it's first called, and they're optional peer dependencies: install `@atcute/password-session` for `passwordSession` and a handler without a scope, and `@atcute/oauth-node-client` and `@atcute/identity-resolver` for `oauthSession`, a handler with a scope, and `actorResolver`. `terrarium.handler` needs none.
 
+A session an app has already, such as one read from its session store after a sign-in in a browser, is a client in a line too, with `storedSession`. It takes what the app's OAuth client stored as it is, whether that's `@atcute/oauth-node-client`, `@atcute/oauth-browser-client` or `@atproto/oauth-client-node`:
+
+```ts
+import { storedSession } from "@saeris/terrarium/atcute";
+
+const app = new Client({
+  handler: storedSession(terrarium, await sessions.get(alice.did))
+});
+```
+
+It acts as whoever the session is signed in as, an account or a [group](#atmosphere-groups), at the server its token is for, proving each request with the session's DPoP key and answering the server's demand for a nonce. It needs no atcute package, and none of the app's client keys. The session stays the app's: it's never refreshed, since a refresh token works once and spending it would sign the app out, so a token that has expired or been revoked gets the server's 401.
+
 An app's own OAuth client, such as one whose session store a test reads afterwards, has its sign-in approved the same way, with `approve`:
 
 ```ts
@@ -217,7 +230,24 @@ const { session } = await app.callback(
 
 `approve` does over HTTP what `signIn` does in a page: on Cirrus, its consent form with the account's password; on the reference PDS, the API its sign-in page calls. It ticks the "I understand" box Cirrus makes a person tick before a broad grant, such as `space:*?authority=*`, as `signIn` does; the reference PDS's box is its page's alone, and its API grants without it. It resolves to where the PDS sends the browser back: the app's callback with a code, or with the error the PDS sends back instead, as the reference PDS does for a request approved already. When the PDS shows a refusal on its page, such as a wrong password, it throws with what the page says. The reference PDS's API isn't public, so its errors name the step that failed, what the PDS answered and the version of `@atproto/pds` it runs, and `signIn` approves through the page itself. As for `signIn`, the app's client must be inside the sandbox for the PDS to fetch its metadata.
 
-In a process pointed at a sandbox elsewhere with [`@saeris/terrarium/register`](#in-another-node-process), an account as `GET /accounts/:name` gives it is its data alone, with no `handler`: pass that process's own `fetch` instead, `passwordSession({ fetch }, account)`. Both sessions work there on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
+A test whose sandbox is in another process, such as the one the [Vite plugin](#in-a-vite-dev-server) runs in the app's dev server, holds no `terrarium`. `sandboxAt` stands in for it, given the sandbox's control API, in everything above that takes one, and reads the same from there:
+
+```ts
+import { sandboxAt } from "@saeris/terrarium/atcute";
+
+const sandbox = sandboxAt("http://127.0.0.1:2580");
+const alice = await sandbox.account("alice");
+
+const rpc = new Client({ handler: await alice.handler() });
+const app = new Client({
+  handler: await alice.handler({ scope: "atproto repo:com.example.note" })
+});
+const anyone = new Client({ handler: sandbox.handler(alice) });
+```
+
+`account` throws when the sandbox has none by that name, and `accounts` gives every one. Only what's asked through it goes to the sandbox, and an address the sandbox doesn't own is refused: the process's own `fetch` is left alone. To point all of the process at the sandbox instead, see [`intercept`](#in-another-node-process).
+
+An account as `GET /accounts/:name` gives it is its data alone, with no `handler`: in a process pointed at the sandbox with [`@saeris/terrarium/register` or `intercept`](#in-another-node-process), `passwordSession({ fetch }, account)` signs it in through that process's own `fetch`. From another process, either way, both sessions work on Cirrus; on the reference PDS a password session does, and an OAuth approval doesn't, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, and the reference PDS's sign-in page asks for a navigation.
 
 ### In another Node process
 
@@ -228,6 +258,18 @@ TERRARIUM_URL=http://127.0.0.1:2580 node --import @saeris/terrarium/register ser
 ```
 
 That process’s requests to the sandbox’s addresses are forwarded to the sandbox (Mock Service Worker intercepts them in that process), its Jetstream connections are piped to the sandbox’s Jetstream, whether it opens them with the global `WebSocket` or the `ws` package (as `@atproto/ws-client`, and so `@bsky/jetstream`, does in Node), and everything else goes where it always did. So are its handles’ `_atproto` TXT lookups through `node:dns` (`resolveTxt`), for the handles the sandbox holds: resolvers such as `@atproto/identity`’s ask DNS before HTTPS, and would otherwise find a real domain’s own record, and a real account’s DID, first. And so are `_lexicon` lookups of the domains whose lexicons the sandbox publishes. For a dev server started by a tool, pass it through `NODE_OPTIONS="--import @saeris/terrarium/register"`.
+
+A process that can't be preloaded, or shouldn't be for all of its life, such as a test runner's, points itself at the sandbox with `intercept`, which the preload calls too:
+
+```ts
+import { intercept } from "@saeris/terrarium/intercept";
+
+await intercept({ control: "http://127.0.0.1:2580", unowned: "refuse" }); // in a Vitest setup file, say
+
+using interception = await intercept({ control }); // or until the end of a scope
+```
+
+A second call for the same sandbox changes nothing, its `unowned` included, so a setup file can run for every test file, and letting it go leaves the first in place. One for another sandbox throws, since a process is pointed at one at a time.
 
 Or let `terrarium run` do both, in one shell:
 
@@ -284,6 +326,38 @@ enter({ control: "http://127.0.0.1:2580" }); // before anything that might keep 
 
 It carries `fetch` alone: a WebSocket the Worker opens, Jetstream's included, goes where it was going.
 
+#### Testing against the dev server, with Vitest
+
+Under Vitest the plugin stays out, but tests can have the dev server itself, in its sandbox, from a [global setup](https://vitest.dev/config/globalsetup) file:
+
+```ts
+import { globalSetup } from "@saeris/terrarium/vitest/setup";
+
+export default globalSetup();
+```
+
+It starts the project's dev server from its Vite config, in a process of its own, waits until it's inside the sandbox, and stops both when the run ends, even if the run is killed. The tests are told where they are:
+
+```ts
+import { inject } from "vitest";
+import { sandboxAt } from "@saeris/terrarium/atcute";
+
+const { url, control, app } = inject("terrarium"); // http://localhost:5173, http://127.0.0.1:2580, https://myapp.internal
+
+const alice = await sandboxAt(control).account("alice");
+const rpc = new Client({ handler: await alice.handler() });
+```
+
+| Option   | Does                                                                                                                                               |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config` | Names the Vite config, when it isn't the one Vite finds                                                                                            |
+| `root`   | The project's directory, when it isn't the Vitest project's                                                                                        |
+| `env`    | Is set in the dev server's environment, which has none of Vitest's own variables                                                                   |
+| `fresh`  | Directories in the project to delete first, such as the plugin's `dir` and the app's database, so each run starts from nothing                     |
+| `ready`  | Is called with the same addresses before the first test, for what else has to happen by then; if it throws, the run fails and the dev server stops |
+
+With the plugin's `app`, a dev server already in its sandbox there, such as one started by hand to watch the tests in, is used as it is and left running, and neither `fresh` nor `ready` is done. If the dev server doesn't come up, the run fails with the last of what it printed. A page of the tests' own opens in Chromium on the sandbox's proxy, with [`launchOptions`](#in-a-browser-with-playwright).
+
 ### On Cloudflare Workers, with Miniflare
 
 A Worker makes its requests from `workerd`, where nothing that patches Node reaches. Give Miniflare Terrarium as its outbound network, and mount the app inside the sandbox when PDSes need to reach it too, as an OAuth sign-in does:
@@ -324,6 +398,7 @@ By default, as with Mock Service Worker, what Terrarium doesn't own goes where i
 | Mock Service Worker  | `server.listen({ onUnhandledFrame: "error" })`                   |
 | Playwright           | `route(context, terrarium, { unowned: "refuse" })`               |
 | Another Node process | `TERRARIUM_UNOWNED=refuse` beside `TERRARIUM_URL`                |
+| `intercept`          | `intercept({ control, unowned: "refuse" })`                      |
 | Miniflare            | `outbound(terrarium, { unowned: "refuse" })`                     |
 | Wrangler             | `startWranglerApp(terrarium, { ...options, unowned: "refuse" })` |
 
@@ -853,7 +928,7 @@ Every service the atmosphere has, what the sandbox runs for each, and where it d
 - **A page's own requests at the dev server's address**: the Vite plugin translates where a browser is sent, by a redirect or by a page's script, not what a page's script fetches from a PDS or a form it posts there. Where a script sends it is translated only in a browser with the Navigation API (Chrome and Edge 102, Firefox 147, Safari 26.2), and none of it for a browser that doesn't take `.localhost` names to be this machine.
 - **Node's own DNS in a test's own process.** Under `@saeris/terrarium/msw`, `_atproto` and `_lexicon` TXT lookups through `node:dns` aren't intercepted, only DNS-over-HTTPS and `/.well-known/atproto-did`, so a resolver that asks DNS first finds a real domain's own record before the sandbox's answer. A [preloaded process](#in-another-node-process)'s are, through `resolveTxt`, though not through `resolve(name, "TXT")`, `resolveAny` or a `Resolver` of its own.
 - **Other Bluesky services**, such as the AppView's `public.api.bsky.app`.
-- **An OAuth session as a group through atcute**: `oauthSession` signs an app in as an account, and `approve` approves on an account's own PDS, not on a group host's console. Under Playwright, `signInAsGroup` approves there.
+- **An OAuth session as a group through atcute**: `oauthSession` signs an app in as an account, and `approve` approves on an account's own PDS, not on a group host's console. Under Playwright, `signInAsGroup` approves there, and `storedSession` then acts with the session the app stored.
 - **Approving an OAuth sign-in on the reference PDS from another Node process**: `approve` and `oauthSession` work there on Cirrus alone, since Node's `fetch` sends `Sec-Fetch-Mode: cors` whatever a request asks, which the reference PDS's sign-in page refuses.
 - **The PLC directory's rate limits and its stream of operations.** Terrarium's directory takes and refuses operations as `plc.directory` does, and says why in its words, but a test can make as many as it likes: `plc.directory` takes at most 10 a DID an hour, 30 a day and 100 a week. It pages through them at `/export`, but hasn't the WebSocket at `/export/stream`. And it takes a recovery stamped in the same millisecond as the operation before it, which `plc.directory` refuses but only clock skew brings about there.
 - **A group host from the CLI's flags**: `terrarium start` and `terrarium run` take `groupHost`, a command or a Worker, from the Vite config alone, and `terrarium groups create` makes a group on the first host (the control API's `POST /groups` takes `host`).

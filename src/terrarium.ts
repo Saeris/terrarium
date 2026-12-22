@@ -67,6 +67,7 @@ import {
 import { appview, type Profile } from "./appview";
 import { cdn } from "./cdn";
 import { slingshot } from "./slingshot";
+import { accountIn } from "./account";
 import { createJetstream, type Jetstream } from "./jetstream";
 import {
   accept,
@@ -266,7 +267,7 @@ export interface AccountSession extends AsyncDisposable {
 }
 
 /**
- * An account as a sandbox in this process hands it out: its data, and `handler`. `handler` isn't one of its enumerable properties, so the account is still equal to its data, and copied and serialised as that alone: in JSON, by a structured clone, through Vitest's `provide`. An account from a sandbox in another process, read from its control API, is that data, with no `handler`: `passwordSession({ fetch }, account)` from `@saeris/terrarium/atcute` signs it in there.
+ * An account as a sandbox hands it out, whether it's in this process or reached through `sandboxAt` from `@saeris/terrarium/atcute`: its data, and `handler`. `handler` isn't one of its enumerable properties, so the account is still equal to its data, and copied and serialised as that alone: in JSON, by a structured clone, through Vitest's `provide`. What the control API's `GET /accounts/:name` answers is that data alone.
  */
 export interface InProcessAccount extends Account {
   /**
@@ -885,26 +886,10 @@ export const createTerrarium = async ({
     };
   };
 
-  /** An account as callers in this process see it: its data, and `handler`, which isn't enumerable, so the account is still equal to its data, and copied and serialised as that alone. */
-  const publicView = (account: StoredAccount): InProcessAccount => {
-    const data = dataOf(account);
-    const view: InProcessAccount = {
-      ...data,
-      async handler(options) {
-        const { oauthSession, passwordSession } = await import("./atcute");
-        // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks.
-        const sandbox = terrarium;
-
-        return options === undefined
-          ? passwordSession(sandbox, data)
-          : oauthSession(sandbox, data, options);
-      }
-    };
-
-    Object.defineProperty(view, "handler", { enumerable: false });
-
-    return view;
-  };
+  /** An account as callers in this process see it. */
+  const publicView = (account: StoredAccount): InProcessAccount =>
+    // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks for one.
+    accountIn(terrarium, dataOf(account));
 
   /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
   const follow = async (engine: Engine, endpoint: string): Promise<void> => {

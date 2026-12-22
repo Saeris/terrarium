@@ -32,7 +32,7 @@ const loads = async (entry: string): Promise<string[]> => {
 const HEAVY = /\/node_modules\/(?:miniflare|node-forge|ws)\//u;
 
 describe("what importing a test helper loads", () => {
-  it.each(["playwright", "vitest", "msw", "oauth", "atcute"])(
+  it.each(["playwright", "vitest", "vitest-setup", "msw", "oauth", "atcute"])(
     "/%s loads no Miniflare, node-forge or group host engine",
     async (entry) => {
       expect((await loads(entry)).filter((url) => HEAVY.test(url))).toEqual([]);

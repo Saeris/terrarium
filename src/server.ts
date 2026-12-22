@@ -54,6 +54,13 @@ export interface Server extends AsyncDisposable {
   close(): Promise<void>;
 }
 
+/** Where the control API of the sandbox a Vite config describes is: `TERRARIUM_URL`, or the `host` and `port` it would start on. */
+export const controlUrl = ({
+  host = DEFAULT_HOST,
+  port = DEFAULT_CONTROL_PORT
+}: Pick<ServerOptions, "host" | "port">): string =>
+  process.env["TERRARIUM_URL"] ?? `http://${host}:${String(port)}`;
+
 /** Whether a sandbox's control API answers at `url`. */
 export const isRunning = async (url: string): Promise<boolean> => {
   try {

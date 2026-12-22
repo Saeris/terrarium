@@ -9,6 +9,8 @@ import {
 } from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { intercept, type Interception } from "../intercept";
+import { serve } from "../serve";
+import { freePorts } from "./ports";
 
 /**
  * A dev server on a laptop reaches a sandbox on another machine, which can stop, restart or drop a connection while the dev server runs. When a forwarded request can't get there, the process has to be told where it was going and why it failed: "fetch failed" says neither. A PDS in the sandbox making the request, such as the reference PDS writing to the PLC directory, passes an XRPC error's message on, so the answer is one.
@@ -62,6 +64,45 @@ describe("a request the sandbox never answers", () => {
         )
       )
     });
+  });
+});
+
+/** Which sandbox answers this process at one of the network's addresses. */
+const answers = async (): Promise<string> =>
+  (await fetch("https://plc.directory/")).text();
+
+describe("a process pointed at a second sandbox", () => {
+  // A second interception leaves the first in place, so one for another sandbox would send that test's requests to the first, and pass or fail on what's in the wrong one.
+  it("is refused while it's pointed at the first, and let once it isn't", async () => {
+    await using sandboxes = new AsyncDisposableStack();
+    const sandbox = async (name: string): Promise<string> =>
+      sandboxes.use(
+        await serve(
+          async (request) =>
+            new URL(request.url).pathname === "/health"
+              ? Response.json({})
+              : new Response(name),
+          { host: "127.0.0.1", port: await freePorts() }
+        )
+      ).url;
+    const [one, two] = [await sandbox("one"), await sandbox("two")];
+
+    {
+      // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+      using _first = await intercept({ control: one });
+
+      await expect(intercept({ control: two })).rejects.toThrow(
+        `already pointed at the sandbox at ${one}/`
+      );
+      // The same sandbox again is no conflict, as when a setup file runs for each test file in one process, and letting that go leaves the first in place.
+      (await intercept({ control: `${one}/` })).close();
+      await expect(answers()).resolves.toBe("one");
+    }
+
+    // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+    using _second = await intercept({ control: two });
+
+    await expect(answers()).resolves.toBe("two");
   });
 });
 

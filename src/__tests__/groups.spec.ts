@@ -21,7 +21,8 @@ import {
   type CheckContext
 } from "@getcirrus/space-conformance";
 import { chromium, type Browser } from "playwright-core";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { storedSession, type StoredSession } from "../atcute";
 import { provision, type GroupConfig } from "../config";
 import { serviceAuth } from "../groups";
 import { route, signIn, signInAsGroup } from "../playwright";
@@ -876,6 +877,44 @@ for (const host of KINDS) {
               status: written.status,
               said: await written.text()
             }).toMatchObject({ status: 200 });
+          }, 120_000);
+
+          // Only a sign-in at the host makes a session as a group, so what the app stored of one is all a test has to see what the app may do as the group, or whether the host still honours it.
+          it("lets a test act as the group with the session the app stored, held to what the member's role allows", async () => {
+            const stores = vi.spyOn(MemoryStore.prototype, "set");
+
+            await signInAsClub(bob);
+
+            const stored = stores.mock.calls
+              .map(([, value]) => value as StoredSession)
+              .findLast((value) => "tokenSet" in value);
+
+            stores.mockRestore();
+
+            if (stored === undefined) {
+              throw new Error("The app stored no session.");
+            }
+
+            const asClub = storedSession(terrarium, stored);
+            const write = async (collection: string): Promise<number> =>
+              (
+                await asClub("/xrpc/com.atproto.repo.createRecord", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    repo: club.did,
+                    collection,
+                    record: {
+                      $type: collection,
+                      text: "from the stored session",
+                      createdAt: new Date().toISOString()
+                    }
+                  })
+                })
+              ).status;
+
+            await expect(write(POST)).resolves.toBe(200);
+            await expect(write("com.example.other")).resolves.toBe(403);
           }, 120_000);
 
           // A deployed host's proxy sends every path but the host's own to its console, at the host's address, so apps link there: atmo.rsvp's "Make a group" goes to `/new`, and its "Manage at" to `/g/<handle>`.
