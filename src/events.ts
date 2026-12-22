@@ -5,6 +5,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { styleText } from "node:util";
+import { PRIVATE_FILE } from "./files";
 
 /**
  * The sandbox's event log: one stream of what happened in it, for a person or an agent finding out why something went wrong without instrumenting anything. Every request the sandbox routes, with where it came from and went, its status, and why it was refused; each component starting, stopping and what it prints; the PLC directory's operations; what each host's firehose said and what Jetstream did with it; and marks a test drops in. Always on, and recorded where requests already pass, so looking doesn't change what's looked at.
@@ -352,7 +353,8 @@ const reopen = (file: string): TerrariumEvent[] => {
 
   writeFileSync(
     file,
-    kept.map((event) => `${JSON.stringify(event)}\n`).join("")
+    kept.map((event) => `${JSON.stringify(event)}\n`).join(""),
+    { mode: PRIVATE_FILE }
   );
 
   return kept;
@@ -444,13 +446,15 @@ export const createEventLog = (file?: string): EventLog => {
     if (written + queued.length > RETAIN * 2) {
       writeFileSync(
         file,
-        events.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join("")
+        events.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join(""),
+        { mode: PRIVATE_FILE }
       );
       written = events.length;
     } else {
       appendFileSync(
         file,
-        queued.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join("")
+        queued.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join(""),
+        { mode: PRIVATE_FILE }
       );
       written += queued.length;
     }

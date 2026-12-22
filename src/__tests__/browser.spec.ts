@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { openBrowser } from "../browser";
 
@@ -48,6 +48,31 @@ describe("the browser `terrarium browser` starts", () => {
       sandbox.close(resolve);
     });
     await rm(profile, { recursive: true, force: true });
+  });
+
+  // A profile is signed in to the sandbox's accounts, and on Linux every user of the machine shares the temporary directory it's kept in.
+  it("has a profile no other user of the machine can read or get to first, when it isn't given one", async ({
+    skip
+  }) => {
+    skip(
+      process.platform === "win32",
+      "Windows has no file modes, and gives each user a temporary directory"
+    );
+    vi.stubEnv("TMPDIR", profile);
+
+    try {
+      const { profile: made } = await openBrowser({
+        control: `http://127.0.0.1:${String((sandbox.address() as AddressInfo).port)}`,
+        chrome: process.execPath
+      });
+
+      expect(dirname(made)).toBe(
+        join(profile, `terrarium-browser-${String(process.getuid?.())}`)
+      );
+      expect((await stat(dirname(made))).mode & 0o777).toBe(0o700);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("is signed in to no one: Edge doesn't sign its new profile in to the person's account", () => {

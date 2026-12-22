@@ -1,7 +1,14 @@
 import type { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -722,6 +729,30 @@ describe("a sandbox with several reference PDSes, started again from its directo
     },
     REFERENCE_MS
   );
+
+  // Its databases and key files are its accounts' sessions, password hashes and signing keys, which other users of a shared machine mustn't be able to read, even copied out of the sandbox's directory.
+  it("writes each one's files readable by this user alone", async ({
+    skip
+  }) => {
+    skip(
+      process.platform === "win32",
+      "Windows has no file modes: who can read a file is its ACL's"
+    );
+
+    const entries = await readdir(join(dir, "reference"), {
+      recursive: true,
+      withFileTypes: true
+    });
+    const files = entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath, entry.name));
+    const modes = await Promise.all(
+      files.map(async (file) => (await stat(file)).mode & 0o077)
+    );
+
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.filter((_, at) => modes[at] !== 0)).toEqual([]);
+  });
 });
 
 describe("a state directory from a Terrarium with a single reference PDS", () => {

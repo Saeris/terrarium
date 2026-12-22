@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -23,7 +23,7 @@ import {
   type TerrariumEvent,
   type Trace
 } from "./events";
-import { replaceFile } from "./files";
+import { openStateDirectory, replaceFile } from "./files";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import type { GroupHostEngine } from "./engines/group-host";
 import {
@@ -748,7 +748,7 @@ export const createTerrarium = async ({
   const stateFile = dir && join(dir, "terrarium.json");
 
   if (dir) {
-    await mkdir(dir, { recursive: true });
+    await openStateDirectory(dir);
   }
 
   const events = createEventLog(dir && join(dir, "events.jsonl"));

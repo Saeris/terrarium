@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { chmod, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as v from "valibot";
@@ -131,15 +131,23 @@ export const openBrowser = async ({
     throw new Error(`There's no browser at ${binary}.`);
   }
 
+  // Each user's own, since on Linux the temporary directory is everyone's. Windows gives each user one, and has no user IDs.
+  const profiles = join(
+    tmpdir(),
+    process.getuid === undefined
+      ? "terrarium-browser"
+      : `terrarium-browser-${String(process.getuid())}`
+  );
   const directory =
     profile ??
-    join(
-      tmpdir(),
-      "terrarium-browser",
-      `${hostname}-${port}`.replaceAll(/[^\w.-]/gu, "-")
-    );
+    join(profiles, `${hostname}-${port}`.replaceAll(/[^\w.-]/gu, "-"));
 
   await mkdir(directory, { recursive: true });
+
+  if (profile === undefined) {
+    // It's signed in to the sandbox's accounts. Fails if another user made the directory first, who could read the profile or put something in it.
+    await chmod(profiles, 0o700);
+  }
 
   const child = spawn(
     binary,

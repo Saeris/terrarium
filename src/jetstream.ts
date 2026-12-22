@@ -10,6 +10,7 @@ import * as CID from "@atcute/cid";
 import { isCidLink, type CidLink } from "@atcute/cid";
 import * as v from "valibot";
 import type { NewEvent } from "./events";
+import { PRIVATE_FILE } from "./files";
 import { STOPPED } from "./jetstream-v2";
 import { undoing } from "./lifetime";
 
@@ -242,7 +243,8 @@ const reopen = (file: string): { since: number; kept: Logged[] } => {
 
   writeFileSync(
     file,
-    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join("")
+    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join(""),
+    { mode: PRIVATE_FILE }
   );
 
   return { since, kept };
@@ -313,7 +315,9 @@ export const createJetstream = (
 
     if (file !== undefined) {
       // One at a time, in order, and on disk before anyone hears of it: the sandbox can be stopped at any moment.
-      appendFileSync(file, `${JSON.stringify(logged)}\n`);
+      appendFileSync(file, `${JSON.stringify(logged)}\n`, {
+        mode: PRIVATE_FILE
+      });
     }
 
     if (events.length - first > RETAIN) {

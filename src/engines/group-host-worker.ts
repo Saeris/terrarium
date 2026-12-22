@@ -10,6 +10,7 @@ import * as v from "valibot";
 import type { WebSocket } from "ws";
 import { responseFromWorker, toWorker } from "../bridge";
 import { reporter, workerdLogs } from "../events";
+import { makePrivate, PRIVATE_FILE } from "../files";
 import { newKey } from "../keys";
 import { outbound } from "../miniflare";
 import type { Terrarium } from "../terrarium";
@@ -68,6 +69,11 @@ const secretsFor = async (
     file !== undefined && existsSync(file)
       ? v.parse(secretsSchema, JSON.parse(await readFile(file, "utf8")))
       : {};
+
+  if (file !== undefined) {
+    await makePrivate(file);
+  }
+
   const missing = names.filter((name) => kept[name] === undefined);
 
   for (const name of missing) {
@@ -77,7 +83,9 @@ const secretsFor = async (
 
   if (file !== undefined && missing.length > 0) {
     await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, JSON.stringify(kept, null, 2));
+    await writeFile(file, JSON.stringify(kept, null, 2), {
+      mode: PRIVATE_FILE
+    });
   }
 
   return Object.fromEntries(names.map((name) => [name, kept[name] ?? ""]));
