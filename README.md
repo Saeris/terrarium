@@ -102,6 +102,19 @@ Nothing needs a secret or the network beyond installing dependencies: the sandbo
 - **A browser**, for Playwright: `playwright-core` brings none, so install the Chromium it drives with its system libraries, as Terrarium's own CI does: `yarn playwright-core install --with-deps --only-shell chromium`.
 - **A group host built from source**, such as the reference host and its console: build it outside the checkout, so the project's test globs and linter don't pick up its files, and cache the build by the host's tag.
 
+[`terrarium run`](#in-another-node-process) and the [Vitest global setup](#testing-against-the-dev-server-with-vitest) behave there as a job needs them to, when `CI` is set, as GitHub sets it:
+
+- **They start a sandbox of their own**, on free ports, and never use one that happens to be running at the usual address. On a machine jobs share, that may be another job's, or something a pull request put there, and it would be given your accounts and trusted with every answer. To use one you started, say so with `TERRARIUM_URL` (or `--url`): the job then fails if no sandbox answers there. A `--port` you give `terrarium run` still holds; the config's ports don't, so read where the sandbox is from `TERRARIUM_URL` in the command, or `inject("terrarium")` in the tests.
+- **They can run at once**, each with its own sandbox. Two in one directory need a state directory each (`--dir`), since a sandbox shares its own with nobody.
+
+Set or not, when its `--timeout` runs out or a signal asks it to stop, as when a job is cancelled, `terrarium run` ends the command with [everything the command started](#in-another-node-process), closes its sandbox, and exits, inside the ten seconds GitHub gives a cancelled job. Nothing else bounds a command that never ends. Give the job a limit of its own too, for whatever comes before:
+
+```yaml
+timeout-minutes: 20
+steps:
+  - run: yarn terrarium run "vp test" --unowned refuse --timeout 600000 # ten minutes, in milliseconds
+```
+
 When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password:
 
 ```yaml
@@ -276,9 +289,14 @@ Or let `terrarium run` do both, in one shell:
 ```bash
 terrarium run "yarn dev"                        # or "vp test", or anything else
 terrarium run "yarn dev" --unowned refuse       # and keep it off the network
+terrarium run "vp test" --timeout 600000        # and end it after ten minutes, with everything it started
 ```
 
-It uses the sandbox already running at `--url` (`TERRARIUM_URL`, or the `--host` and `--port` it would start on) and leaves it running. With none there, it starts one for the command, from `--dir`, and stops it when the command ends. The command runs in a shell, so quote it as one argument; its output is its own, and it exits as the command did. Only Node processes are preloaded: a Worker under `wrangler dev` runs in `workerd`, which needs [Miniflare's outbound](#on-cloudflare-workers-with-miniflare).
+It uses the sandbox already running at `--url` (`TERRARIUM_URL`, or the `--host` and `--port` it would start on) and leaves it running. With none there, it starts one for the command, from `--dir`, and stops it when the command ends. [In CI](#in-ci) it uses only one that `--url` or `TERRARIUM_URL` names. Whoever started a sandbox stops it: a run started while another's sandbox is up uses that one, and loses it when the other ends (`ECONNREFUSED` in the command, which `terrarium run` explains if it fails), and two started at the same moment both reach for the same ports (`EADDRINUSE`). Give each `--port 0` to have a sandbox of its own, on free ports, and a `--dir`.
+
+The command runs in a shell, so quote it as one argument; its output is its own, and it exits as the command did, or with 128 and the signal's number if a signal ended it. `--timeout` is in milliseconds from when the run starts, its sandbox included, and a run that reaches it exits with 124. Then, or on a Ctrl+C or a signal (130 for SIGINT, 143 for SIGTERM), the command is told to stop, with everything it started, and killed if it hasn't within four seconds. On Linux and macOS it runs in a session of its own for that, so a program in it that opens the terminal itself (`/dev/tty`) can't. On Windows a process can only be told by the console, so a timeout kills at once, and what the command started is found through its parent, so one whose parent has already gone is missed.
+
+To stop a run that has gone on too long, use `--timeout` rather than killing it from outside. Killed outright (SIGKILL, or on Windows any signal another process sends, `taskkill /F` included), it can end nothing: the command is left running, and on Linux and macOS so is each Cirrus account's `workerd`. On Linux and macOS send SIGTERM or SIGINT to the `terrarium` process and it stops everything. On Windows `node_modules/.bin/terrarium` is a script, so the pid of what you started is `cmd.exe`'s and ending that alone stops nothing: end its whole tree, with `taskkill /T /F /PID <pid>`. Only Node processes are preloaded: a Worker under `wrangler dev` runs in `workerd`, which needs [Miniflare's outbound](#on-cloudflare-workers-with-miniflare).
 
 ### In a Vite dev server
 
@@ -356,7 +374,7 @@ const rpc = new Client({ handler: await alice.handler() });
 | `fresh`  | Directories in the project to delete first, such as the plugin's `dir` and the app's database, so each run starts from nothing                     |
 | `ready`  | Is called with the same addresses before the first test, for what else has to happen by then; if it throws, the run fails and the dev server stops |
 
-With the plugin's `app`, a dev server already in its sandbox there, such as one started by hand to watch the tests in, is used as it is and left running, and neither `fresh` nor `ready` is done. If the dev server doesn't come up, the run fails with the last of what it printed. A page of the tests' own opens in Chromium on the sandbox's proxy, with [`launchOptions`](#in-a-browser-with-playwright).
+With the plugin's `app`, a dev server already in its sandbox there, such as one started by hand to watch the tests in, is used as it is and left running, and neither `fresh` nor `ready` is done; [in CI](#in-ci), only when `TERRARIUM_URL` says which sandbox. If the dev server doesn't come up, or ends while the tests run, or there's no sandbox at a `TERRARIUM_URL` that's set, the run fails and says why, with the last of what the dev server printed. A page of the tests' own opens in Chromium on the sandbox's proxy, with [`launchOptions`](#in-a-browser-with-playwright).
 
 ### Sharing the dev server with another device
 
@@ -949,24 +967,24 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 
 ## 🎛 Configuration
 
-| Option                               | Vite plugin       | CLI                 | Default                                                        |
-| ------------------------------------ | ----------------- | ------------------- | -------------------------------------------------------------- |
-| State directory                      | `dir`             | `--dir`             | `.terrarium` (in memory for `createTerrarium()` without `dir`) |
-| Host every service is addressed by   | `host`            | `--host`            | `127.0.0.1`                                                    |
-| Control API port                     | `port`            | `--port`            | `2580`                                                         |
-| PLC directory port                   | `ports.plc`       |                     | `2582`                                                         |
-| Jetstream port                       | `ports.jetstream` |                     | `2584`                                                         |
-| First PDS port                       | `ports.pds`       |                     | `2600`, then one more per Cirrus account and reference PDS     |
-| Proxy for browsers' port             | `ports.proxy`     |                     | Six above the control API's: `2586`                            |
-| Accounts, their records and lexicons | `accounts`        |                     | None                                                           |
-| Reference PDSes with no accounts yet | `referencePdses`  |                     | None: each starts when an account names it                     |
-| Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                    |
-| The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                          |
-| A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                |
-| Groups, their roles and members      | `groups`          |                     | None                                                           |
-| Sharing the dev server               | `share`           |                     | Not shared until asked                                         |
+| Option                               | Vite plugin       | CLI                 | Default                                                          |
+| ------------------------------------ | ----------------- | ------------------- | ---------------------------------------------------------------- |
+| State directory                      | `dir`             | `--dir`             | `.terrarium` (in memory for `createTerrarium()` without `dir`)   |
+| Host every service is addressed by   | `host`            | `--host`            | `127.0.0.1`                                                      |
+| Control API port                     | `port`            | `--port`            | `2580`                                                           |
+| PLC directory port                   | `ports.plc`       |                     | Two above the control API's: `2582`                              |
+| Jetstream port                       | `ports.jetstream` |                     | Four above: `2584`                                               |
+| First PDS port                       | `ports.pds`       |                     | Twenty above: `2600`, then one more per account or reference PDS |
+| Proxy for browsers' port             | `ports.proxy`     |                     | Six above the control API's: `2586`                              |
+| Accounts, their records and lexicons | `accounts`        |                     | None                                                             |
+| Reference PDSes with no accounts yet | `referencePdses`  |                     | None: each starts when an account names it                       |
+| Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                      |
+| The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                            |
+| A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                  |
+| Groups, their roles and members      | `groups`          |                     | None                                                             |
+| Sharing the dev server               | `share`           |                     | Not shared until asked                                           |
 
-The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out. `groupHost` can be a list of [several hosts](#several-group-hosts), each with its own ports.
+The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. Any of them can be 0, for a free one. `ports` left out follow `port`, so a sandbox given a port of its own is clear of one on the usual ports, and `port: 0` makes them all free ones, as `--port 0` does whatever `ports` says: the control API then says where the rest are (`GET /health`), and `terrarium start`'s line of JSON, or its summary, where that is. With `ports.pds` at 0 each PDS is given a free port every time the sandbox starts. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out. `groupHost` can be a list of [several hosts](#several-group-hosts), each with its own ports.
 
 Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 

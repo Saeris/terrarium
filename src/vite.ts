@@ -84,13 +84,14 @@ const open = async (
   root: string
 ): Promise<Sandbox> => {
   // Loaded only now: a build reads this plugin too, and needs none of it.
-  const [{ controlUrl, isRunning, startServer }, { intercept }] =
+  const [{ controlUrl, enter, isIsolated, onFreePorts }, { intercept }] =
     await Promise.all([import("./server"), import("./intercept")]);
-  const url = controlUrl(options);
-  const started = (await isRunning(url))
-    ? undefined
-    : await startServer({ ...options, dir: resolve(root, dir) });
-  const control = started?.url ?? url;
+  const own = { ...options, dir: resolve(root, dir) };
+  const entered = isIsolated()
+    ? await enter(undefined, onFreePorts(own))
+    : await enter(controlUrl(options), own);
+  const { url: control } = entered;
+  const started = entered.kind === "started" ? entered.server : undefined;
 
   try {
     return {
@@ -153,6 +154,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
     api: {
       options,
       entered: async () => entering,
+      control: async () => (await current)?.url,
       share: {
         get current() {
           return shared();

@@ -2,6 +2,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import type { TestProject } from "vitest/node";
@@ -49,6 +50,8 @@ export interface GlobalSetupOptions {
 
 /** What the dev server's process says once it's inside the sandbox. */
 const startedSchema = v.object({
+  /** Tells it from what a plugin or framework in the dev server says to whatever started it. */
+  terrarium: v.literal("started"),
   server: v.object({
     url: v.string(),
     control: v.string(),
@@ -60,11 +63,28 @@ const startedSchema = v.object({
 
 type Started = v.InferOutput<typeof startedSchema>;
 
+/** Where the dev server's process is in its life: `starting` until it says it's in its sandbox, then `ready`, or `adopted` when that's one that was there already, whose process this one then isn't. It's `stopping` once the run is done with it, and `crashed` if it ends while the run isn't. */
+type DevState = "starting" | "ready" | "adopted" | "crashed" | "stopping";
+type DevStep = "ready" | "adopt" | "end" | "stop";
+
+const DEV: {
+  readonly [From in DevState]: { readonly [Step in DevStep]?: DevState };
+} = {
+  starting: { ready: "ready", adopt: "adopted", stop: "stopping" },
+  ready: { end: "crashed", stop: "stopping" },
+  adopted: { stop: "stopping" },
+  crashed: { stop: "crashed" },
+  stopping: {}
+};
+
 /** How long the dev server has to be inside its sandbox: as long as the slowest start the README measured, the reference PDS's 80 seconds on a saturated machine, with the app's own start and its accounts after it. */
 const START_MS = 300_000;
 
 /** How long it has to stop, inside the ten seconds Vitest gives a teardown, before it's killed. */
 const STOP_MS = 8000;
+
+/** How long what it printed last may take to arrive once it has ended. */
+const SAID_MS = 1000;
 
 /** How much of what the dev server printed goes in an error. */
 const TAIL = 3000;
@@ -118,9 +138,15 @@ const started = async (dev: ChildProcess): Promise<Started> => {
     reject(new Error(`it wasn't ready in ${String(START_MS / 1000)} seconds`));
   }, START_MS);
 
-  dev.once("message", (message) => {
-    say(v.parse(startedSchema, message));
-  });
+  const hear = (message: unknown): void => {
+    const said = v.safeParse(startedSchema, message);
+
+    if (said.success) {
+      say(said.output);
+    }
+  };
+
+  dev.on("message", hear);
   dev.once("error", reject);
   // Once its output is all here, so an error can quote it.
   dev.once("close", (code, signal) => {
@@ -131,6 +157,7 @@ const started = async (dev: ChildProcess): Promise<Started> => {
     return await promise;
   } finally {
     clearTimeout(late);
+    dev.off("message", hear);
   }
 };
 
@@ -185,15 +212,70 @@ export const globalSetup =
     dev.stdout?.on("data", print);
     dev.stderr?.on("data", print);
 
+    let state: DevState = "starting";
+    const turn = (step: DevStep): void => {
+      const next = DEV[state][step];
+
+      if (next === undefined) {
+        throw new Error(
+          `terrarium: a dev server that's ${state} can't take "${step}".`
+        );
+      }
+
+      state = next;
+    };
+    const crashed = Promise.withResolvers<Error>();
+    /** Its process has ended, and what there was to say of that has been said. */
+    const ended = Promise.withResolvers<undefined>();
+    /** Say why it ended, unless that's as it should be, or `started`'s to say. It's told to close as soon as the tests are over, which can be while it's still falling over under the last of them. */
+    const over = async (
+      code: number | null,
+      signal: NodeJS.Signals | null
+    ): Promise<void> => {
+      const used = DEV[state].end !== undefined;
+
+      if (used) {
+        turn("end");
+      }
+
+      if (used || (state === "stopping" && code !== null && code !== 0)) {
+        // The last it printed, which something it started may be holding up.
+        await Promise.race([
+          once(dev, "close"),
+          delay(SAID_MS, undefined, { ref: false })
+        ]);
+
+        const why = `the dev server ended with ${String(code ?? signal)} ${used ? "while the tests were using it" : "as the run was over"}. It printed:\n${printed}`;
+
+        // Now, beside the tests that fail for it, whatever comes of the run.
+        process.stderr.write(`terrarium: ${why}\n`);
+
+        if (used) {
+          crashed.resolve(new Error(`Terrarium's globalSetup: ${why}`));
+        }
+      }
+
+      ended.resolve(undefined);
+    };
+
+    dev.once("exit", (code, signal) => void over(code, signal));
+
     try {
       const { server, already } = await started(dev);
 
+      turn(already ? "adopt" : "ready");
+
       if (!already) {
-        await ready?.(server);
+        const crash = await Promise.race([ready?.(server), crashed.promise]);
+
+        if (crash instanceof Error) {
+          throw crash;
+        }
       }
 
       project.provide("terrarium", server);
     } catch (error) {
+      turn("stop");
       await stop(dev);
 
       throw new Error(
@@ -202,5 +284,13 @@ export const globalSetup =
       );
     }
 
-    return async () => stop(dev);
+    return async () => {
+      turn("stop");
+      await stop(dev);
+      await ended.promise;
+
+      if (state === "crashed") {
+        throw await crashed.promise;
+      }
+    };
   };

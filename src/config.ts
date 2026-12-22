@@ -99,6 +99,8 @@ export type TerrariumPlugin = Plugin<{
   readonly options: TerrariumConfig;
   /** Once a dev server that's listening has gone inside the sandbox at `app`, or has failed to, which it says in its log. */
   readonly entered: () => Promise<void>;
+  /** Where the control API of the dev server's sandbox is, once there is one: started on a free port, or found running, it isn't always where the options say. */
+  readonly control: () => Promise<string | undefined>;
   readonly share: Sharing;
 }>;
 
