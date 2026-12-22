@@ -836,6 +836,8 @@ export const createTerrarium = async ({
     readonly handle: string;
     readonly pds?: string | undefined;
   }> = [];
+  /** The names of groups still being made, which nothing asked for meanwhile may take too, on another host either. */
+  const makingGroups = new Set<string>();
   /** Where a Cirrus account's data is kept, with a state directory. */
   const storageOf = (name: string): string | undefined =>
     dir === undefined ? undefined : resolve(dir, "pds", name);
@@ -2582,26 +2584,43 @@ export const createTerrarium = async ({
       const on = groupHostOf(hostName);
       v.parse(nameSchema, name);
 
-      if (storedGroups.some((group) => group.name === name)) {
+      if (
+        makingGroups.has(name) ||
+        storedGroups.some((group) => group.name === name)
+      ) {
         throw new Error(`There's already a group called ${name}.`);
       }
 
-      const handle = `${name}.${on.names.handleDomain}`;
-      const { did } = await createOnHost(on.client, person(founder), {
-        handle,
-        displayName,
-        description,
-        joinPolicy,
-        roles
-      });
-      const group = { name, did, handle, founder, host: on.name };
+      // Everyone it names, before the host is asked for anything: it can't be unmade there.
+      for (const each of [founder, ...Object.keys(members)]) {
+        person(each);
+      }
 
-      // Kept as soon as the host has it, so the sandbox's state never lacks a group its PLC directory and host know.
-      inTurn(storedGroups, group, turn);
+      const handle = `${name}.${on.names.handleDomain}`;
+      let group: v.InferOutput<typeof storedGroupSchema>;
+
+      makingGroups.add(name);
+
+      try {
+        const { did } = await createOnHost(on.client, person(founder), {
+          handle,
+          displayName,
+          description,
+          joinPolicy,
+          roles
+        });
+
+        group = { name, did, handle, founder, host: on.name };
+        // Kept as soon as the host has it, so the sandbox's state never lacks a group its PLC directory and host know.
+        inTurn(storedGroups, group, turn);
+      } finally {
+        makingGroups.delete(name);
+      }
+
       await save();
 
       // The founder's side of their membership, as the app they made it with writes it.
-      await confirm(on.client, person(founder), did);
+      await confirm(on.client, person(founder), group.did);
 
       for (const [member, memberRoles] of Object.entries(members)) {
         if (member === founder) {
@@ -2612,13 +2631,13 @@ export const createTerrarium = async ({
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
           const invited = await terrarium.invite(name, member);
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
-          await requestJoin(on.client, person(member), did, invited);
+          await requestJoin(on.client, person(member), group.did, invited);
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
           await terrarium.admit(name, member, memberRoles);
         } else {
           // Only their request, which the group's write admits: their own side is their app's to write, once they're in.
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
-          await requestJoin(on.client, person(member), did);
+          await requestJoin(on.client, person(member), group.did);
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
           await terrarium.admit(name, member, memberRoles);
         }
