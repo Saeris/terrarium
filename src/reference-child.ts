@@ -107,8 +107,14 @@ Object.assign(pds.app, {
     listen(port, process.env["TERRARIUM_REFERENCE_HOST"] ?? "127.0.0.1")
 });
 
-await pds.start();
-console.log(JSON.stringify({ ready: true }));
+const address = (await pds.start()).address();
+
+console.log(
+  JSON.stringify({
+    ready: true,
+    port: typeof address === "object" ? address?.port : undefined
+  })
+);
 
 const stop = async (): Promise<void> => {
   await pds.destroy();

@@ -1,4 +1,5 @@
 import { createServer } from "node:net";
+import { START_MS } from "./engines/ready";
 
 /** A port nothing is listening on right now, as the system gives one. */
 const probePort = async (): Promise<number> =>
@@ -16,8 +17,8 @@ const probePort = async (): Promise<number> =>
     });
   });
 
-/** How long a port handed out is kept from being handed out again: long enough for whatever asked to have bound it, the slowest being the reference PDS. */
-const HELD_MS = 60_000;
+/** How long a port handed out is kept from being handed out again: longer than whatever asked has to start (`START_MS`), counting what's started between its asking and that. */
+const HELD_MS = 2 * START_MS;
 
 /**
  * Hands out ports nothing is listening on, never the same one twice within `HELD_MS`: a port is free from when it's found until whatever asked for it binds it, and a sandbox starts several things at once, so the system could give two of them the same one. Another process can still take a port in that gap, which only what binds its own port avoids.

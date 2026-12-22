@@ -7,7 +7,7 @@ const mode = process.env.TERRARIUM_FAKE_CHILD;
 if (mode === "stray") {
   // What `console.log({ a: 1 })` prints: not JSON.
   process.stdout.write("{ a: 1 }\n");
-  process.stdout.write(`${JSON.stringify({ ready: true })}\n`);
+  process.stdout.write(`${JSON.stringify({ ready: true, port: 1 })}\n`);
 }
 
 if (mode === "exits") {

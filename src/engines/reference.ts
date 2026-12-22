@@ -55,7 +55,7 @@ export interface ReferenceOptions {
   readonly names?: ReferencePdsNames | undefined;
   /** The host it listens on: this machine's loopback, unless the sandbox is serving a LAN. */
   readonly host: string;
-  /** The port it listens on. It also answers there for clients nothing intercepts. */
+  /** The port it listens on, or 0 for whichever is free as it binds one. It also answers there for clients nothing intercepts. */
   readonly port: number;
   /** A control API its interception forwards the sandbox's addresses to. */
   readonly control: string;
@@ -163,14 +163,18 @@ export const forward = async (
   });
 };
 
-const readySchema = v.object({ ready: v.literal(true) });
+const readySchema = v.object({
+  ready: v.literal(true),
+  /** The port it listens on. */
+  port: v.number()
+});
 
-/** Whether a line on its stdout is the one that says it's ready. Any other, JSON or not, such as a `console.log({ a: 1 })` somewhere in its process, is something it printed. */
-const saysReady = (line: string): boolean => {
+/** The port it says it listens on, if a line on its stdout is the one that says it's ready. Any other, JSON or not, such as a `console.log({ a: 1 })` somewhere in its process, is something it printed. */
+const readyAt = (line: string): number | undefined => {
   try {
-    return v.is(readySchema, JSON.parse(line));
+    return v.parse(readySchema, JSON.parse(line)).port;
   } catch {
-    return false;
+    return undefined;
   }
 };
 
@@ -209,7 +213,7 @@ export const startReference = async ({
   await using starting = new AsyncDisposableStack();
   const data = dir ?? starting.use(await temporaryDirectory()).path;
 
-  /** Where this process reaches it: on every address, the loopback is one. */
+  /** Where this process reaches it: on every address, the loopback is one. Its port once it says which. */
   const at = { host: host === "0.0.0.0" ? "127.0.0.1" : host, port };
 
   await mkdir(join(data, "blobs"), { recursive: true });
@@ -324,8 +328,11 @@ export const startReference = async ({
     });
 
     lines.on("line", (line) => {
-      if (!ready && saysReady(line)) {
+      const listening = ready ? undefined : readyAt(line);
+
+      if (listening !== undefined) {
         ready = true;
+        at.port = listening;
         clearTimeout(timer);
         resolve();
 
@@ -361,12 +368,12 @@ export const startReference = async ({
   };
 
   return {
-    runtime: `http://${at.host}:${String(port)}`,
+    runtime: `http://${at.host}:${String(at.port)}`,
     fetch: async (request) => forward(request, at),
     async upgrade(url, hear) {
       const { pathname, search } = new URL(url);
       const socket = new WebSocket(
-        `ws://${at.host}:${String(port)}${pathname}${search}`
+        `ws://${at.host}:${String(at.port)}${pathname}${search}`
       );
 
       hear?.(socket);

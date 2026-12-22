@@ -1553,12 +1553,10 @@ export const createTerrarium = async ({
         kept = legacy;
         delete state.reference;
       } else {
-        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
-        const port = listen ? nextPdsPort() : await freePort();
+        // Among the PDS ports, as a Cirrus account's is, and taken before anything here waits, so an account asked for meanwhile is given the next.
+        const port = nextPdsPort();
 
-        if (listen) {
-          reserved.add(port);
-        }
+        reserved.add(port);
 
         try {
           kept = {
@@ -1610,7 +1608,8 @@ export const createTerrarium = async ({
         names,
         // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
         host: listen ? host : DEFAULT_HOST,
-        port,
+        // On its own port only when the sandbox answers on its ports; otherwise on whichever is free as it binds one, as Miniflare picks a Cirrus's, since one found free now may be taken by the time it has loaded.
+        port: listen ? port : 0,
         control: api.url,
         // The default one's where a sandbox with one reference PDS has always kept it.
         dir:
