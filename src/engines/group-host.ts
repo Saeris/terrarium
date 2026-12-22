@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { networkInterfaces, tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -23,6 +23,7 @@ import {
   groupHostNames,
   type GroupHostNames
 } from "./group-host-names";
+import { temporaryDirectory } from "../temporary";
 import { lastPrinted, seconds, START_MS, within } from "./ready";
 import { forward } from "./reference";
 
@@ -393,13 +394,7 @@ const startCommandHost = async (
 ): Promise<StartedHost> => {
   // What's started is let go, last first, if the host never gets as far as answering: the host, its proxy, then its temporary directory.
   await using starting = new AsyncDisposableStack();
-  const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-groups-")));
-
-  if (dir === undefined) {
-    starting.defer(async () =>
-      rm(data, { recursive: true, force: true, maxRetries: 5 })
-    );
-  }
+  const data = dir ?? starting.use(await temporaryDirectory()).path;
 
   const hostPort = port ?? (await freePort());
   const adapter = inWsl(command) ? wslAdapter() : undefined;

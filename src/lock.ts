@@ -86,6 +86,19 @@ const parse = (text: string | undefined): Holder | undefined => {
   }
 };
 
+/** Whether there's a process with this pid. */
+export const pidRuns = (pid: number): boolean => {
+  try {
+    // Signal 0 asks whether it's there, and sends nothing.
+    process.kill(pid, 0);
+
+    return true;
+  } catch (error) {
+    // Another user's process can't be signalled (`EPERM`), and is running.
+    return codeOf(error) !== "ESRCH";
+  }
+};
+
 /** Whether the process a lock names is still running, as far as can be told. */
 const running = ({ pid, started }: Holder): boolean => {
   if (started < BOOTED - SLACK_MS) {
@@ -97,15 +110,7 @@ const running = ({ pid, started }: Holder): boolean => {
     return Math.abs(started - STARTED) < 1000;
   }
 
-  try {
-    // Signal 0 asks whether it's there, and sends nothing.
-    process.kill(pid, 0);
-
-    return true;
-  } catch (error) {
-    // Another user's process can't be signalled (`EPERM`), and is running.
-    return codeOf(error) !== "ESRCH";
-  }
+  return pidRuns(pid);
 };
 
 /** Take away a lock nobody holds. It's moved aside first, and looked at there: another sandbox may have taken it over since it was read, and its own is put back. */

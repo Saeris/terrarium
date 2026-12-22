@@ -18,6 +18,7 @@ import {
 import { kemKeyFrom, keyFrom } from "../keys";
 import { once } from "../lifetime";
 import { miniflareReady, seconds, START_MS } from "./ready";
+import { keptIn, temporaryDirectory } from "../temporary";
 
 /** Cirrus bundled into one module by `yarn build:engines`, with its Durable Objects. Found from the source (`src/engines/`) and from the built package (`dist/`) alike. */
 const BUNDLE =
@@ -93,45 +94,47 @@ export const startCirrus = async ({
   const kemKey = await kemKeyFrom(account.kemKey);
   const authToken = secret();
   // Written in Miniflare 4’s shape, which Miniflare 5 still converts: the shape Wrangler’s own options come in.
-  const miniflare = new Miniflare(
-    convertV4MiniflareOptions({
-      modules: true,
-      scriptPath: BUNDLE,
-      // Module names are relative to this; left to the default (the working directory), a bundle outside it gets a `../` name that workerd refuses.
-      modulesRoot: dirname(BUNDLE),
-      compatibilityDate: "2025-12-02",
-      compatibilityFlags: ["nodejs_compat"],
-      durableObjects: {
-        ACCOUNT: { className: "AccountDurableObject", useSQLite: true },
-        SPACES: { className: "SpaceDurableObject", useSQLite: true },
-        SPACES_INDEX: { className: "SpaceIndexDurableObject", useSQLite: true }
-      },
-      r2Buckets: ["BLOBS"],
-      bindings: {
-        DID: account.did,
-        HANDLE: account.handle,
-        PDS_HOSTNAME: account.hostname,
-        AUTH_TOKEN: authToken,
-        SIGNING_KEY: account.signingKey,
-        SIGNING_KEY_PUBLIC: (await signingKey.exportPublicKey("did")).slice(
-          "did:key:".length
-        ),
-        JWT_SECRET: jwtSecret(account.signingKey),
-        PASSWORD_HASH: await hash(account.password, 10),
-        // Atproto spaces, which the account's DID document already names this key for.
-        SPACES_ENABLED: "true",
-        SPACES_KEM_KEY: account.kemKey,
-        SPACES_KEM_KEY_PUBLIC: (await kemKey.exportPublicKey("did")).slice(
-          "did:key:".length
-        )
-      },
-      ...(persist !== undefined && { resourcePersistencePath: persist }),
-      ...(listen && { host: listen.host, port: listen.port }),
-      ...(output && { handleStructuredLogs: output }),
-      outboundService: async (request): Promise<WorkerResponse> =>
-        responseToWorker(await outbound(await fromWorker(request)))
-    })
-  );
+  const options = convertV4MiniflareOptions({
+    modules: true,
+    scriptPath: BUNDLE,
+    // Module names are relative to this; left to the default (the working directory), a bundle outside it gets a `../` name that workerd refuses.
+    modulesRoot: dirname(BUNDLE),
+    compatibilityDate: "2025-12-02",
+    compatibilityFlags: ["nodejs_compat"],
+    durableObjects: {
+      ACCOUNT: { className: "AccountDurableObject", useSQLite: true },
+      SPACES: { className: "SpaceDurableObject", useSQLite: true },
+      SPACES_INDEX: { className: "SpaceIndexDurableObject", useSQLite: true }
+    },
+    r2Buckets: ["BLOBS"],
+    bindings: {
+      DID: account.did,
+      HANDLE: account.handle,
+      PDS_HOSTNAME: account.hostname,
+      AUTH_TOKEN: authToken,
+      SIGNING_KEY: account.signingKey,
+      SIGNING_KEY_PUBLIC: (await signingKey.exportPublicKey("did")).slice(
+        "did:key:".length
+      ),
+      JWT_SECRET: jwtSecret(account.signingKey),
+      PASSWORD_HASH: await hash(account.password, 10),
+      // Atproto spaces, which the account's DID document already names this key for.
+      SPACES_ENABLED: "true",
+      SPACES_KEM_KEY: account.kemKey,
+      SPACES_KEM_KEY_PUBLIC: (await kemKey.exportPublicKey("did")).slice(
+        "did:key:".length
+      )
+    },
+    ...(persist !== undefined && { resourcePersistencePath: persist }),
+    ...(listen && { host: listen.host, port: listen.port }),
+    ...(output && { handleStructuredLogs: output }),
+    outboundService: async (request): Promise<WorkerResponse> =>
+      responseToWorker(await outbound(await fromWorker(request)))
+  });
+  // Miniflare's own directory, removed if it isn't ready in the end.
+  await using starting = new AsyncDisposableStack();
+  const { path } = starting.use(await temporaryDirectory());
+  const miniflare = keptIn(path, () => new Miniflare(options));
 
   const { origin: runtime } = await miniflareReady(
     miniflare,
@@ -140,7 +143,12 @@ export const startCirrus = async ({
       `Cirrus wasn't ready after ${seconds(START_MS)}: its workerd never said it was listening.`
   );
 
-  const dispose = once(async () => miniflare.dispose());
+  // Ready: what's left to let go of is this engine's now.
+  const kept = starting.move();
+  const dispose = once(async () => {
+    await miniflare.dispose();
+    await kept.disposeAsync();
+  });
 
   return {
     authToken,

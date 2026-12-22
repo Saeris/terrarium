@@ -1,9 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,6 +10,7 @@ import * as v from "valibot";
 import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
 import { once } from "../lifetime";
+import { temporaryDirectory } from "../temporary";
 import { lastPrinted } from "./ready";
 import {
   DEFAULT_REFERENCE_PDS,
@@ -207,13 +207,7 @@ export const startReference = async ({
 
   // What's started is let go, last first, if it never gets as far as ready: its process, then its temporary directory.
   await using starting = new AsyncDisposableStack();
-  const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-reference-")));
-
-  if (dir === undefined) {
-    starting.defer(async () =>
-      rm(data, { recursive: true, force: true, maxRetries: 5 })
-    );
-  }
+  const data = dir ?? starting.use(await temporaryDirectory()).path;
 
   /** Where this process reaches it: on every address, the loopback is one. */
   const at = { host: host === "0.0.0.0" ? "127.0.0.1" : host, port };

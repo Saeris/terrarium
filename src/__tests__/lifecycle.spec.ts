@@ -268,7 +268,7 @@ describe("a group host that's a command, starting", () => {
 
     const made = temporary
       .slice(before)
-      .filter((dir) => basename(dir).startsWith("terrarium-groups-"));
+      .filter((dir) => basename(dir).startsWith("terrarium-"));
 
     expect(made).toHaveLength(1);
     expect(made.filter((dir) => existsSync(dir))).toEqual([]);
