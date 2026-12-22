@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -23,7 +23,7 @@ import {
   type TerrariumEvent,
   type Trace
 } from "./events";
-import { replaceFile } from "./files";
+import { checked, readJson, replaceFile } from "./files";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import type { GroupHostEngine } from "./engines/group-host";
 import {
@@ -195,6 +195,11 @@ const stateSchema = v.object({
   /** Which DID publishes each domain's lexicons, as its `_lexicon` TXT record would say. */
   lexicons: v.optional(v.record(v.string(), v.string())),
   groups: v.optional(v.array(storedGroupSchema))
+});
+
+/** A state file from an earlier version. */
+const olderSchema = v.object({
+  version: v.pipe(v.number(), v.ltValue(VERSION))
 });
 
 /** The collection a lexicon is published in, one record per lexicon with its NSID as the rkey. */
@@ -640,27 +645,25 @@ const keyedCollections = (records: readonly SeedRecord[]): Set<string> =>
   );
 
 const readState = async (file: string): Promise<State> => {
-  const text = await readFile(file, "utf8").catch(() => undefined);
+  const json = await readJson(file);
 
-  if (text === undefined) {
+  if (json === undefined) {
     return { version: VERSION, accounts: [] };
   }
 
-  const state: unknown = JSON.parse(text);
-  const parsed = v.safeParse(stateSchema, state);
-
-  if (!parsed.success) {
+  if (v.is(olderSchema, json)) {
     throw new Error(
       `${file} was made by an older Terrarium, whose accounts name other addresses. Delete its directory and start again.`
     );
   }
 
-  const { reference, ...read } = parsed.output;
+  const state = checked(file, stateSchema, json);
+  const { reference, ...read } = state;
 
   // A Terrarium with a single reference PDS kept it as `reference`, and started it with the sandbox only for an account on it. One with accounts is that PDS, by the name it has always had; one without is left as it was, unstarted, and its secrets are taken up when it's next started.
   return reference === undefined ||
     !read.accounts.some(({ engine }) => engine === "reference")
-    ? parsed.output
+    ? state
     : {
         ...read,
         references: { [DEFAULT_REFERENCE_PDS]: reference, ...read.references }

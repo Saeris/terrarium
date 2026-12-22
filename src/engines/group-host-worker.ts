@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   convertV4MiniflareOptions,
@@ -10,6 +10,7 @@ import * as v from "valibot";
 import type { WebSocket } from "ws";
 import { responseFromWorker, toWorker } from "../bridge";
 import { reporter, workerdLogs } from "../events";
+import { checked, readJson } from "../files";
 import { newKey } from "../keys";
 import { outbound } from "../miniflare";
 import type { Terrarium } from "../terrarium";
@@ -70,9 +71,9 @@ const secretsFor = async (
   file: string | undefined
 ): Promise<Record<string, string>> => {
   const kept =
-    file !== undefined && existsSync(file)
-      ? v.parse(secretsSchema, JSON.parse(await readFile(file, "utf8")))
-      : {};
+    file === undefined
+      ? {}
+      : checked(file, secretsSchema, (await readJson(file)) ?? {});
   const missing = names.filter((name) => kept[name] === undefined);
 
   for (const name of missing) {

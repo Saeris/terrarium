@@ -1,9 +1,8 @@
-import { readFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { Readable, type Duplex } from "node:stream";
 import * as v from "valibot";
-import { replaceFile } from "./files";
+import { checked, readJson, replaceFile } from "./files";
 import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -232,11 +231,11 @@ export const createApps = async (
   };
 
   if (file !== undefined) {
-    const saved = await readFile(file, "utf8").catch(() => undefined);
-
-    for (const app of saved === undefined
-      ? []
-      : v.parse(v.array(appSchema), JSON.parse(saved))) {
+    for (const app of checked(
+      file,
+      v.array(appSchema),
+      (await readJson(file)) ?? []
+    )) {
       put(app);
     }
   }

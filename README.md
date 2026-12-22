@@ -966,6 +966,8 @@ The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstr
 
 Add your state directory to `.gitignore`: it holds every account's keys and password, and the proxy's certificate authority.
 
+A sandbox doesn't start from a state directory it can't read whole: a file that's held by another program, belongs to another user, or was cut short is an error naming it, and is left as it is, rather than taken for an empty sandbox and written over. Put back a good copy, such as a CI cache's, or delete the directory to start again.
+
 ## 🚧 Not yet
 
 Every service the atmosphere has, what the sandbox runs for each, and where it differs from the network are mapped in [the architecture document](./docs/architecture.md).
