@@ -13,6 +13,7 @@ import { reporter, workerdLogs } from "../events";
 import { newKey } from "../keys";
 import { outbound } from "../miniflare";
 import type { Terrarium } from "../terrarium";
+import { miniflareReady, seconds } from "./ready";
 
 /**
  * A group host that is a Cloudflare Worker, run under Miniflare on the real `workerd`, as each Cirrus account is: from its built bundle and the bindings it declares, with its Durable Objects (SQLite-backed) and R2 buckets kept in the sandbox's state directory, secrets Terrarium makes for it once and keeps beside them, and the sandbox as its whole network.
@@ -46,6 +47,10 @@ export interface WorkerHostOptions {
   readonly dir?: string | undefined;
   /** What the sandbox's event log calls it: `host:groups`. */
   readonly component: string;
+  /** What an error calls it. */
+  readonly what: string;
+  /** How long it has to be ready before its start is given up on. */
+  readonly readyMs: number;
 }
 
 /** The host as the sandbox runs it. */
@@ -98,7 +103,9 @@ export const startWorkerHost = async (
     vars,
     port,
     dir,
-    component
+    component,
+    what,
+    readyMs
   }: WorkerHostOptions
 ): Promise<StartedHost> => {
   const entry = resolve(script);
@@ -145,37 +152,37 @@ export const startWorkerHost = async (
     })
   );
 
-  try {
-    const { origin } = await miniflare.ready;
+  const { origin } = await miniflareReady(
+    miniflare,
+    readyMs,
+    () =>
+      `${what}, the Worker ${entry}, wasn't ready after ${seconds(readyMs)}. What it printed is in the sandbox's event log.`
+  );
 
-    return {
-      origin,
-      async fetch(request) {
-        return responseFromWorker(
-          await miniflare.dispatchFetch(await toWorker(request))
+  return {
+    origin,
+    async fetch(request) {
+      return responseFromWorker(
+        await miniflare.dispatchFetch(await toWorker(request))
+      );
+    },
+    async upgrade(url) {
+      const response = await miniflare.dispatchFetch(url, {
+        headers: { upgrade: "websocket" }
+      });
+
+      if (!response.webSocket) {
+        throw new Error(
+          `${url} answered ${String(response.status)}, not a WebSocket.`
         );
-      },
-      async upgrade(url) {
-        const response = await miniflare.dispatchFetch(url, {
-          headers: { upgrade: "websocket" }
-        });
-
-        if (!response.webSocket) {
-          throw new Error(
-            `${url} answered ${String(response.status)}, not a WebSocket.`
-          );
-        }
-
-        response.webSocket.accept();
-
-        return response.webSocket;
-      },
-      async dispose() {
-        await miniflare.dispose();
       }
-    };
-  } catch (error) {
-    await miniflare.dispose();
-    throw error;
-  }
+
+      response.webSocket.accept();
+
+      return response.webSocket;
+    },
+    async dispose() {
+      await miniflare.dispose();
+    }
+  };
 };

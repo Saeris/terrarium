@@ -23,6 +23,7 @@ import {
   groupHostNames,
   type GroupHostNames
 } from "./group-host-names";
+import { seconds, START_MS, within } from "./ready";
 import { forward } from "./reference";
 
 /**
@@ -51,6 +52,8 @@ export interface GroupHostOptions {
   readonly proxyPort?: number | undefined;
   /** Where the host keeps its database, blobs and keys. For a command, a temporary directory, removed on dispose, when left out; for a Worker, memory. */
   readonly dir?: string | undefined;
+  /** How long the host, and then its console, each has to answer before the start is given up on. `START_MS` when left out. */
+  readonly readyMs?: number | undefined;
 }
 
 export interface GroupHostEngine {
@@ -149,12 +152,19 @@ const reachesWindows = async (
     ],
     { stdio: "ignore", windowsHide: true }
   );
-  const code = await new Promise<number | null>((resolve) => {
+  const exited = new Promise<number | null>((resolve) => {
     probe.once("exit", resolve);
     probe.once("error", () => {
       resolve(null);
     });
   });
+  // The probe has a limit of its own, but WSL, which may have to start first, doesn't.
+  const code = await within(
+    START_MS,
+    exited,
+    () =>
+      `WSL didn't answer in ${seconds(START_MS)}, when Terrarium asked it (\`${[file, ...args].join(" ")}\`) whether it reaches Windows at ${address}:${port}, which the group host has to.`
+  ).finally(() => probe.kill());
 
   // 124 is `timeout`'s own: nothing answered.
   if (code === 124) {
@@ -167,9 +177,10 @@ const reachesWindows = async (
 /** A process Terrarium starts and stops. It's asked to stop by closing its input, which a wrapper in WSL can hear where a signal to `wsl.exe` never reaches the Linux process, then by a signal once `grace` milliseconds have passed, then killed. */
 interface Started {
   readonly child: ChildProcess;
-  /** Every line it has printed on stderr, for saying why it stopped. */
-  readonly stderr: string[];
-  readonly exited: Promise<number | null>;
+  /** The last of what it has printed, on stdout and stderr, for saying why it isn't ready. */
+  printed(): string;
+  /** Once it has ended, or couldn't be started: which of them, as an error says it. */
+  ended(): Promise<string>;
   stop(grace: number): Promise<void>;
 }
 
@@ -178,6 +189,12 @@ const HOST_GRACE = 1000;
 
 /** How long a process has, once signalled, before it's killed: a signal can be caught and ignored, except on Windows, where it's the kill. A second is plenty for a server that answers one by closing its connections, as SvelteKit's Node server does. */
 const KILL_AFTER = 1000;
+
+/** How much of what a process printed an error repeats: its last 4,000 characters, a screen or two. */
+const PRINTED = 4000;
+
+/** How long after a process has ended the last of what it printed may take to arrive, which its end can overtake. */
+const DRAIN_MS = 500;
 
 /** How much of the group host's own logging to show: `TERRARIUM_GROUP_HOST_LOG=info`, as `RUST_LOG` takes it. */
 const LOG_LEVEL = process.env["TERRARIUM_GROUP_HOST_LOG"];
@@ -205,13 +222,26 @@ const start = (
       })
     }
   });
-  const stderr: string[] = [];
+  let printed = "";
+  const keep = (chunk: Buffer): void => {
+    printed = `${printed}${chunk.toString("utf8")}`.slice(-PRINTED);
+  };
   const errors = outputLines(report, "stderr");
   let stopping = false;
-  const exited = new Promise<number | null>((resolve) => {
-    child.once("exit", resolve);
-    child.once("error", () => {
-      resolve(null);
+  const exited = new Promise<string>((resolve) => {
+    child.once("exit", (code, signal) => {
+      resolve(
+        `stopped before it was ready (${signal ?? `exit ${String(code)}`})`
+      );
+    });
+    // One that couldn't be started never exits: this is all Node says of it.
+    child.once("error", (error) => {
+      resolve(`couldn't be started: ${error.message}`);
+    });
+  });
+  const drained = new Promise<void>((resolve) => {
+    child.once("close", () => {
+      resolve();
     });
   });
 
@@ -224,8 +254,9 @@ const start = (
       });
     }
   });
+  child.stdout.on("data", keep);
   child.stderr.on("data", (chunk: Buffer) => {
-    stderr.push(chunk.toString("utf8"));
+    keep(chunk);
     errors(chunk);
 
     if (LOG_LEVEL !== undefined) {
@@ -235,8 +266,14 @@ const start = (
 
   return {
     child,
-    stderr,
-    exited,
+    printed: () => printed,
+    async ended() {
+      const how = await exited;
+
+      await Promise.race([drained, sleep(DRAIN_MS, undefined, { ref: false })]);
+
+      return how;
+    },
     async stop(grace) {
       stopping = true;
 
@@ -261,30 +298,44 @@ const start = (
 };
 
 /** Until `url` answers at all: for a server that says nothing when it's ready, and for one in WSL, whose port reaches Windows a moment after it's listening. */
-const answers = async (
-  what: string,
-  url: string,
-  started: Started
-): Promise<void> => {
-  for (let tries = 0; tries < 600; tries++) {
-    if (started.child.exitCode !== null) {
-      throw new Error(
-        `${what} stopped before it was ready (exit ${String(started.child.exitCode)}):\n${started.stderr.join("")}`
-      );
-    }
-
+const answers = async (url: string, signal: AbortSignal): Promise<void> => {
+  while (!signal.aborted) {
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits on the one before.
-      await fetch(url);
+      await fetch(url, { signal });
 
       return;
     } catch {
       // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits on the one before.
-      await sleep(100);
+      await sleep(100, undefined, { signal });
     }
   }
+};
 
-  throw new Error(`${what} never answered at ${url}.`);
+/** Until a process is ready, as `waiting` finds it, which it can fail to be in two ways: it ends, or couldn't be started at all, or it takes longer than `ms`. Either says what was run, what came of it, and the last of what it printed. */
+const untilReady = async (
+  what: string,
+  command: readonly string[],
+  started: Started,
+  ms: number,
+  waiting: (signal: AbortSignal) => Promise<void>
+): Promise<void> => {
+  const over = new AbortController();
+  const said = (how: string): string =>
+    `${what}, \`${command.join(" ")}\` ${how}.${started.printed() === "" ? " It printed nothing." : ` The last it printed:\n${started.printed()}`}`;
+  const ended = async (): Promise<never> => {
+    const how = await started.ended();
+
+    throw new Error(said(how));
+  };
+
+  try {
+    await within(ms, Promise.race([waiting(over.signal), ended()]), () =>
+      said(`wasn't ready after ${seconds(ms)}, and was stopped`)
+    );
+  } finally {
+    over.abort();
+  }
 };
 
 /** What Terrarium tells the host, named as the reference host names its settings: in a command's environment, or as a Worker's variables. */
@@ -325,9 +376,14 @@ const startCommandHost = async (
     port,
     proxyPort = 0,
     dir,
-    component
+    what,
+    component,
+    readyMs
   }: Pick<GroupHostOptions, "port" | "proxyPort" | "dir"> & {
+    /** What an error calls it. */
+    readonly what: string;
     readonly component: string;
+    readonly readyMs: number;
   }
 ): Promise<StartedHost> => {
   // What's started is let go, last first, if the host never gets as far as answering: the host, its proxy, then its temporary directory.
@@ -394,42 +450,32 @@ const startCommandHost = async (
 
   starting.defer(async () => started.stop(HOST_GRACE));
 
-  await new Promise<void>((resolve, reject) => {
-    let ready = false;
-    // Read to the end: a pipe nobody reads fills up and stops the host mid-write.
-    const lines = createInterface({
-      input: started.child.stdout ?? process.stdin
-    });
-
-    lines.on("line", (line) => {
-      if (!ready && line.startsWith("listening on")) {
-        ready = true;
-        resolve();
-
-        return;
-      }
-
-      report({ kind: "output", data: { stream: "stdout", line } });
-
-      if (LOG_LEVEL !== undefined) {
-        process.stderr.write(`${line}\n`);
-      }
-    });
-    started.child.once("exit", (code) => {
-      if (!ready) {
-        reject(
-          new Error(
-            `The group host stopped before it was ready (exit ${String(code)}):\n${started.stderr.join("")}`
-          )
-        );
-      }
-    });
+  const listening = Promise.withResolvers<undefined>();
+  let ready = false;
+  // Read to the end: a pipe nobody reads fills up and stops the host mid-write.
+  const lines = createInterface({
+    input: started.child.stdout ?? process.stdin
   });
-  await answers(
-    "The group host",
-    `http://127.0.0.1:${String(hostPort)}/xrpc/_health`,
-    started
-  );
+
+  lines.on("line", (line) => {
+    if (!ready && line.startsWith("listening on")) {
+      ready = true;
+      listening.resolve(undefined);
+
+      return;
+    }
+
+    report({ kind: "output", data: { stream: "stdout", line } });
+
+    if (LOG_LEVEL !== undefined) {
+      process.stderr.write(`${line}\n`);
+    }
+  });
+
+  await untilReady(what, command, started, readyMs, async (signal) => {
+    await listening.promise;
+    await answers(`http://127.0.0.1:${String(hostPort)}/xrpc/_health`, signal);
+  });
 
   const at = { host: "127.0.0.1", port: hostPort };
   // Answering: stopping it is the engine's to do now.
@@ -470,7 +516,8 @@ export const startGroupHost = async (
     port,
     consolePort,
     proxyPort,
-    dir
+    dir,
+    readyMs = START_MS
   }: GroupHostOptions
 ): Promise<GroupHostEngine> => {
   if ((command === undefined) === (worker === undefined)) {
@@ -510,6 +557,7 @@ export const startGroupHost = async (
   }
 
   const component = `host:${name}`;
+  const what = `The group host ${name}`;
   // A command's host is told its port, so it's chosen now and its console can start beside it, told where it will be. A Worker's takes its own from Miniflare unless one was asked for, since Miniflare binds the port as it picks it: one picked here first could be taken, by another process picking the same way, before Miniflare came to bind it. Its console is then told where it is once it's there.
   const hostPort =
     worker === undefined || port !== undefined
@@ -562,10 +610,12 @@ export const startGroupHost = async (
 
     const origin = `http://127.0.0.1:${String(webPort)}`;
 
-    await answers(
-      "The group host's console",
-      `${origin}/_app/version.json`,
-      started
+    await untilReady(
+      `${what}'s console`,
+      consoleCommand,
+      started,
+      readyMs,
+      async (signal) => answers(`${origin}/_app/version.json`, signal)
     );
     console = forwardTo(origin);
     consoleOrigin = origin;
@@ -576,14 +626,18 @@ export const startGroupHost = async (
           port: hostPort,
           proxyPort,
           dir,
-          component
+          what,
+          component,
+          readyMs
         })
       : startWorkerHost(terrarium, {
           worker,
           vars,
           port: hostPort,
           dir,
-          component
+          what,
+          component,
+          readyMs
         });
   const [hosting, consoling] = await Promise.allSettled([
     startingHost,

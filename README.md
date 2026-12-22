@@ -678,6 +678,8 @@ The app gets what it asked for as far as the member's roles allow, and the host 
 
 Set `TERRARIUM_GROUP_HOST_LOG=info` (or another level, as `RUST_LOG` takes it) to see the host's logs. A process in WSL outlives the `wsl.exe` that started it, so `terrarium-group-host` stops the host when Terrarium closes its input: start the host through it.
 
+A host that can't start fails the sandbox's start, rather than holding it: at once when its command can't be run or it stops, and after a minute when it isn't answering by then. So does its console. The error names the host and the command, and says how it ended or how long it was given, and the last of what it printed.
+
 #### A group host that's a Worker
 
 A group host written for Cloudflare Workers runs under Miniflare instead, on the real `workerd`, as each Cirrus account does. Give Terrarium its bundle, as `wrangler deploy --dry-run --outdir <dir>` builds it, and the bindings its `wrangler.jsonc` declares, in place of a command:

@@ -17,6 +17,7 @@ import {
 } from "../bridge";
 import { kemKeyFrom, keyFrom } from "../keys";
 import { once } from "../lifetime";
+import { miniflareReady, seconds, START_MS } from "./ready";
 
 /** Cirrus bundled into one module by `yarn build:engines`, with its Durable Objects. Found from the source (`src/engines/`) and from the built package (`dist/`) alike. */
 const BUNDLE =
@@ -129,12 +130,11 @@ export const startCirrus = async ({
     })
   );
 
-  // A workerd that never became ready is stopped, rather than left running beside whatever started with it.
-  const { origin: runtime } = await miniflare.ready.catch(
-    async (error: unknown) => {
-      await miniflare.dispose();
-      throw error;
-    }
+  const { origin: runtime } = await miniflareReady(
+    miniflare,
+    START_MS,
+    () =>
+      `Cirrus wasn't ready after ${seconds(START_MS)}: its workerd never said it was listening.`
   );
 
   const dispose = once(async () => miniflare.dispose());

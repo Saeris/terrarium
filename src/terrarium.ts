@@ -43,6 +43,7 @@ import {
   type GroupRole,
   type JoinPolicy
 } from "./groups";
+import { seconds, START_MS, within } from "./engines/ready";
 import type { startReference } from "./engines/reference";
 import {
   DEFAULT_REFERENCE_PDS,
@@ -898,8 +899,11 @@ export const createTerrarium = async ({
 
   /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
   const follow = async (engine: Engine, endpoint: string): Promise<void> => {
-    const socket = await engine.upgrade(
-      `${endpoint}/xrpc/com.atproto.sync.subscribeRepos`
+    const socket = await within(
+      START_MS,
+      engine.upgrade(`${endpoint}/xrpc/com.atproto.sync.subscribeRepos`),
+      () =>
+        `${engine.component}'s firehose didn't open in ${seconds(START_MS)}.`
     );
 
     socket.addEventListener("message", ({ data }) => {
