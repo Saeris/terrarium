@@ -76,6 +76,17 @@ const jwtSecret = (signingKey: string): string =>
     .update("terrarium/cirrus/jwt-secret")
     .digest("base64");
 
+/** Each password's hash, for as long as this process runs. Making one holds up everything else in the process for 60 ms or more, and most accounts have the same password. */
+const hashes = new Map<string, Promise<string>>();
+
+const hashOf = async (password: string): Promise<string> => {
+  const made = hashes.get(password) ?? hash(password, 10);
+
+  hashes.set(password, made);
+
+  return made;
+};
+
 /** Start one Cirrus PDS under Miniflare, on the real `workerd` runtime, for one account. */
 export const startCirrus = async ({
   account,
@@ -117,7 +128,7 @@ export const startCirrus = async ({
         "did:key:".length
       ),
       JWT_SECRET: jwtSecret(account.signingKey),
-      PASSWORD_HASH: await hash(account.password, 10),
+      PASSWORD_HASH: await hashOf(account.password),
       // Atproto spaces, which the account's DID document already names this key for.
       SPACES_ENABLED: "true",
       SPACES_KEM_KEY: account.kemKey,

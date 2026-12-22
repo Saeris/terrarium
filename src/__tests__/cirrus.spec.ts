@@ -1,7 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { hash } from "bcryptjs";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import {
   startCirrus,
   type CirrusAccount,
@@ -13,6 +14,8 @@ import { PROCESS_HOOK_MS } from "./hooks";
 /**
  * Cirrus is the PDS businesses run on in production, so Terrarium runs the same code rather than an imitation. These check the three things everything else builds on: it answers XRPC, it streams its firehose, and an account survives a restart with the same identity.
  */
+
+vi.mock(import("bcryptjs"), { spy: true });
 
 const ORIGIN = "https://pds.alice.test";
 const NOTE = "dev.terrarium.test.note";
@@ -156,4 +159,63 @@ describe("cirrus inside Terrarium", () => {
     });
     expect(record.status).toBe(200);
   }, 60_000);
+});
+
+// Hashing a password is slow on purpose, 60 ms or more of this process's one thread, in which nothing else in the sandbox or the test runs. Every account has the same password unless it's given one, so a suite that makes eight waited half a second for the same answer eight times.
+describe("several accounts with one password", () => {
+  it(
+    "have it hashed once, and each signs in with it",
+    async () => {
+      vi.mocked(hash).mockClear();
+
+      const password = "the same for each";
+      const accounts = await Promise.all(
+        ["one", "two"].map(async (name): Promise<CirrusAccount> => {
+          const key = await newKey();
+
+          return {
+            did: `did:web:${name}.test`,
+            handle: `${name}.test`,
+            hostname: `pds.${name}.test`,
+            password,
+            signingKey: key,
+            kemKey: await newKemKey()
+          };
+        })
+      );
+      const signIn = async (
+        { handle, hostname }: CirrusAccount,
+        engine: CirrusEngine,
+        given: string
+      ): Promise<number> =>
+        (
+          await engine.fetch(
+            new Request(
+              `https://${hostname}/xrpc/com.atproto.server.createSession`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ identifier: handle, password: given })
+              }
+            )
+          )
+        ).status;
+
+      for (const account of accounts) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one started after another, as a sandbox's accounts often are.
+        await using engine = await startCirrus({
+          account,
+          outbound: async () => new Response(null, { status: 502 })
+        });
+
+        // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
+        await expect(signIn(account, engine, password)).resolves.toBe(200);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
+        await expect(signIn(account, engine, "another")).resolves.toBe(401);
+      }
+
+      expect(hash).toHaveBeenCalledOnce();
+    },
+    PROCESS_HOOK_MS
+  );
 });
