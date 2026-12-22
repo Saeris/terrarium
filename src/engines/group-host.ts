@@ -26,6 +26,7 @@ import {
   type GroupHostNames
 } from "./group-host-names";
 import { temporaryDirectory } from "../temporary";
+import { helperEnv } from "./helper-env";
 import { lastPrinted, seconds, START_MS, within } from "./ready";
 import { forward } from "./reference";
 
@@ -39,12 +40,14 @@ const HOST_PATHS = /^\/(?:xrpc|oauth|\.well-known|img)\//u;
 export interface GroupHostOptions {
   /** Its name, which its addresses are made from (`groupHostNames`). `groups` when left out. */
   readonly name?: string | undefined;
-  /** The command that starts the host, and its arguments. Run as it is, with Terrarium's settings in its environment. */
+  /** The command that starts the host, and its arguments. Run as it is, with Terrarium's settings in its environment, and `env`. */
   readonly command?: readonly string[] | undefined;
   /** Or the host as a Worker: its bundle and bindings, run under Miniflare with Terrarium's settings as its variables. */
   readonly worker?: GroupHostWorker | undefined;
   /** The command that starts its console (`node build` in the host's `web` directory, once built), which an app's sign-in as a group needs. Without it, groups work but apps can't sign in as one. */
   readonly console?: readonly string[] | undefined;
+  /** Variables of its own for the command and the console, which are handed little else of this process's environment (`helperEnv`). Over Terrarium's settings, but for those in `FIXED`. */
+  readonly env?: Readonly<Record<string, string>> | undefined;
   /** Path prefixes its deployment's proxy sends to the host, beside `HOST_PATHS`, rather than to its console: routes of its own, such as `/experimental/`. Each is whole path segments, with or without its last slash: `/experimental` takes `/experimental/inboxes`, and not `/experimentally`. */
   readonly paths?: readonly string[] | undefined;
   /** The port the host listens on, where Terrarium reaches it at `127.0.0.1`. A free one when left out. */
@@ -158,7 +161,7 @@ const reachesWindows = async (
       "-c",
       `timeout ${String(PROBE_SECONDS)} bash -c '</dev/tcp/${address}/${port}'`
     ],
-    { stdio: "ignore", windowsHide: true }
+    { stdio: "ignore", windowsHide: true, env: helperEnv() }
   );
   const exited = new Promise<number | null>((resolve) => {
     probe.once("exit", resolve);
@@ -218,14 +221,11 @@ const start = (
   const child = spawn(file, args, {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
-    env: {
-      ...process.env,
+    env: helperEnv({
       ...env,
       // What wsl.exe hands the Linux process, with paths made Linux paths. Nothing reads it anywhere else.
-      ...(process.platform === "win32" && {
-        WSLENV: [process.env["WSLENV"], ...names].filter(Boolean).join(":")
-      })
-    }
+      ...(process.platform === "win32" && { WSLENV: names.join(":") })
+    })
   });
   const printed = lastPrinted();
   const keep = (chunk: Buffer): void => {
@@ -373,6 +373,23 @@ const ADDRESSES: ReadonlySet<string> = new Set([
   "PLC_URL",
   "HANDLE_DOMAIN",
   "CONSOLE_URL"
+]);
+
+/** What a command's `env` can't change, nor its console's: `ADDRESSES`, and the rest of what says where each is and how it reaches the sandbox, and nothing else. */
+const FIXED: ReadonlySet<string> = new Set([
+  ...ADDRESSES,
+  "PORT",
+  "HOST",
+  "GROUP_HOST",
+  "HOST_HEADER",
+  "PROTOCOL_HEADER",
+  "DATA_DIR",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "SSL_CERT_FILE",
+  "DNS_SERVERS",
+  "WSLENV"
 ]);
 
 /** A host that's a process: started with Terrarium's settings in its environment and a proxy of its own into the sandbox, and stopped by closing its input. */
@@ -523,6 +540,7 @@ export const startGroupHost = async (
     command,
     worker,
     console: consoleCommand,
+    env = {},
     paths = [],
     port,
     consolePort,
@@ -564,6 +582,14 @@ export const startGroupHost = async (
   if (taken.length > 0) {
     throw new Error(
       `A Worker group host's \`vars\` can't set ${taken.join(", ")}: Terrarium sets where the host is and what it reaches, and makes its secrets.`
+    );
+  }
+
+  const fixed = Object.keys(env).filter((key) => FIXED.has(key.toUpperCase()));
+
+  if (fixed.length > 0) {
+    throw new Error(
+      `A group host's \`env\` can't set ${fixed.join(", ")}: Terrarium sets where the host and its console are and what they reach.`
     );
   }
 
@@ -610,7 +636,8 @@ export const startGroupHost = async (
         HOST_HEADER: "x-forwarded-host",
         PROTOCOL_HEADER: "x-forwarded-proto",
         // As much as the host takes in one upload, past the Node adapter's 512K.
-        BODY_SIZE_LIMIT: "64M"
+        BODY_SIZE_LIMIT: "64M",
+        ...env
       },
       [],
       consoleReport
@@ -633,14 +660,19 @@ export const startGroupHost = async (
   };
   const startingHost =
     worker === undefined
-      ? startCommandHost(terrarium, command ?? [], vars, {
-          port: hostPort,
-          proxyPort,
-          dir,
-          what,
-          component,
-          readyMs
-        })
+      ? startCommandHost(
+          terrarium,
+          command ?? [],
+          { ...vars, ...env },
+          {
+            port: hostPort,
+            proxyPort,
+            dir,
+            what,
+            component,
+            readyMs
+          }
+        )
       : startWorkerHost(terrarium, {
           worker,
           vars,

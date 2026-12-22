@@ -324,6 +324,8 @@ interface GroupHostBase {
   readonly name?: string | undefined;
   /** The command that starts its console (`["node", "<group-host>/web/build"]`), where a member approves an app's sign-in as a group, at `https://groups.internal` (`https://<name>.internal`). Without it, apps can't sign in as a group. */
   readonly console?: readonly string[] | undefined;
+  /** Variables for `command` and `console`, such as a database's address or a secret of the host's: `{ DATABASE_URL: process.env.DATABASE_URL }`. Neither is handed this process's environment, where a CI job's secrets are, beyond what any program needs to run. They can change the settings Terrarium chooses, such as `INVITE_REQUIRED`, but not where the host is or what it reaches. A Worker has `vars` of its own. */
+  readonly env?: Readonly<Record<string, string>> | undefined;
   /** Path prefixes of the host's own, such as `["/experimental/"]`, that its deployment's proxy sends it beside the reference host's `/xrpc/`, `/oauth/`, `/.well-known/` and `/img/`. With a console running, a request at the host's address for any other path is sent to the console, as a deployment's proxy sends it; with none, the host gets every path anyway. Each is an absolute path, matched by whole segments: `/experimental` takes `/experimental/inboxes`, not `/experimentally`. */
   readonly paths?: readonly string[] | undefined;
   /** The port the host listens on, at `127.0.0.1`. A free one when left out. */

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { startReference } from "../engines/reference";
 import type { Reporter } from "../events";
 import { createTerrarium } from "../terrarium";
@@ -68,6 +68,33 @@ describe("the reference PDS's process, starting", () => {
       kind: "output",
       data: { stream: "stdout", line: "{ a: 1 }" }
     });
+  });
+
+  // Its process loads some 3,800 modules, from packages any of which could read what it's handed: a CI job's tokens, which a pull request from anyone can reach by changing one of them.
+  it("is handed nothing of this process's environment but what it needs to run", async () => {
+    vi.stubEnv("NPM_TOKEN", "a job's secret");
+    vi.stubEnv("PDS_EMAIL_SMTP_URL", "smtps://somebody:secret@mail.example");
+    // GitHub's runner stops what a job leaves running by finding this in it.
+    vi.stubEnv("RUNNER_TRACKING_ID", "github_1");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const said: Parameters<Reporter>[0][] = [];
+    const engine = await start("environment", said);
+
+    await engine.dispose();
+
+    const names = said
+      .flatMap((event) => (event.kind === "output" ? [event.data.line] : []))
+      .join(" ")
+      .split(" ");
+
+    expect(names).toEqual(
+      expect.arrayContaining(["PDS_PORT", "RUNNER_TRACKING_ID"])
+    );
+    expect(names).not.toContain("NPM_TOKEN");
+    expect(names).not.toContain("PDS_EMAIL_SMTP_URL");
   });
 
   // A temporary directory is made for its data each time, so one left by every failed start adds up, and nothing else will ever remove it.

@@ -13,6 +13,7 @@ import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
 import { once } from "../lifetime";
 import { temporaryDirectory } from "../temporary";
+import { helperEnv } from "./helper-env";
 import { lastPrinted } from "./ready";
 import {
   DEFAULT_REFERENCE_PDS,
@@ -229,8 +230,7 @@ export const startReference = async ({
     ],
     {
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
+      env: helperEnv({
         TERRARIUM_URL: control,
         // Nothing it does leaves the sandbox: a request to anywhere else is refused, and says so on stderr.
         TERRARIUM_UNOWNED: "refuse",
@@ -254,7 +254,7 @@ export const startReference = async ({
         // Its logs, at the level `TERRARIUM_REFERENCE_LOG` names, on this process's stderr; none without it.
         LOG_ENABLED: String(LOG_LEVEL !== undefined),
         ...(LOG_LEVEL !== undefined && { LOG_LEVEL })
-      }
+      })
     }
   );
   /** The last of what it printed, on stdout and stderr, for saying why it was never ready, or why it stopped. */
