@@ -20,14 +20,22 @@ import {
 } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { loadConfig, provision, type TerrariumConfig } from "../config";
-import { doorstep, faceSets, type FaceSets } from "../outside";
+import { entrance, type Inside } from "../outside";
 import { signIn } from "../playwright";
+import { share, type Viewer } from "../share";
 import { isRunning, startServer, type Server } from "../server";
 import type { Account, EngineName } from "../terrarium";
 import { terrarium } from "../vite";
 import { freePorts, sandboxPorts } from "./ports";
 import { PROCESS_HOOK_MS } from "./hooks";
-import { standIn, tunnels } from "./tunnel";
+import {
+  addressOf,
+  anyone,
+  standIn,
+  switchboard,
+  tunnels,
+  type Tunnels
+} from "./tunnel";
 
 /**
  * The Vite plugin is where an app says what sandbox it needs. `vite dev` must bring it up with the accounts and records named, reachable from the dev server's own process at the network's addresses, as the app's server code will look for them. The records are written every time, so the config stays what's there. A restart (an edited config) must not take the sandbox down under the new server, a sandbox someone else started must outlive the dev server, and Vitest's own server is left alone, since tests make their own sandboxes. The CLI reads the same options from the config file.
@@ -182,28 +190,55 @@ const scriptedSignIn = (host: string, account: () => Account): Plugin => {
   };
 };
 
-/** The door's step in front of the dev server, answering at `sets` of faces beside the door's own, for the app at `web.internal`: the plugin's own step has none until tunnels give it some. */
-const atFaces = (control: string, sets: FaceSets): Plugin => ({
-  name: "at-other-faces",
-  configureServer({ httpServer }) {
-    if (httpServer === null) {
-      return;
-    }
+/** `server`, the app at `web.internal`, as an entrance leads into it, with the sandbox at `control`. */
+const insideOf = (server: ViteDevServer, control: string): Inside => {
+  const { httpServer } = server;
 
-    doorstep(httpServer, {
-      control,
-      app: "web.internal",
-      port: () => {
-        const address = httpServer.address();
-
-        return typeof address === "object" && address !== null
-          ? address.port
-          : undefined;
-      },
-      faces: sets
-    });
+  if (httpServer === null) {
+    throw new Error("The dev server has no address of its own.");
   }
-});
+
+  return {
+    server: httpServer,
+    control,
+    app: "web.internal",
+    port: () => {
+      const address = httpServer.address();
+
+      return typeof address === "object" && address !== null
+        ? address.port
+        : undefined;
+    }
+  };
+};
+
+/** The set of addresses `faces` gives for a dev server, with nobody turned away. */
+const openTo = async (
+  faces: ReturnType<typeof tunnels>,
+  inside: Inside
+): Promise<Tunnels> => {
+  const entrances = new AsyncDisposableStack();
+  let set: Tunnels | undefined;
+
+  set = entrances.use(
+    await faces({
+      listen: async (host) =>
+        entrances.use(
+          await entrance({
+            gate: anyone,
+            host,
+            faces: () => set,
+            inside: () => inside
+          })
+        )
+    })
+  );
+
+  return {
+    ...set,
+    [Symbol.asyncDispose]: async () => entrances.disposeAsync()
+  };
+};
 
 /** Where the stand-in's tunnels are: every name under it is this machine to the browser the tests launch, as a tunnel's address leads here. */
 const TUNNELS = "tunnel.example";
@@ -489,6 +524,129 @@ describe("the Vite plugin", () => {
       }
     }, 60_000);
 
+    // The PDS fetches its client's metadata from the address a sign-in names, which anyone who can reach the PDS may choose: one of this dev server's own is asked for as if nobody were behind it.
+    it.each<EngineName>(["cirrus", "reference"])(
+      "isn't made to act on the developer's machine by a sign-in on %s",
+      async (engine) => {
+        const name = `${engine}-scripted`;
+        const account =
+          running.terrarium.account(name) ??
+          (await running.terrarium.createAccount({
+            name,
+            ...(engine === "reference" && { engine })
+          }));
+        const devPort = await freePorts();
+        const asked: string[] = [];
+        const server = await develop(
+          root,
+          { port, app: "web.internal" },
+          { host: "127.0.0.1", port: devPort, strictPort: true }
+        );
+
+        // Ahead of the door, to hear what the sandbox lets through.
+        server.httpServer?.prependListener(
+          "request",
+          (request: { url?: string }) => {
+            asked.push(request.url ?? "");
+          }
+        );
+        await server.listen();
+        await vi.waitFor(() => {
+          expect(running.apps.list()).toHaveLength(1);
+        });
+
+        try {
+          for (const client of [
+            "https://web.internal/client.json",
+            "https://web.internal/__open-in-editor?file=main.js"
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+            await running.terrarium.fetch(`${account.endpoint}/oauth/par`, {
+              method: "POST",
+              body: new URLSearchParams({
+                client_id: client,
+                response_type: "code",
+                redirect_uri: "https://web.internal/callback",
+                scope: "atproto",
+                state: "x",
+                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                code_challenge_method: "S256"
+              })
+            });
+          }
+
+          // Nor by a service it proxies to, which redirects there: Cirrus passes on the headers it was given, and follows.
+          const proxied: string[] = [];
+
+          {
+            // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+            using _view = running.terrarium.mount(
+              "view.internal",
+              async (request) => {
+                const { pathname } = new URL(request.url);
+
+                proxied.push(pathname);
+
+                return pathname === "/.well-known/did.json"
+                  ? Response.json({
+                      "@context": ["https://www.w3.org/ns/did/v1"],
+                      id: "did:web:view.internal",
+                      service: [
+                        {
+                          id: "#view",
+                          type: "AppView",
+                          serviceEndpoint: "https://view.internal"
+                        }
+                      ]
+                    })
+                  : new Response(null, {
+                      status: 302,
+                      headers: {
+                        location:
+                          "https://web.internal/__open-in-editor?file=main.js"
+                      }
+                    });
+              }
+            );
+
+            await running.terrarium.fetch(
+              `${account.endpoint}/xrpc/com.example.x`,
+              {
+                headers: {
+                  "atproto-proxy": "did:web:view.internal#view",
+                  "sec-fetch-site": "same-origin"
+                }
+              }
+            );
+          }
+
+          // The reference PDS proxies only for someone signed in.
+          if (engine === "cirrus") {
+            expect(proxied).toContain("/xrpc/com.example.x");
+          }
+
+          // It does ask, so the second would have come too.
+          expect(asked).toContain("/client.json");
+          expect(asked.filter((url) => url.includes("editor"))).toEqual([]);
+
+          // And what a share gives addresses to: servers, not the names accounts go by.
+          expect(running.terrarium.hosts()).toEqual(
+            expect.arrayContaining([
+              new URL(account.endpoint).host,
+              "web.internal"
+            ])
+          );
+          expect(running.terrarium.hosts()).not.toContain(account.handle);
+          await expect(
+            (await fetch(`${running.url}/hosts`)).json()
+          ).resolves.toEqual(running.terrarium.hosts());
+        } finally {
+          await server.close();
+        }
+      },
+      120_000
+    );
+
     // Not every sign-in is a redirect. An app's page may ask its server for the account's authorize URL and go there itself, as `@svelte-atproto/oauth`'s `oauthLogin` does, and the reference PDS's page goes on to its own address the same way once it's given consent. A browser outside the sandbox can't open either address, so the door has the page go where it would have been redirected to instead, and the sign-in ends where it began, at the dev server's own address, on either PDS.
     it.each<EngineName>(["cirrus", "reference"])(
       "takes any browser through a sign-in that a page's script starts, on %s",
@@ -573,15 +731,11 @@ describe("the Vite plugin", () => {
           }));
         const pds = new URL(account.endpoint).hostname;
         const devPort = await freePorts();
-        const sets = faceSets();
         const server = await develop(
           root,
           { port, app: "web.internal" },
           { host: "127.0.0.1", port: devPort, strictPort: true },
-          [
-            scriptedSignIn("web.internal", () => account),
-            atFaces(running.url, sets)
-          ]
+          [scriptedSignIn("web.internal", () => account)]
         );
 
         await server.listen();
@@ -589,12 +743,14 @@ describe("the Vite plugin", () => {
           expect(running.apps.list()).toHaveLength(1);
         });
 
-        await using tunnel = await standIn(devPort, TUNNELS);
-        const set = tunnels(tunnel.port, [], { secure: true });
-        const browser = await chromium.launch(TUNNELLED_CHROMIUM);
+        const board = switchboard();
 
-        // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-        using _added = sets.add(set);
+        await using tunnel = await standIn((at) => board.get(at), TUNNELS);
+        await using set = await openTo(
+          tunnels(tunnel.port, board, [], { secure: true }),
+          insideOf(server, running.url)
+        );
+        const browser = await chromium.launch(TUNNELLED_CHROMIUM);
 
         try {
           const page = await browser.newPage({ ignoreHTTPSErrors: true });
@@ -611,8 +767,7 @@ describe("the Vite plugin", () => {
           // Her PDS's own page, at the address its tunnel was given when the app's page went there.
           await signIn(page, {
             ...account,
-            endpoint:
-              tunnels(tunnel.port, [pds], { secure: true }).origin(pds) ?? ""
+            endpoint: addressOf(tunnel.port, pds, { secure: true })
           });
 
           const at = [set.app, set.origin(pds)];
@@ -638,7 +793,7 @@ describe("the Vite plugin", () => {
     );
 
     // Through a tunnel, hot reloading's WebSocket opens at the tunnel's address: a host Vite doesn't know, so refuses, and where no middleware sees it. The door's step lets it in as one from this machine, and only at a set's address.
-    it("connects hot reloading through another set's address, while Vite still refuses a host in no set", async () => {
+    it("connects hot reloading through another set's address, while Vite still refuses a host it doesn't know at its own port", async () => {
       const hot = join(root, "hot");
 
       await mkdir(hot, { recursive: true });
@@ -648,12 +803,10 @@ describe("the Vite plugin", () => {
       );
 
       const devPort = await freePorts();
-      const sets = faceSets();
       const server = await develop(
         hot,
         { port, app: "web.internal" },
-        { host: "127.0.0.1", port: devPort, strictPort: true },
-        [atFaces(running.url, sets)]
+        { host: "127.0.0.1", port: devPort, strictPort: true }
       );
 
       await server.listen();
@@ -661,11 +814,14 @@ describe("the Vite plugin", () => {
         expect(running.apps.list()).toHaveLength(1);
       });
 
-      await using tunnel = await standIn(devPort, TUNNELS);
-      const browser = await chromium.launch(TUNNELLED_CHROMIUM);
+      const board = switchboard();
 
-      // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-      using _added = sets.add(tunnels(tunnel.port, [], { secure: true }));
+      await using tunnel = await standIn((at) => board.get(at), TUNNELS);
+      await using set = await openTo(
+        tunnels(tunnel.port, board, [], { secure: true }),
+        insideOf(server, running.url)
+      );
+      const browser = await chromium.launch(TUNNELLED_CHROMIUM);
 
       try {
         const app = `app.${TUNNELS}:${String(tunnel.port)}`;
@@ -692,16 +848,235 @@ describe("the Vite plugin", () => {
         // At the tunnel's address, not by Vite's fallback straight to the dev server's own.
         expect(opened).toEqual([app]);
 
-        const stranger = await page.goto(
-          `https://stranger.${TUNNELS}:${String(tunnel.port)}/`
-        );
-
-        expect(stranger?.status()).toBe(403);
+        // The set's own address included: it's nothing to the dev server's own port.
+        await expect(
+          browse(devPort, new URL(set.app).host, "/")
+        ).resolves.toMatchObject({ status: 403 });
       } finally {
         await browser.close();
         await server.close();
       }
     }, 60_000);
+
+    // The whole of what a teammate does with a shared link, in a real browser: nothing until they're invited and the developer admits them, then the app, a sign-in at the account's own address, which a tunnel may take minutes to set up, so a page waits for it and goes on by itself (each a host of its own, which a cookie doesn't span, so the gate hands them a pass each way), hot reloading, and nothing again once they're let go.
+    it.each<EngineName>(["cirrus", "reference"])(
+      "lets a viewer in by invitation and the host's approval, through a sign-in at another of the share's addresses and hot reloading, on %s",
+      async (engine) => {
+        if (engine === "reference" && !REFERENCE_BUILT) {
+          throw new Error(
+            "dist/reference-child.mjs is missing: build with `vp pack` before testing the reference PDS."
+          );
+        }
+
+        const name = `${engine}-scripted`;
+        const account =
+          running.terrarium.account(name) ??
+          (await running.terrarium.createAccount({
+            name,
+            ...(engine === "reference" && { engine })
+          }));
+        const pds = new URL(account.endpoint).hostname;
+
+        await writeFile(
+          join(root, "hot.html"),
+          "<!doctype html><html><head><title>Hot</title></head><body></body></html>"
+        );
+
+        const devPort = await freePorts();
+        /** Every request that reached the dev server's middlewares, as they read it. */
+        const reached: string[] = [];
+        const server = await develop(
+          root,
+          { port, app: "web.internal" },
+          { host: "127.0.0.1", port: devPort, strictPort: true },
+          [
+            {
+              name: "what-reaches-the-app",
+              configureServer({ middlewares }) {
+                middlewares.use((request, _, next) => {
+                  reached.push(
+                    `${request.url ?? ""} ${request.rawHeaders.join(" ")}`
+                  );
+                  next();
+                });
+              }
+            },
+            scriptedSignIn("web.internal", () => account)
+          ]
+        );
+
+        await server.listen();
+        await vi.waitFor(() => {
+          expect(running.apps.list()).toHaveLength(1);
+        });
+
+        const board = switchboard();
+
+        await using tunnel = await standIn((at) => board.get(at), TUNNELS);
+        const inside = insideOf(server, running.url);
+        const set = {
+          app: addressOf(tunnel.port, "app", { secure: true })
+        };
+        const knocked: Viewer[] = [];
+        /** Settled once the account's own address is set up. */
+        const there = Promise.withResolvers<undefined>();
+        await using shared = share({
+          inside: () => inside,
+          faces: async (opening) => {
+            const found = await tunnels(tunnel.port, board, [], {
+              secure: true
+            })(opening);
+
+            return {
+              ...found,
+              open: async (host) => {
+                await there.promise;
+
+                return found.open(host);
+              }
+            };
+          },
+          // As time goes, but for the seconds a request waits for an address.
+          clock: {
+            now: () => Date.now(),
+            after: (ms, then) => {
+              const timer = setTimeout(then, ms < 10_000 ? 10 : ms);
+
+              return {
+                [Symbol.dispose]: () => {
+                  clearTimeout(timer);
+                }
+              };
+            }
+          },
+          on: (event) => {
+            if (event.type === "knocking") {
+              knocked.push(event.viewer);
+            }
+          }
+        });
+
+        await shared.open();
+
+        const browser = await chromium.launch(TUNNELLED_CHROMIUM);
+
+        try {
+          const page = await browser.newPage({ ignoreHTTPSErrors: true });
+          const hot: { host: string; connected: boolean; closed: boolean }[] =
+            [];
+
+          page.on("websocket", (socket) => {
+            const seen = {
+              host: new URL(socket.url()).host,
+              connected: false,
+              closed: false
+            };
+
+            hot.push(seen);
+            socket.on("framereceived", ({ payload }) => {
+              if (String(payload).includes('"type":"connected"')) {
+                seen.connected = true;
+              }
+            });
+            socket.on("close", () => {
+              seen.closed = true;
+            });
+          });
+
+          // Before an invitation: nothing, not the app, not Vite's client with its token, not the project's files, not hot reloading.
+          for (const path of [
+            "/",
+            "/@vite/client",
+            `/@fs/${root.replaceAll("\\", "/")}/hot.html`,
+            "/hot.html"
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one page after another.
+            const refused = await page.goto(`${set.app}${path}`);
+
+            expect(refused?.status()).toBe(403);
+          }
+
+          await expect(
+            page.evaluate(
+              async (url) =>
+                new Promise((resolve) => {
+                  const socket = new WebSocket(url, "vite-hmr");
+
+                  socket.addEventListener("open", () => {
+                    resolve("open");
+                  });
+                  socket.addEventListener("error", () => {
+                    resolve("refused");
+                  });
+                }),
+              `${set.app.replace("https:", "wss:")}/?token=any`
+            )
+          ).resolves.toBe("refused");
+          expect(reached).toEqual([]);
+
+          await page.goto(shared.invite().url);
+          await page.getByLabel("Your name").fill("A teammate");
+          await page.getByRole("button", { name: "Ask to join" }).click();
+          await page.getByText("Waiting to be let in").waitFor();
+          await vi.waitFor(() => {
+            expect(knocked).toHaveLength(1);
+          });
+          expect(knocked[0]).toMatchObject({
+            identity: { kind: "named", name: "A teammate" },
+            userAgent: expect.stringContaining("Chrome")
+          });
+
+          shared.admit(knocked[0]?.id ?? "");
+          await page.waitForURL(`${set.app}/`, { timeout: 10_000 });
+
+          await page.getByRole("button", { name: "Sign in" }).click();
+          await page
+            .getByText(`An address for ${pds} is being set up`)
+            .waitFor();
+          there.resolve(undefined);
+          await signIn(page, {
+            ...account,
+            endpoint: addressOf(tunnel.port, pds, { secure: true })
+          });
+
+          expect(new URL(page.url()).origin).toBe(set.app);
+          await expect(page.locator("body").innerText()).resolves.toBe(
+            `Signed in as ${account.did}`
+          );
+
+          await page.goto(`${set.app}/hot.html`);
+          await vi.waitFor(
+            () => {
+              expect(hot.filter(({ connected }) => connected)).toMatchObject([
+                { host: new URL(set.app).host }
+              ]);
+            },
+            { timeout: 15_000 }
+          );
+
+          // Nothing of the gate's ever reached the app.
+          expect(
+            reached.filter(
+              (seen) =>
+                seen.includes("terrarium-pass") ||
+                seen.includes("__Host-terrarium")
+            )
+          ).toEqual([]);
+
+          shared.revoke(knocked[0]?.id ?? "");
+          await vi.waitFor(() => {
+            expect(hot.every(({ closed }) => closed)).toBe(true);
+          });
+          await expect(
+            page.goto(`${set.app}/hot.html`).then((answer) => answer?.status())
+          ).resolves.toBe(403);
+        } finally {
+          await browser.close();
+          await server.close();
+        }
+      },
+      120_000
+    );
 
     // A Worker's requests are made in workerd, which nothing the plugin does to the dev server's own process reaches. So the Worker's entry, as `@cloudflare/vite-plugin` writes it, is made to point the Worker's `fetch` at the sandbox before the Worker's own code runs.
     it("points a Worker under @cloudflare/vite-plugin at the sandbox, first thing in its entry", async () => {

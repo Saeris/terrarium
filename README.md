@@ -748,6 +748,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /jetstream`                                                                        | Which faults are switched on                                |
 | `POST /jetstream/pause`, `/jetstream/resume`                                            | Hold events back, then release them                         |
 | `POST /jetstream/ignore/:name`, `/heed/:name`                                           | Stop, then start, carrying an account                       |
+| `GET /hosts`                                                                            | Every host a PDS, group host, console or app is at          |
 | `GET /apps`, `POST /apps` `{ host, url }`                                               | Apps elsewhere on the LAN, put inside the sandbox           |
 | `DELETE /apps/:host`                                                                    | Take an app out                                             |
 | `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |

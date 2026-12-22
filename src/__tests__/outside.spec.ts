@@ -7,20 +7,14 @@ import {
   type Server,
   type ServerResponse
 } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { buffer } from "node:stream/consumers";
+import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { gzipSync } from "node:zlib";
-import { describe, expect, it } from "vite-plus/test";
-import {
-  door,
-  doorstep,
-  faceSets,
-  outward,
-  type DoorOptions,
-  type FaceSets
-} from "../outside";
-import { standIn, tunnels, type Tunnels } from "./tunnel";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { door, entrance, outward, type Gate, type Inside } from "../outside";
+import { anyone, standIn, switchboard, tunnels, type Tunnels } from "./tunnel";
 
 /**
  * The door lets a browser outside the sandbox sign in at the dev server's own address. Where a redirect sends the browser it translates as the redirect leaves; where a page's own script sends it, it can only translate in the page, so it puts a script of its own in each HTML page it passes. That script must be there before the page's own scripts run, must be let run by the page's Content-Security-Policy, and must leave alone everything that isn't a navigation to the sandbox. Whatever isn't an HTML page has to leave the door exactly as it came, since the door stands in front of everything a dev server serves.
@@ -108,7 +102,7 @@ const devServer = async <T>(
 
   return serving(
     (request, response) => {
-      door({ control, app: APP, port: () => listening, faces: faceSets() })(
+      door({ control, app: APP, port: () => listening })(
         request,
         response,
         () => {
@@ -232,40 +226,52 @@ const withSandbox = async <T>(
   );
 };
 
-/** What `use` is given by `throughTunnel`: the dev server's port, the stand-in's, the set of faces its tunnels give, and what takes that set away again, the sets of faces the door answers at beside its own, and what the sandbox was asked with. */
+/** What `use` is given by `throughTunnel`: the dev server's port, the stand-in's, the set of faces its tunnels give, what closes the set's entrances, how to open another set under a domain of its own, and what the sandbox was asked with. */
 interface Tunnelled {
   readonly port: number;
   readonly tunnel: number;
   readonly set: Tunnels;
-  readonly remove: () => void;
-  readonly sets: FaceSets;
+  readonly close: () => Promise<void>;
+  /** The port of each entrance of the first set, by the host it's for. */
+  readonly targets: ReadonlyMap<string | undefined, number>;
+  readonly another: (domain: string) => Promise<Tunnels>;
   readonly asked: IncomingHttpHeaders[];
 }
 
-/** A dev server behind the door and its step, as the app at web.internal, whose own responses `app` writes, with a sandbox that answers with `sandbox`, and a stand-in for tunnels in front of it, whose set of faces the door answers at, with `hosts` given tunnels already. */
+/** A dev server behind the door, as the app at web.internal, whose own responses `app` writes, with a sandbox that answers with `sandbox`, and a stand-in for tunnels in front of it, to the entrances of a set of faces that lets in whoever `gate` does, with `hosts` given tunnels already. */
 const throughTunnel = async <T>(
   hosts: readonly string[],
   app: Handler,
   use: (tunnelled: Tunnelled) => Promise<T>,
   sandbox: Handler = (_, response) => {
     response.writeHead(500).end();
-  }
+  },
+  gate: Gate = anyone
 ): Promise<T> => {
   const asked: IncomingHttpHeaders[] = [];
-  const sets = faceSets();
 
   return serving(
     (request, response) => {
+      if (request.url === "/hosts") {
+        response.end(
+          JSON.stringify(
+            ["alice", "bob"].map((name) => `${name}.terrarium.test`)
+          )
+        );
+
+        return;
+      }
+
       asked.push(request.headers);
       sandbox(request, response);
     },
     async (control) => {
       let listening = 0;
-      const options: DoorOptions = {
+      let inside: Inside | undefined;
+      const options = {
         control: `http://127.0.0.1:${String(control)}`,
         app: APP,
-        port: () => listening,
-        faces: sets
+        port: () => listening
       };
 
       return serving(
@@ -277,26 +283,58 @@ const throughTunnel = async <T>(
         async (port) => {
           listening = port;
 
-          await using tunnel = await standIn(port);
+          const board = switchboard();
 
-          const set = tunnels(tunnel.port, hosts);
+          await using tunnel = await standIn((at) => board.get(at));
+          await using entrances = new AsyncDisposableStack();
 
-          using remove = sets.add(set);
+          const targets = new Map<string | undefined, number>();
+
+          const open = async (
+            already: readonly string[],
+            domain?: string
+          ): Promise<Tunnels> => {
+            let set: Tunnels | undefined;
+
+            set = await tunnels(tunnel.port, board, already, {
+              ...(domain !== undefined && { domain })
+            })({
+              listen: async (host) => {
+                const opened = entrances.use(
+                  await entrance({
+                    gate,
+                    host,
+                    faces: () => set,
+                    inside: () => inside
+                  })
+                );
+
+                if (domain === undefined) {
+                  targets.set(host, Number(new URL(opened.target).port));
+                }
+
+                return opened;
+              }
+            });
+
+            return set;
+          };
 
           // Awaited here, so the stand-in is there for as long as it's used.
           const used = await use({
             port,
             tunnel: tunnel.port,
-            set,
-            remove,
-            sets,
+            set: await open(hosts),
+            close: async () => entrances.disposeAsync(),
+            targets,
+            another: async (domain) => open(hosts, domain),
             asked
           });
 
           return used;
         },
         (server) => {
-          doorstep(server, options);
+          inside = { ...options, server };
         }
       );
     }
@@ -1047,8 +1085,8 @@ describe("the door", () => {
       );
     });
 
-    // A host no set has is as it always was: the door can't tell it from the dev server's own address, and Vite refuses it unless it knows it.
-    it("leaves a request at an address in no set as it was before", async () => {
+    // The dev server's own port is this machine's door: what a request there says its `Host` is gets it nothing, whether it's a set's address or a stranger's, as Vite's own check on hosts can be turned off.
+    it("takes nothing at the dev server's own port for a request at a set's address, whatever its Host", async () => {
       const seen: IncomingHttpHeaders[] = [];
 
       await throughTunnel(
@@ -1059,50 +1097,373 @@ describe("the door", () => {
             .writeHead(302, { location: "https://alice.terrarium.test/" })
             .end();
         },
-        async ({ port, tunnel }) => {
-          const stranger = `stranger.tunnel.example:${String(tunnel)}`;
-          const answer = await ask(tunnel, stranger, {
-            headers: { origin: `http://${stranger}` }
-          });
+        async ({ port, set, asked }) => {
+          for (const origin of [
+            set.app,
+            set.origin("alice.terrarium.test") ?? "",
+            "http://stranger.tunnel.example"
+          ]) {
+            const { host } = new URL(origin);
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            const answer = await ask(port, host, { headers: { origin } });
 
-          expect(answer.headers.location).toBe(
-            outward("https://alice.terrarium.test/", APP, port)
+            // As the door answers a browser on this machine.
+            expect(answer.headers.location).toBe(
+              outward("https://alice.terrarium.test/", APP, port)
+            );
+            expect(seen.at(-1)).toMatchObject({ host, origin });
+          }
+
+          expect(asked).toEqual([]);
+        }
+      );
+    });
+
+    // Whose address a request came in at is known by the listener it came in by: a tunnel that rewrites `Host`, as cloudflared does when it's told to, changes nothing.
+    it("knows the address a request came in at by its entrance, whatever its Host", async () => {
+      const seen: IncomingHttpHeaders[] = [];
+
+      await throughTunnel(
+        ["alice.terrarium.test"],
+        (request, response) => {
+          seen.push(request.headers);
+          response
+            .writeHead(302, { location: "https://alice.terrarium.test/" })
+            .end();
+        },
+        async ({ port, set, asked, targets }) => {
+          for (const host of [
+            `localhost:${String(port)}`,
+            APP,
+            `${new URL(set.app).host}.`,
+            `alice.terrarium.test.localhost:${String(port)}`
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            const answer = await ask(targets.get(undefined) ?? 0, host);
+
+            expect(answer.headers.location).toBe(
+              `${set.origin("alice.terrarium.test") ?? ""}/`
+            );
+            expect(seen.at(-1)?.host).toBe(`localhost:${String(port)}`);
+          }
+
+          expect(asked).toEqual([]);
+
+          await ask(
+            targets.get("alice.terrarium.test") ?? 0,
+            `localhost:${String(port)}`
           );
-          expect(seen[0]).toMatchObject({
-            host: stranger,
-            origin: `http://${stranger}`,
-            "x-forwarded-proto": "https"
+
+          expect(asked.at(-1)).toMatchObject({
+            "x-terrarium-url": "https://alice.terrarium.test/"
           });
         }
       );
     });
 
-    // Tunnels close: an address that was a set's is nobody's once the set is gone.
-    it("stops answering at a set's addresses once the set is removed", async () => {
+    // Tunnels outlive what they lead to, when a process is killed or a restart drops the plugin: each has to be left with nothing at its end.
+    it("leaves a tunnel with nothing at its end once its entrance is closed", async () => {
       const seen: (string | undefined)[] = [];
 
       await throughTunnel(
         ["alice.terrarium.test"],
         (request, response) => {
-          seen.push(request.headers.host);
+          seen.push(request.url);
           response.writeHead(200).end();
         },
-        async ({ port, tunnel, remove, asked }) => {
-          const app = `app.tunnel.example:${String(tunnel)}`;
-          const alice = `alice-terrarium-test.tunnel.example:${String(tunnel)}`;
+        async ({ tunnel, set, close, asked }) => {
+          const at = [set.app, set.origin("alice.terrarium.test") ?? ""].map(
+            (origin) => new URL(origin).host
+          );
+          const answers = async (): Promise<number[]> =>
+            Promise.all(
+              at.map(async (host) => (await ask(tunnel, host)).status)
+            );
 
-          await ask(tunnel, app);
-          await ask(tunnel, alice);
-          remove();
-          await ask(tunnel, app);
-          await ask(tunnel, alice);
-
-          expect(seen).toEqual([`localhost:${String(port)}`, app, alice]);
-          // Asked for alice once, while the set was there.
+          await expect(answers()).resolves.toEqual([200, 200]);
+          await close();
+          // The stand-in's own word for a tunnel nothing answers behind.
+          await expect(answers()).resolves.toEqual([502, 502]);
+          expect(seen).toHaveLength(1);
           expect(asked).toHaveLength(1);
         },
         (_, response) => {
           response.writeHead(200).end();
+        }
+      );
+    });
+
+    // A path of two slashes is no path to `new URL`, and a dev server is taken down by an error nobody catches: every request here is anyone's to write.
+    it("turns away a target that isn't a path, and outlives whatever goes wrong with a request", async () => {
+      await throughTunnel(
+        ["alice.terrarium.test"],
+        (request, response) => {
+          if (request.url === "/throws") {
+            throw new Error("a plugin's own mistake");
+          }
+
+          response.writeHead(200).end("the app");
+        },
+        async ({ tunnel, set, port }) => {
+          const app = new URL(set.app).host;
+
+          for (const path of [
+            "//",
+            "//evil.example/x",
+            "/\\evil.example/x",
+            "http://evil.example/",
+            "/throws"
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            await expect(ask(tunnel, app, { path })).resolves.toMatchObject({
+              status: 403
+            });
+          }
+
+          await expect(
+            ask(tunnel, app, { headers: { referer: `${set.app}//` } })
+          ).resolves.toMatchObject({ status: 200 });
+          // Nor at this machine's own door.
+          await expect(
+            ask(port, `alice.terrarium.test.localhost:${String(port)}`, {
+              path: "//",
+              headers: { referer: "http://localhost//" }
+            })
+          ).resolves.toMatchObject({ status: 200 });
+        },
+        (_, response) => {
+          response.writeHead(200).end();
+        }
+      );
+    });
+
+    // A gate may take a while to decide, as one that asks another service would, and whoever asked may hang up meanwhile.
+    it("outlives whoever hangs up while the gate decides", async () => {
+      let deciding = 0;
+
+      await throughTunnel(
+        [],
+        (_, response) => {
+          response.writeHead(200).end();
+        },
+        async ({ targets, set }) => {
+          const { host } = new URL(set.app);
+
+          for (const headers of ["", "Connection: Upgrade\r\nUpgrade: x\r\n"]) {
+            const socket = connect(targets.get(undefined) ?? 0, "127.0.0.1");
+
+            socket.on("error", () => undefined);
+            socket.write(
+              `POST / HTTP/1.1\r\nHost: ${host}\r\n${headers}Content-Length: 9\r\n\r\nhalf`
+            );
+            // oxlint-disable-next-line eslint/no-await-in-loop, eslint/no-loop-func -- one after another.
+            await vi.waitFor(() => {
+              expect(deciding).toBe(1);
+            });
+            socket.resetAndDestroy();
+            // oxlint-disable-next-line eslint/no-await-in-loop, eslint/no-loop-func -- one after another.
+            await vi.waitFor(() => {
+              expect(deciding).toBe(0);
+            });
+          }
+        },
+        undefined,
+        {
+          async admit(request, at) {
+            deciding += 1;
+            await delay(100);
+            deciding -= 1;
+
+            return anyone.admit(request, at);
+          }
+        }
+      );
+    });
+
+    // Vite tells a cache to keep a dependency for a year, and an edge cache keeps a script by its name: one that did would hand the project's source to whoever asked next, with no gate between.
+    it("keeps every response out of the caches on its way, however its headers were given", async () => {
+      const given = "public, max-age=31536000, s-maxage=60, immutable";
+
+      await throughTunnel(
+        ["alice.terrarium.test"],
+        (request, response) => {
+          switch (request.url ?? "") {
+            case "/set": {
+              response.setHeader("Cache-Control", given);
+              response.setHeader("CDN-Cache-Control", "max-age=60");
+              response.end("x");
+
+              return;
+            }
+            case "/object": {
+              response
+                .writeHead(200, {
+                  "Cache-Control": given,
+                  "Surrogate-Control": "max-age=60",
+                  "x-kept": "1"
+                })
+                .end("x");
+
+              return;
+            }
+            case "/list": {
+              response
+                .writeHead(200, ["Cache-Control", given, "x-kept", "1"])
+                .end("x");
+
+              return;
+            }
+            default: {
+              response.end("x");
+            }
+          }
+        },
+        async ({ tunnel, set }) => {
+          const app = new URL(set.app).host;
+          const alice = new URL(set.origin("alice.terrarium.test") ?? "").host;
+          const kept = "private, max-age=31536000, immutable";
+
+          for (const [host, path, expected] of [
+            [app, "/set", kept],
+            [app, "/object", kept],
+            [app, "/list", kept],
+            [app, "/none", "private"],
+            [alice, "/", kept]
+          ] as const) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            const { headers } = await ask(tunnel, host, { path });
+
+            expect(headers).toMatchObject({
+              "cache-control": expected,
+              "cdn-cache-control": "no-store",
+              "cloudflare-cdn-cache-control": "no-store"
+            });
+            expect(headers).not.toHaveProperty("surrogate-control");
+          }
+
+          await expect(
+            ask(tunnel, app, { path: "/list" })
+          ).resolves.toMatchObject({ headers: { "x-kept": "1" } });
+        },
+        (_, response) => {
+          response.writeHead(200, { "cache-control": given }).end("x");
+        }
+      );
+    });
+
+    // Vite's one path that acts on the machine rather than answers from it opens a file in the developer's editor. To Vite a viewer looks like the developer, so it can't tell.
+    it("turns a viewer away from Vite's path that opens the developer's editor, however it's written", async () => {
+      const seen: (string | undefined)[] = [];
+
+      await throughTunnel(
+        // Where another app in the sandbox would be: its dev server is on someone's machine too.
+        ["alice.terrarium.test"],
+        (request, response) => {
+          seen.push(request.url);
+          response.writeHead(200).end();
+        },
+        async ({ tunnel, set, asked }) => {
+          for (const path of [
+            "/__open-in-editor?file=x",
+            "/x/..\\__open-in-editor?file=x",
+            "/__OPEN-in-editor/?file=x",
+            "/base/__open-in-editor.x?file=x",
+            "/%5f_open-in-editor?file=x"
+          ]) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            const { status } = await ask(tunnel, new URL(set.app).host, {
+              path
+            });
+            // Saying it's the app's own page, as anyone can who writes their own requests.
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            const { status: elsewhere } = await ask(
+              tunnel,
+              new URL(set.origin("alice.terrarium.test") ?? "").host,
+              { path, headers: { "sec-fetch-site": "same-origin" } }
+            );
+
+            expect([status, elsewhere]).toEqual([403, 403]);
+          }
+
+          expect(asked).toEqual([]);
+
+          await ask(tunnel, new URL(set.app).host, {
+            path: "/x?__open-in-editor"
+          });
+          expect(seen).toEqual(["/x?__open-in-editor"]);
+        }
+      );
+    });
+
+    // A PDS passes on an XRPC request's headers to the service it proxies it to. The pages it signs people in with need theirs: the reference PDS shows one only to a navigation, and takes a sign-in only from its own page.
+    it("leaves out where an XRPC request says it came from, and nothing of a sign-in's", async () => {
+      await throughTunnel(
+        ["alice.terrarium.test"],
+        (_, response) => {
+          response.end();
+        },
+        async ({ tunnel, set, asked }) => {
+          const { host } = new URL(set.origin("alice.terrarium.test") ?? "");
+          const said = {
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-mode": "same-origin",
+            "sec-fetch-dest": "empty"
+          };
+
+          for (const [path, kept] of [
+            ["/xrpc/com.example.x", {}],
+            ["/XRPC/com.example.x", {}],
+            ["/%78rpc/com.example.x", {}],
+            ["/x/../xrpc/com.example.x", {}],
+            ["/@atproto/oauth-provider/~api/sign-in", said],
+            ["/oauth/authorize?request_uri=/xrpc/", said]
+          ] as const) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            await ask(tunnel, host, { path, headers: said });
+            expect(
+              Object.fromEntries(
+                Object.entries(asked.at(-1) ?? {}).filter(([name]) =>
+                  name.startsWith("sec-fetch-")
+                )
+              )
+            ).toEqual(kept);
+          }
+        },
+        (_, response) => {
+          response.end();
+        }
+      );
+    });
+
+    // A viewer can have a PDS ask for any address of the sandbox's, as an OAuth client's metadata, and it asks at the app's sandbox host, as if nobody were behind it. A browser says when it's the app's own page asking, which is the developer's.
+    it("opens the developer's editor at the app's sandbox host only for the app's own page", async () => {
+      const seen: (string | undefined)[] = [];
+
+      await devServer(
+        (request, response) => {
+          seen.push(request.url);
+          response.writeHead(200).end();
+        },
+        async (port) => {
+          const path = "/__open-in-editor?file=main.js";
+          const asking = async (site?: string): Promise<number> =>
+            (
+              await ask(port, APP, {
+                path,
+                headers: {
+                  ...(site !== undefined && { "sec-fetch-site": site })
+                }
+              })
+            ).status;
+
+          await expect(asking()).resolves.toBe(403);
+          await expect(asking("cross-site")).resolves.toBe(403);
+          await expect(asking("none")).resolves.toBe(403);
+          await expect(asking("same-origin")).resolves.toBe(200);
+          await expect(
+            ask(port, APP, { path: "/client-metadata.json" })
+          ).resolves.toMatchObject({ status: 200 });
+          expect(seen).toEqual([path, "/client-metadata.json"]);
         }
       );
     });
@@ -1117,13 +1478,8 @@ describe("the door", () => {
           seen.push(request.url);
           response.writeHead(200).end();
         },
-        async ({ port, tunnel, set: one, sets }) => {
-          const two = tunnels(tunnel, ["alice.terrarium.test"], {
-            domain: "two.example"
-          });
-
-          // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
-          using _two = sets.add(two);
+        async ({ port, tunnel, set: one, another }) => {
+          const two = await another("two.example");
 
           const go = async (
             to: string,

@@ -70,6 +70,7 @@ export const forwardTo =
   (origin: string) =>
   async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+
     const headers: Record<string, string> = {};
 
     for (const [name, value] of request.headers) {

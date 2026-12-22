@@ -9,6 +9,7 @@ import {
   signOperation
 } from "@atcute/did-plc";
 import * as v from "valibot";
+import { actsHere, isBrowsers, isOwnPage } from "./acts-here";
 import { control } from "./control";
 import { startCirrus } from "./engines/cirrus";
 import {
@@ -439,6 +440,8 @@ export interface Terrarium extends AsyncDisposable {
   owns(url: string | URL): boolean;
   /** Whether a request is Terrarium's own traffic, to the processes behind its PDSes, which an interceptor in the same process must let through untouched. Mock Service Worker's lifecycle events still report it, so a test counting its app's requests leaves these out. */
   internal(url: string | URL): boolean;
+  /** Every host a server of the sandbox's own or a mounted app answers at now: each PDS, group host, console and app. Not the names they only vouch for, such as accounts' handles, nor the services it stands in for, such as `plc.directory`. */
+  hosts(): string[];
   /**
    * Put an app inside the sandbox at a `.test` or `.internal` host (`.internal` for an OAuth client, which atproto's OAuth libraries refuse to be at `.test`), so everything else there can reach it: a PDS fetching its OAuth client metadata or a page following a redirect back to it. Returns how to take it away again, which the end of a `using` scope calls too.
    *
@@ -1114,10 +1117,11 @@ export const createTerrarium = async ({
     );
   });
 
-  /** Hand a request to the service at its host, saying in `trace` which one that was. */
+  /** Hand a request that came by way of `from` to the service at its host, saying in `trace` which one that was. */
   const dispatch = async (
     request: Request,
-    trace: Trace
+    trace: Trace,
+    from: string | undefined
   ): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -1183,6 +1187,17 @@ export const createTerrarium = async ({
 
       trace.to = consoleOf ? `console:${consoleOf.name}` : `app:${url.host}`;
 
+      // For every app, whether or not its dev server knows of Terrarium.
+      if (
+        actsHere(url.pathname) &&
+        !(isBrowsers(from) && isOwnPage(request.headers.get("sec-fetch-site")))
+      ) {
+        return new Response(
+          `${url.pathname} acts on the machine ${url.host} runs on: only its own page may ask for it.`,
+          { status: 403 }
+        );
+      }
+
       return app(request);
     }
 
@@ -1235,7 +1250,9 @@ export const createTerrarium = async ({
 
   /** Route a request, and record it in the event log as from `from`. */
   const route = async (request: Request, from?: string): Promise<Response> =>
-    observe(events, request, from, async (trace) => dispatch(request, trace));
+    observe(events, request, from, async (trace) =>
+      dispatch(request, trace, from)
+    );
 
   /** Publish a `#atproto_kem` key for an account made before spaces, as `pds spaces kem --publish` does for a Cirrus: an update to its DID document, so it keeps its DID. */
   const publishKemKey = async (account: CirrusAccount): Promise<string> => {
@@ -1893,6 +1910,7 @@ export const createTerrarium = async ({
 
       return false;
     },
+    hosts: () => [...new Set([...engines.keys(), ...mounted.keys()])],
     mount(appHost, handler) {
       alive(`mount ${appHost}`);
 
