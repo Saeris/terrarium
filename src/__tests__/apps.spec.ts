@@ -102,24 +102,42 @@ describe("an app put inside the sandbox", () => {
     expect(heard?.host).toBe("callback.internal");
   });
 
-  // A PDS fetches whatever address of the sandbox's a sign-in names as its client's metadata. Any dev server put here would open its developer's editor for that, whether or not it knows of Terrarium.
-  it("isn't asked to act on its developer's machine by anything but its own page", async () => {
+  // A PDS fetches whatever address of the sandbox's a sign-in names as its client's metadata, and passes on the headers of a request it proxies, a browser's word for where it came from among them. Any dev server put here would open its developer's editor for that, whether or not it knows of Terrarium.
+  it("isn't asked to act on its developer's machine by anything but its own page, in a browser", async () => {
     // oxlint-disable-next-line unicorn/consistent-function-scoping -- it's this test's own.
-    const asking = async (site?: string): Promise<number> => {
+    const passed = async (from?: string, site?: string): Promise<boolean> => {
       heard = undefined;
 
-      const { status } = await terrarium.fetch(
+      await terrarium.fetch(
         new Request("https://callback.internal/__open-in-editor?file=x", {
           headers: { ...(site !== undefined && { "sec-fetch-site": site }) }
-        })
+        }),
+        from === undefined ? undefined : { from }
       );
 
-      return heard === undefined ? status : 0;
+      return heard !== undefined;
     };
 
-    await expect(asking()).resolves.toBe(403);
-    await expect(asking("cross-site")).resolves.toBe(403);
-    await expect(asking("same-origin")).resolves.toBe(0);
+    for (const browser of ["proxy", "playwright"]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+      await expect(passed(browser, "same-origin")).resolves.toBe(true);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+      await expect(passed(browser, "cross-site")).resolves.toBe(false);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+      await expect(passed(browser)).resolves.toBe(false);
+    }
+
+    for (const server of [
+      "pds:alice",
+      "host:groups",
+      "preload",
+      "worker",
+      "msw",
+      undefined
+    ]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+      await expect(passed(server, "same-origin")).resolves.toBe(false);
+    }
   });
 });
 

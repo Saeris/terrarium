@@ -308,7 +308,7 @@ export const startSharing = async (
   }
 };
 
-/** Take back every invitation still out, turning away whoever waits by one, and print another: for a link that's got to someone it shouldn't have. */
+/** Take back every invitation still out, turn away everyone waiting, and print another: for a link that's got to someone it shouldn't have. */
 export const replaceInvitation = (): Invitation => {
   const { share } = state;
 
@@ -316,7 +316,8 @@ export const replaceInvitation = (): Invitation => {
     throw new Error("terrarium: nothing is shared, so nobody is invited.");
   }
 
-  const before = waiting().length;
+  // By whatever link, one that's used up or out of date included: there's no telling who else has it.
+  const gone = waiting();
 
   state.quiet = true;
 
@@ -324,20 +325,21 @@ export const replaceInvitation = (): Invitation => {
     for (const invitation of share.invitations()) {
       invitation.revoke();
     }
+
+    for (const { id } of waiting()) {
+      share.revoke(id);
+    }
   } finally {
     state.quiet = false;
   }
 
-  const gone = before - waiting().length;
-
   say(
-    `every invitation until now is no good any more${gone > 0 ? `, and ${String(gone)} waiting by one ${gone === 1 ? "was" : "were"} turned away` : ""}. Whoever was let in is still in.`
+    `every invitation until now is no good any more${gone.length > 0 ? `, and ${String(gone.length)} who ${gone.length === 1 ? "was" : "were"} waiting ${gone.length === 1 ? "has" : "have"} been turned away` : ""}. Whoever was let in is still in.`
   );
 
   const invitation = share.invite(state.config?.invite);
 
   announce(invitation);
-  askNext();
 
   return invitation;
 };

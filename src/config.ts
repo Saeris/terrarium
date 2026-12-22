@@ -89,7 +89,7 @@ export interface Sharing {
   readonly current: Share | undefined;
   /** Share the dev server, once it's listening, and print an invitation to it. */
   start(config?: ShareConfig): Promise<Share>;
-  /** Make every invitation still out no good, turning away whoever waits by one, and print a new one: for a link that's got to someone it shouldn't have. Whoever was let in stays. */
+  /** Make every invitation still out no good, turn away everyone waiting, and print a new one: for a link that's got to someone it shouldn't have. Whoever was let in stays. */
   replaceInvitation(): Invitation;
   /** Close the share open now, if one is. */
   stop(): Promise<void>;

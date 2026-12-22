@@ -1395,6 +1395,46 @@ describe("the door", () => {
       );
     });
 
+    // A PDS passes on an XRPC request's headers to the service it proxies it to. The pages it signs people in with need theirs: the reference PDS shows one only to a navigation, and takes a sign-in only from its own page.
+    it("leaves out where an XRPC request says it came from, and nothing of a sign-in's", async () => {
+      await throughTunnel(
+        ["alice.terrarium.test"],
+        (_, response) => {
+          response.end();
+        },
+        async ({ tunnel, set, asked }) => {
+          const { host } = new URL(set.origin("alice.terrarium.test") ?? "");
+          const said = {
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-mode": "same-origin",
+            "sec-fetch-dest": "empty"
+          };
+
+          for (const [path, kept] of [
+            ["/xrpc/com.example.x", {}],
+            ["/XRPC/com.example.x", {}],
+            ["/%78rpc/com.example.x", {}],
+            ["/x/../xrpc/com.example.x", {}],
+            ["/@atproto/oauth-provider/~api/sign-in", said],
+            ["/oauth/authorize?request_uri=/xrpc/", said]
+          ] as const) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one request after another.
+            await ask(tunnel, host, { path, headers: said });
+            expect(
+              Object.fromEntries(
+                Object.entries(asked.at(-1) ?? {}).filter(([name]) =>
+                  name.startsWith("sec-fetch-")
+                )
+              )
+            ).toEqual(kept);
+          }
+        },
+        (_, response) => {
+          response.end();
+        }
+      );
+    });
+
     // A viewer can have a PDS ask for any address of the sandbox's, as an OAuth client's metadata, and it asks at the app's sandbox host, as if nobody were behind it. A browser says when it's the app's own page asking, which is the developer's.
     it("opens the developer's editor at the app's sandbox host only for the app's own page", async () => {
       const seen: (string | undefined)[] = [];

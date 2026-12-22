@@ -516,7 +516,7 @@ describe("sharing a dev server", () => {
     const second = await invited(2);
 
     expect(second.href).not.toBe(link.href);
-    expect(said()).toContain("2 waiting by one were turned away");
+    expect(said()).toContain("2 who were waiting have been turned away");
     expect(said()).not.toContain("was let go");
     expect(share.current?.viewers()).toMatchObject([{ state: "admitted" }]);
     await expect(knock(link)).resolves.toBe("");
@@ -528,6 +528,24 @@ describe("sharing a dev server", () => {
 
     expect(share.current?.invitations()).toEqual([third]);
     await expect(knock(second)).resolves.toBe("");
+  }, 60_000);
+
+  // A link that's used up is as likely to be in the wrong hands as one that isn't.
+  it("turns away whoever waits by an invitation that's no good any more, too, when they're replaced", async () => {
+    const { server } = await develop(
+      options({ cloudflared: [...FAKE], invite: { uses: 2 } })
+    );
+    const link = await invited();
+
+    await knock(link);
+    await knock(link);
+    await expect(knock(link)).resolves.toBe("");
+    expect(apiOf(server).current?.viewers()).toHaveLength(2);
+
+    apiOf(server).replaceInvitation();
+
+    expect(apiOf(server).current?.viewers()).toEqual([]);
+    expect(said()).toContain("2 who were waiting have been turned away");
   }, 60_000);
 
   // Vite's own check on hosts can be turned off, and many do for a tunnel: nothing may rest on it.
