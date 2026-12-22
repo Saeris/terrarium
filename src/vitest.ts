@@ -2,6 +2,7 @@ import * as v from "valibot";
 import { beforeEach } from "vitest";
 import {
   formatEvent,
+  formatExpected,
   formatInFlight,
   isEvent,
   openLogs,
@@ -152,6 +153,8 @@ const evidenceIn = async (
         `${formatEvent(event)}${times > 1 ? ` (×${String(times)})` : ""}`
     ),
     ...(hidden > 0 ? [`…and ${String(hidden)} more.`] : []),
+    // Not failures, but what the test was waiting for may be one: a record it expected to be there.
+    ...formatExpected(summary),
     ...formatInFlight(summary.inFlight),
     ...(alongside.size > 0
       ? [

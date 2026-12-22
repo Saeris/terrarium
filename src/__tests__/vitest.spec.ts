@@ -138,6 +138,10 @@ describe("a failing Vitest test's evidence", () => {
       );
       expect(evidence).not.toContain(PASSES);
       expect(evidence).toContain("1 failed, 0 on stderr");
+      // Not a failure, but it may be what the test was waiting for.
+      expect(evidence).toContain(
+        "\nrefused as the protocol expects: 1 HandleNotFound\n"
+      );
       // Where to read more, by the mark the test dropped.
       expect(evidence).toContain(
         'More: terrarium.events.list({ since: "the fixture > fails after a refusal" })'
