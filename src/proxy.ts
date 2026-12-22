@@ -406,7 +406,15 @@ export const startProxy = async (
 
   inner.on("upgrade", (incoming, socket, head) => {
     const target = targets.get(incoming.socket) ?? "";
-    const url = new URL(`wss://${target}${incoming.url ?? "/"}`);
+    const address = `wss://${target}${incoming.url ?? "/"}`;
+
+    if (!URL.canParse(address)) {
+      answering(incoming, socket).writeHead(400).end();
+
+      return;
+    }
+
+    const url = new URL(address);
 
     if (JETSTREAM_HOSTS.has(url.hostname)) {
       // Over HTTP, before any socket opens, as Bluesky's refuses.
@@ -427,6 +435,8 @@ export const startProxy = async (
       }
 
       sockets.handleUpgrade(incoming, socket, head, (ws) => {
+        // A frame that isn't one, say, which the socket closes itself for.
+        ws.on("error", () => undefined);
         upgrade(url, ws);
       });
 
@@ -465,10 +475,6 @@ export const startProxy = async (
   outer.keepAliveTimeout = 0;
 
   outer.on("connect", (incoming: IncomingMessage, socket: Socket, head) => {
-    const { hostname, port: targetPort } = new URL(
-      `https://${incoming.url ?? ""}`
-    );
-
     tunnels.add(socket);
     socket.once("close", () => {
       tunnels.delete(socket);
@@ -476,6 +482,16 @@ export const startProxy = async (
     socket.on("error", () => {
       socket.destroy();
     });
+
+    const address = `https://${incoming.url ?? ""}`;
+
+    if (!URL.canParse(address)) {
+      socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+
+      return;
+    }
+
+    const { hostname, port: targetPort } = new URL(address);
 
     if (!intercepts(hostname) && unowned === "refuse") {
       refuse(`https://${incoming.url ?? ""}`);
