@@ -326,9 +326,7 @@ describe("a sandbox whose reference PDS stops", () => {
       () => {
         expect(unhandled).toEqual([]);
         expect(said).toHaveBeenCalledWith(
-          expect.stringContaining(
-            `lost https://${REFERENCE_HOST}'s firehose and couldn't reconnect`
-          )
+          expect.stringContaining("pds:reference stopped on its own")
         );
       },
       { timeout: 5000 }

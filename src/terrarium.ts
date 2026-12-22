@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   defs,
   deriveDidFromGenesisOp,
@@ -43,7 +44,8 @@ import {
   type GroupRole,
   type JoinPolicy
 } from "./groups";
-import { seconds, START_MS, within } from "./engines/ready";
+import { become, type Living } from "./engines/life";
+import { RETRY_MS, seconds, START_MS, within } from "./engines/ready";
 import type { startReference } from "./engines/reference";
 import {
   DEFAULT_REFERENCE_PDS,
@@ -70,7 +72,7 @@ import { appview, type Profile } from "./appview";
 import { cdn } from "./cdn";
 import { slingshot } from "./slingshot";
 import { accountIn } from "./account";
-import { createJetstream, type Jetstream } from "./jetstream";
+import { createJetstream, seqOf, type Jetstream } from "./jetstream";
 import {
   accept,
   SUBSCRIBE,
@@ -226,15 +228,25 @@ type CirrusAccount = v.InferOutput<typeof cirrusAccountSchema>;
 interface Engine {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
-  /** Open its firehose. */
-  upgrade(url: string): Promise<FirehoseSocket>;
+  /** Open its firehose, which `hear` listens to from before it opens. */
+  upgrade(
+    url: string,
+    hear: (socket: FirehoseSocket) => void
+  ): Promise<unknown>;
   /** The `authorization` header that writes to an account's repo, for seeding. */
   authorization(account: StoredAccount): Promise<string>;
   /** Where it really runs: Terrarium's own traffic, which an interceptor in this process must let through. */
   readonly runtime: string;
   /** What the event log calls it: `pds:alice`, `pds:reference`, `host:groups`. */
   readonly component: string;
+  /** Settled when its process ends, with how, for one that nothing starts again. */
+  readonly died?: Promise<string> | undefined;
   dispose(): Promise<void>;
+}
+
+/** An engine at its host, and where it is in its life. */
+interface Hosted extends Living {
+  readonly engine: Engine;
 }
 
 /** A firehose, as both workerd's WebSockets and `ws`'s deliver it. */
@@ -472,7 +484,7 @@ export interface Terrarium extends AsyncDisposable {
   ): (pathname: string, init?: RequestInit) => Promise<Response>;
   /** A WebSocket to Jetstream without a socket, for clients that take a `connect` function. */
   connect(url: string): SocketLike;
-  /** The sandbox's reference PDSes, in the order they were first started, whether or not any account is on them. */
+  /** The sandbox's reference PDSes, in the order they were first started, whether or not any account is on them. One whose process has died isn't among them. */
   referencePdses(): readonly ReferencePds[];
   /** Start a reference PDS, `reference` unless it's given another name, with no accounts on it yet, as an app's sign-up flow finds a hosting provider's: or answer the one running. Its name is lowercase letters, digits and dashes, and not an account's or a group host's, since its host and handle domain are made from it as theirs are. With a state directory, it starts again with the sandbox. */
   startReferencePds(name?: string): Promise<ReferencePds>;
@@ -792,7 +804,7 @@ export const createTerrarium = async ({
   /** The group hosts, by name, in the order they were given, once they've started. */
   const groupHosts = new Map<string, GroupHostRunning>();
   /** Each account's PDS, by the host its DID document names. The reference PDS is one, at one host, for every account on it. */
-  const engines = new Map<string, Engine>();
+  const engines = new Map<string, Hosted>();
   /** Each reference PDS, by name, once something needs it, and the private control API its interception forwards the sandbox's addresses to. */
   const references = new Map<
     string,
@@ -875,6 +887,25 @@ export const createTerrarium = async ({
     }
   };
 
+  /** What to say of an engine whose process has died, by its host: nothing for one that hasn't. */
+  const crashOf = (at: string): string | undefined => {
+    const hosted = engines.get(at);
+
+    return hosted?.life.state === "crashed"
+      ? `${hosted.component} stopped on its own: ${hosted.life.why}`
+      : undefined;
+  };
+  /** The engine at a host, if there is one: refused, saying how it ended, once its process has died, rather than asked at a port nothing listens on. */
+  const engineAt = (at: string): Engine | undefined => {
+    const crash = crashOf(at);
+
+    if (crash !== undefined) {
+      throw new Error(crash);
+    }
+
+    return engines.get(at)?.engine;
+  };
+
   const localOf = (account: StoredAccount): string | undefined =>
     listen ? `http://${host}:${String(account.port)}` : undefined;
 
@@ -883,7 +914,11 @@ export const createTerrarium = async ({
     new URL(account.endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length);
 
   const dataOf = (account: StoredAccount): Account => {
-    const alias = localOf(account);
+    // Where nothing answers any more isn't an address to give.
+    const alias =
+      crashOf(new URL(account.endpoint).host) === undefined
+        ? localOf(account)
+        : undefined;
 
     return {
       name: account.name,
@@ -902,54 +937,144 @@ export const createTerrarium = async ({
     // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks for one.
     accountIn(terrarium, dataOf(account));
 
-  /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
-  const follow = async (engine: Engine, endpoint: string): Promise<void> => {
-    const socket = await within(
+  /** Feed a PDS's firehose to Jetstream, from `cursor` if it's given one, and pick it up again if it drops, for as long as the sandbox runs. */
+  const follow = async (
+    hosted: Hosted,
+    endpoint: string,
+    tries = 0,
+    cursor?: number
+  ): Promise<void> => {
+    const { engine, component } = hosted;
+    /** The last frame it sent, which says where to go on from: read only if the firehose drops. */
+    let last: Uint8Array | undefined;
+    let closed = false as boolean;
+
+    await within(
       START_MS,
-      engine.upgrade(`${endpoint}/xrpc/com.atproto.sync.subscribeRepos`),
-      () =>
-        `${engine.component}'s firehose didn't open in ${seconds(START_MS)}.`
+      engine.upgrade(
+        `${endpoint}/xrpc/com.atproto.sync.subscribeRepos${cursor === undefined ? "" : `?cursor=${String(cursor)}`}`,
+        (socket) => {
+          socket.addEventListener("message", ({ data }) => {
+            // An ArrayBuffer from workerd, a Buffer from `ws`.
+            if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
+              last = new Uint8Array(data);
+              jetstream.ingest(last, component, new URL(endpoint).host);
+            }
+          });
+          socket.addEventListener("close", () => {
+            closed = true;
+
+            if (hosted.life.state === "running") {
+              const since = last && seqOf(last);
+
+              become(hosted, {
+                state: "reconnecting",
+                tries: last === undefined ? tries : 0
+              });
+              // oxlint-disable-next-line eslint/no-use-before-define -- follow and refollow call each other, so one has to come first; this runs once the firehose drops, long after both exist.
+              void refollow(hosted, endpoint, since ?? cursor);
+            }
+          });
+        }
+      ),
+      () => `${component}'s firehose didn't open in ${seconds(START_MS)}.`
     );
 
-    socket.addEventListener("message", ({ data }) => {
-      // An ArrayBuffer from workerd, a Buffer from `ws`.
-      if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
-        jetstream.ingest(
-          new Uint8Array(data),
-          engine.component,
-          new URL(endpoint).host
-        );
-      }
-    });
-    socket.addEventListener("close", () => {
-      if (!over() && engines.get(new URL(endpoint).host) === engine) {
-        // oxlint-disable-next-line eslint/no-use-before-define -- follow and refollow call each other, so one has to come first; this runs once the firehose drops, long after both exist.
-        void refollow(engine, endpoint);
-      }
-    });
+    if (closed) {
+      throw new Error("its firehose closed as it opened");
+    }
+
+    // Its process may have died, or the sandbox be stopping it, while it opened.
+    if (
+      hosted.life.state === "starting" ||
+      hosted.life.state === "reconnecting"
+    ) {
+      become(hosted, { state: "running", tries });
+    }
   };
 
-  /** Follow a PDS's firehose again after it drops. A PDS whose process has stopped can't be followed any more: that mustn't take the process holding the sandbox with it, and nothing else would say so. */
-  const refollow = async (engine: Engine, endpoint: string): Promise<void> => {
-    try {
-      await follow(engine, endpoint);
-    } catch (error) {
-      if (!over()) {
+  /** How often a host's firehose has been asked for again, while it's still wanted: not once its process has died, or it's being stopped. */
+  const triesOf = ({ life }: Hosted): number | undefined =>
+    life.state === "reconnecting" ? life.tries : undefined;
+
+  /** Follow a PDS's firehose again after it drops, from the last event it sent, waiting longer before each try. A PDS can stop being there to follow, which mustn't take the process holding the sandbox with it, and nothing else would say so. */
+  const refollow = async (
+    hosted: Hosted,
+    endpoint: string,
+    cursor: number | undefined
+  ): Promise<void> => {
+    let error: unknown = new Error("it closes every connection");
+
+    for (;;) {
+      const wait = RETRY_MS[triesOf(hosted) ?? 0];
+
+      if (wait === undefined) {
         const message = `Terrarium lost ${endpoint}'s firehose and couldn't reconnect (${error instanceof Error ? error.message : String(error)}), so Jetstream no longer carries its accounts' events.`;
 
+        become(hosted, { state: "lost" });
         note({
           kind: "lifecycle",
-          from: engine.component,
+          from: hosted.component,
           failed: true,
           data: { state: "lost", message }
         });
         console.error(message);
+
+        return;
+      }
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits for the one before it to have failed.
+      await sleep(wait, undefined, { ref: false });
+
+      const tries = triesOf(hosted);
+
+      if (tries === undefined) {
+        return;
+      }
+
+      become(hosted, { state: "reconnecting", tries: tries + 1 });
+
+      try {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- see above.
+        await follow(hosted, endpoint, tries + 1, cursor);
+        note({
+          kind: "lifecycle",
+          from: hosted.component,
+          data: {
+            state: "ready",
+            message: `Its firehose dropped, and Jetstream follows it again${cursor === undefined ? "" : `, from ${String(cursor)}`}.`
+          }
+        });
+
+        return;
+      } catch (failed) {
+        error = failed;
+      }
+
+      if (triesOf(hosted) === undefined) {
+        return;
       }
     }
   };
 
+  /** Notice an engine's process ending on its own, so nothing takes it for one that's running. */
+  const watch = async (hosted: Hosted): Promise<void> => {
+    const why = await hosted.engine.died;
+
+    if (
+      why !== undefined &&
+      hosted.life.state !== "stopping" &&
+      hosted.life.state !== "stopped"
+    ) {
+      become(hosted, { state: "crashed", why });
+      console.error(
+        `Terrarium's ${hosted.component} stopped on its own: ${why}`
+      );
+    }
+  };
+
   /** Put a PDS or group host at its host, once: a second for a host that has one is refused, rather than put in the first's place, where the first would run on with nothing left to stop it. Refused too once the sandbox is disposing, which would never stop it. Whoever started it stops it then. */
-  const register = (at: string, engine: Engine): void => {
+  const register = (at: string, engine: Engine): Hosted => {
     alive(`start ${engine.component}`);
 
     const there = engines.get(at);
@@ -960,11 +1085,22 @@ export const createTerrarium = async ({
       );
     }
 
-    engines.set(at, engine);
+    const hosted: Hosted = {
+      engine,
+      component: engine.component,
+      life: { state: "starting" }
+    };
+
+    engines.set(at, hosted);
+    void watch(hosted);
+
+    return hosted;
   };
   /** Take a PDS or group host away from its host, if it's still the one there. */
-  const unregister = (at: string, engine: Engine): void => {
-    if (engines.get(at) === engine) {
+  const unregister = (at: string, hosted: Hosted): void => {
+    become(hosted, { state: "stopping" });
+
+    if (engines.get(at) === hosted) {
       engines.delete(at);
     }
   };
@@ -1023,7 +1159,7 @@ export const createTerrarium = async ({
       .map((each) => referencePdsNames(each))
       .find(({ handleDomain }) => lower.endsWith(`.${handleDomain}`));
 
-    return vouching && engines.get(vouching.host);
+    return vouching && engineAt(vouching.host);
   };
 
   /**
@@ -1078,7 +1214,7 @@ export const createTerrarium = async ({
   const profileOf = async (
     account: StoredAccount
   ): Promise<Profile | undefined> => {
-    const engine = engines.get(new URL(account.endpoint).host);
+    const engine = engineAt(new URL(account.endpoint).host);
     const response = await engine?.fetch(
       new Request(
         `${account.endpoint}/xrpc/com.atproto.repo.getRecord?repo=${account.did}&collection=app.bsky.actor.profile&rkey=self`
@@ -1113,7 +1249,7 @@ export const createTerrarium = async ({
   // From the PDS the DID document names, as the real CDN finds it: wherever the account or group is now, and whoever made it.
   const images = cdn(async (did, cid) => {
     const pds = identityOf(did)?.host;
-    const engine = pds === undefined ? undefined : engines.get(pds);
+    const engine = pds === undefined ? undefined : engineAt(pds);
 
     if (pds === undefined || !engine) {
       return undefined;
@@ -1170,7 +1306,7 @@ export const createTerrarium = async ({
       return images(request);
     }
 
-    const engine = engines.get(url.host);
+    const engine = engineAt(url.host);
 
     if (engine) {
       trace.to = engine.component;
@@ -1472,11 +1608,12 @@ export const createTerrarium = async ({
         kind: "lifecycle",
         data: { state: "ready", url: engine.runtime }
       });
-      register(names.host, engine);
+      const hosted = register(names.host, engine);
+
       starting.defer(() => {
-        unregister(names.host, engine);
+        unregister(names.host, hosted);
       });
-      await follow(engine, `https://${names.host}`);
+      await follow(hosted, `https://${names.host}`);
       // Followed: the sandbox stops it, and closes its control API, when it's disposed.
       starting.move();
 
@@ -1520,7 +1657,7 @@ export const createTerrarium = async ({
     }
 
     try {
-      return (await starting).engine;
+      await starting;
     } catch (error) {
       // Not left broken: the next account to need it tries again.
       if (references.get(name) === starting) {
@@ -1529,6 +1666,15 @@ export const createTerrarium = async ({
 
       throw error;
     }
+
+    // Refused if its process has died since, rather than started again: without a state directory its accounts went with it, and one that's there again says nothing of what stopped it, which is for whoever runs the test to know.
+    const engine = engineAt(referencePdsNames(name).host);
+
+    if (engine === undefined) {
+      throw new Error(`The reference PDS ${name} has been stopped.`);
+    }
+
+    return engine;
   };
 
   const start = async (account: StoredAccount): Promise<void> => {
@@ -1588,11 +1734,12 @@ export const createTerrarium = async ({
         authorization: async () => Promise.resolve(`Bearer ${cirrus.authToken}`)
       };
 
-      register(endpoint.host, engine);
+      const hosted = register(endpoint.host, engine);
+
       starting.defer(() => {
-        unregister(endpoint.host, engine);
+        unregister(endpoint.host, hosted);
       });
-      await follow(engine, endpoint.origin);
+      await follow(hosted, endpoint.origin);
       // Followed: the sandbox stops it when it's disposed.
       starting.move();
     } catch (error) {
@@ -1804,16 +1951,18 @@ export const createTerrarium = async ({
         runtime: started.runtimes[0] ?? "",
         component,
         fetch: async (request) => started.fetch(request),
-        upgrade: async (url) => started.upgrade(url),
+        upgrade: async (url, hear) => started.upgrade(url, hear),
+        died: started.died,
         dispose: async () => started.dispose(),
         authorization() {
           throw new Error("A group is written as by its members, not seeded.");
         }
       };
 
-      register(names.host, engine);
+      const hosted = register(names.host, engine);
+
       starting.defer(() => {
-        unregister(names.host, engine);
+        unregister(names.host, hosted);
       });
       groupHosts.set(name, {
         name,
@@ -1840,7 +1989,7 @@ export const createTerrarium = async ({
         });
       }
 
-      await follow(engine, `https://${names.host}`);
+      await follow(hosted, `https://${names.host}`);
       // Followed: the sandbox stops it when it's disposed.
       starting.move();
     } catch (error) {
@@ -1877,9 +2026,14 @@ export const createTerrarium = async ({
     const failures: Error[] = [];
 
     await Promise.all(
-      [...engines.values()].map(async (engine) => {
+      [...engines.values()].map(async (hosted) => {
+        const { engine } = hosted;
+
+        become(hosted, { state: "stopping" });
+
         try {
           await engine.dispose();
+          become(hosted, { state: "stopped" });
           note({
             kind: "lifecycle",
             from: engine.component,
@@ -1932,7 +2086,9 @@ export const createTerrarium = async ({
     internal(url) {
       const { origin } = new URL(url);
 
-      for (const { runtime } of engines.values()) {
+      for (const {
+        engine: { runtime }
+      } of engines.values()) {
         if (runtime === origin) {
           return true;
         }
@@ -1946,7 +2102,12 @@ export const createTerrarium = async ({
 
       return false;
     },
-    hosts: () => [...new Set([...engines.keys(), ...mounted.keys()])],
+    hosts: () => [
+      ...new Set([
+        ...[...engines.keys()].filter((at) => crashOf(at) === undefined),
+        ...mounted.keys()
+      ])
+    ],
     mount(appHost, handler) {
       alive(`mount ${appHost}`);
 
@@ -1990,7 +2151,10 @@ export const createTerrarium = async ({
 
       return found && publicView(found);
     },
-    referencePdses: () => [...storedReferences.keys()].map(referenceView),
+    referencePdses: () =>
+      [...storedReferences.keys()]
+        .filter((name) => crashOf(referencePdsNames(name).host) === undefined)
+        .map(referenceView),
     async startReferencePds(name = DEFAULT_REFERENCE_PDS) {
       alive(`start the reference PDS ${name}`);
       await referencePds(name);
@@ -2198,7 +2362,7 @@ export const createTerrarium = async ({
       alive(`seed ${name}'s repo`);
 
       const account = stored.find((candidate) => candidate.name === name);
-      const engine = account && engines.get(new URL(account.endpoint).host);
+      const engine = account && engineAt(new URL(account.endpoint).host);
 
       if (!account || !engine) {
         throw new Error(`There's no account called ${name}.`);

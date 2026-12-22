@@ -59,7 +59,12 @@ export interface StartedHost {
   /** Where it answers on this machine, for its console. */
   readonly origin: string;
   fetch(request: Request): Promise<Response>;
-  upgrade(url: string): Promise<WebSocket | WorkerWebSocket>;
+  upgrade(
+    url: string,
+    hear?: (socket: WebSocket | WorkerWebSocket) => void
+  ): Promise<WebSocket | WorkerWebSocket>;
+  /** Settled if its process ends on its own, with how. */
+  readonly died?: Promise<string> | undefined;
   dispose(): Promise<void>;
 }
 
@@ -167,7 +172,7 @@ export const startWorkerHost = async (
         await miniflare.dispatchFetch(await toWorker(request))
       );
     },
-    async upgrade(url) {
+    async upgrade(url, hear) {
       const response = await miniflare.dispatchFetch(url, {
         headers: { upgrade: "websocket" }
       });
@@ -178,6 +183,8 @@ export const startWorkerHost = async (
         );
       }
 
+      // What the host said before now is delivered as it's accepted.
+      hear?.(response.webSocket);
       response.webSocket.accept();
 
       return response.webSocket;

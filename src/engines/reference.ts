@@ -11,6 +11,7 @@ import * as v from "valibot";
 import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
 import { once } from "../lifetime";
+import { lastPrinted } from "./ready";
 import {
   DEFAULT_REFERENCE_PDS,
   referencePdsNames,
@@ -71,8 +72,10 @@ export interface ReferenceOptions {
 export interface ReferenceEngine {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
-  /** Open its firehose. */
-  upgrade(url: string): Promise<WebSocket>;
+  /** Open its firehose, which `hear` listens to from before it opens, so nothing it says first is missed. */
+  upgrade(url: string, hear?: (socket: WebSocket) => void): Promise<WebSocket>;
+  /** Settled when its process ends, with how, and the last of what it printed. */
+  readonly died: Promise<string>;
   /** Where it really listens: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtime: string;
   /** Stop its process, and remove its temporary directory if it has one. Disposing again waits on the first. */
@@ -254,17 +257,14 @@ export const startReference = async ({
       }
     }
   );
-  /** What it printed before it was ready, on stdout and stderr, for saying why it never was. */
-  const printed: string[] = [];
+  /** The last of what it printed, on stdout and stderr, for saying why it was never ready, or why it stopped. */
+  const printed = lastPrinted();
   const errors = report && outputLines(report, "stderr");
   let stopping = false;
   let ready = false;
 
   child.stderr?.on("data", (chunk: Buffer) => {
-    if (!ready) {
-      printed.push(chunk.toString("utf8"));
-    }
-
+    printed.add(chunk.toString("utf8"));
     errors?.(chunk);
 
     if (LOG_LEVEL !== undefined) {
@@ -315,14 +315,18 @@ export const startReference = async ({
     const timer = setTimeout(() => {
       reject(
         new Error(
-          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped. It printed:\n${printed.join("")}`
+          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped.${printed.said()}`
         )
       );
     }, readyMs);
 
     signal?.addEventListener("abort", () => {
       clearTimeout(timer);
-      reject(signal.reason as Error);
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error(String(signal.reason))
+      );
     });
 
     lines.on("line", (line) => {
@@ -334,10 +338,7 @@ export const startReference = async ({
         return;
       }
 
-      if (!ready) {
-        printed.push(`${line}\n`);
-      }
-
+      printed.add(`${line}\n`);
       report?.({ kind: "output", data: { stream: "stdout", line } });
 
       if (LOG_LEVEL !== undefined) {
@@ -349,7 +350,7 @@ export const startReference = async ({
         clearTimeout(timer);
         reject(
           new Error(
-            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${printed.join("")}`
+            `The reference PDS stopped before it was ready (exit ${String(code)}).${printed.said()}`
           )
         );
       }
@@ -359,15 +360,22 @@ export const startReference = async ({
   // Ready: stopping it is the engine's to do now.
   const stop = starting.move();
   const dispose = once(async () => stop.disposeAsync());
+  const died = async (): Promise<string> => {
+    const code = await exited;
+
+    return `${child.signalCode ?? `exit ${String(code)}`}.${printed.said()}`;
+  };
 
   return {
     runtime: `http://${at.host}:${String(port)}`,
     fetch: async (request) => forward(request, at),
-    async upgrade(url) {
+    async upgrade(url, hear) {
       const { pathname, search } = new URL(url);
       const socket = new WebSocket(
         `ws://${at.host}:${String(port)}${pathname}${search}`
       );
+
+      hear?.(socket);
 
       await new Promise<void>((resolve, reject) => {
         socket.once("open", () => {
@@ -378,6 +386,7 @@ export const startReference = async ({
 
       return socket;
     },
+    died: died(),
     dispose
   };
 };

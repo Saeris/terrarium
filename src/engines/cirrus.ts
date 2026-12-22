@@ -53,8 +53,11 @@ export interface CirrusOptions {
 export interface CirrusEngine extends AsyncDisposable {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
-  /** Open a WebSocket on the PDS (its firehose), accepted and ready to listen to. */
-  upgrade(url: string): Promise<WorkerWebSocket>;
+  /** Open a WebSocket on the PDS (its firehose), accepted and ready to listen to. What the PDS says as it opens, such as the events since a `cursor`, is delivered as it's accepted, which only a listener `hear` adds is in time for. */
+  upgrade(
+    url: string,
+    hear?: (socket: WorkerWebSocket) => void
+  ): Promise<WorkerWebSocket>;
   /** The bearer token Cirrus accepts for writes outside OAuth, for seeding. */
   readonly authToken: string;
   /** Where Miniflare reaches its `workerd` process: Terrarium's own traffic, which an interceptor must let through. */
@@ -147,7 +150,7 @@ export const startCirrus = async ({
         await miniflare.dispatchFetch(await toWorker(request))
       );
     },
-    async upgrade(url) {
+    async upgrade(url, hear) {
       const response = await miniflare.dispatchFetch(url, {
         headers: { upgrade: "websocket" }
       });
@@ -158,6 +161,7 @@ export const startCirrus = async ({
         );
       }
 
+      hear?.(response.webSocket);
       response.webSocket.accept();
 
       return response.webSocket;

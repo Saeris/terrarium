@@ -89,7 +89,7 @@ describe("the reference PDS's process, starting", () => {
 
   // A start that hangs, loading or waiting on something that never comes, would hold the sandbox's start, and the test waiting on it, forever: it has to give up, say what the process said meanwhile, and stop it.
   it("gives up on a process that never says it's ready, saying what it printed, and stops it", async () => {
-    const failed = await start("slow", [], 1000).then(
+    const failed = await start("slow", [], 5000).then(
       () => undefined,
       (error: unknown) => error
     );
@@ -101,7 +101,7 @@ describe("the reference PDS's process, starting", () => {
       /as process (?<pid>\d+)/u.exec(message)?.groups?.["pid"]
     );
 
-    expect(message).toMatch(/wasn't ready after 1 second/u);
+    expect(message).toMatch(/wasn't ready after 5 seconds/u);
     expect(pid).toBeGreaterThan(0);
     expect(() => process.kill(pid, 0)).toThrow();
   }, 20_000);

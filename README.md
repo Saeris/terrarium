@@ -557,6 +557,8 @@ Its native `better-sqlite3` has to be built at install: allow it in your package
 
 The reference PDS is multi-user, so its accounts share one host, `https://reference.terrarium.test`, and their handles are under `.reference.test` (`bob.reference.test`), as bsky.social's are under `.bsky.social`: it vouches for those itself, and looks every other handle up as anyone would. It runs on Node in a process of its own, preloaded as [`terrarium run`](#in-another-node-process) preloads a dev server and refusing anything outside the sandbox, so it reaches the sandbox's PLC directory, Cirrus accounts and apps at the network's addresses. Its own port is on the sandbox's host, as each Cirrus account's is: this machine's loopback unless the sandbox is serving a LAN. It's the next of the PDS ports (from `ports.pds`) when its first account is made, and kept after that. Its data is kept in the state directory's `reference` folder; set `TERRARIUM_REFERENCE_LOG=info` (or another level) to see its logs.
 
+If its process dies, the sandbox doesn't start it again: whatever needs it next is refused with how it ended and the last of what it printed, and it's no longer among `referencePdses()`. A Cirrus account's `workerd` that dies is started again by Miniflare, on the same port, and Jetstream picks its firehose up from the last event it had, as the event log says.
+
 Run as it is, it differs from Cirrus where it does on the network: a `deleteRecord` in a space that doesn't exist answers 200, not `SpaceNotFound`. It has no AppView configured, so `app.bsky.*` calls through it fail. On Windows, where a file name can't hold a colon, it keeps each account under its DID with underscores for colons.
 
 #### Several reference PDSes

@@ -191,6 +191,16 @@ const frameOf = (
   }
 };
 
+/** Where a frame is in its host's firehose, for asking to go on from there: nothing for one that doesn't say, such as an error. */
+export const seqOf = (frame: Uint8Array): number | undefined => {
+  const parsed = v.safeParse(
+    v.object({ seq: v.number() }),
+    frameOf(frame)?.body
+  );
+
+  return parsed.success ? parsed.output.seq : undefined;
+};
+
 /** A CBOR value as JSON: links as `{ $link }`, bytes as `{ $bytes }`, which is how Jetstream writes records. */
 const asJson = (value: unknown): unknown =>
   // oxlint-disable-next-line unicorn/prefer-structured-clone -- not a clone: the round trip runs the links' and bytes' `toJSON`, which structuredClone doesn't.

@@ -50,3 +50,33 @@ export const miniflareReady = async (
     throw error;
   }
 };
+
+/** How long to wait before each time a host's firehose is asked for again once it has dropped, in milliseconds: at first no longer than Miniflare takes to notice a `workerd` that has died, then twice as long each time, up to five seconds. Just under a minute in all, as long as anything has to start (`START_MS`), so one that starts again is followed again. */
+export const RETRY_MS: readonly number[] = [
+  100,
+  200,
+  400,
+  800,
+  1600,
+  3200,
+  ...Array.from({ length: 10 }, () => 5000)
+];
+
+/** The last of what a process has printed: its last 4,000 characters, a screen or two, for an error to repeat. */
+export const lastPrinted = (): {
+  add(text: string): void;
+  /** As the end of a sentence says it. */
+  said(): string;
+} => {
+  let printed = "";
+
+  return {
+    add(text) {
+      printed = `${printed}${text}`.slice(-4000);
+    },
+    said: () =>
+      printed === ""
+        ? " It printed nothing."
+        : ` The last it printed:\n${printed}`
+  };
+};

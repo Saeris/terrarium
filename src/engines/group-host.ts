@@ -23,7 +23,7 @@ import {
   groupHostNames,
   type GroupHostNames
 } from "./group-host-names";
-import { seconds, START_MS, within } from "./ready";
+import { lastPrinted, seconds, START_MS, within } from "./ready";
 import { forward } from "./reference";
 
 /**
@@ -59,8 +59,13 @@ export interface GroupHostOptions {
 export interface GroupHostEngine {
   /** Send a request to the host, as if it arrived at the host it names. */
   fetch(request: Request): Promise<Response>;
-  /** Open its firehose. */
-  upgrade(url: string): Promise<WebSocket | WorkerWebSocket>;
+  /** Open its firehose, which `hear` listens to from before it opens, so nothing it says first is missed. */
+  upgrade(
+    url: string,
+    hear?: (socket: WebSocket | WorkerWebSocket) => void
+  ): Promise<WebSocket | WorkerWebSocket>;
+  /** Settled if its process ends on its own, with how, and the last of what it printed. A Worker's never does: Miniflare starts its `workerd` again. */
+  readonly died?: Promise<string> | undefined;
   /** Its console, when it has one: a request to `https://groups.internal`, or wherever its name puts it. */
   readonly console?: (request: Request) => Promise<Response>;
   /** Where the host itself listens, on this machine. */
@@ -177,10 +182,10 @@ const reachesWindows = async (
 /** A process Terrarium starts and stops. It's asked to stop by closing its input, which a wrapper in WSL can hear where a signal to `wsl.exe` never reaches the Linux process, then by a signal once `grace` milliseconds have passed, then killed. */
 interface Started {
   readonly child: ChildProcess;
-  /** The last of what it has printed, on stdout and stderr, for saying why it isn't ready. */
-  printed(): string;
-  /** Once it has ended, or couldn't be started: which of them, as an error says it. */
-  ended(): Promise<string>;
+  /** The last of what it has printed, on stdout and stderr, as an error says it. */
+  said(): string;
+  /** Once it has ended, how: `exit 3`, or the signal that did it. Or why it couldn't be started at all, which is all Node says of one that couldn't. */
+  ended(): Promise<{ readonly started: boolean; readonly how: string }>;
   stop(grace: number): Promise<void>;
 }
 
@@ -189,9 +194,6 @@ const HOST_GRACE = 1000;
 
 /** How long a process has, once signalled, before it's killed: a signal can be caught and ignored, except on Windows, where it's the kill. A second is plenty for a server that answers one by closing its connections, as SvelteKit's Node server does. */
 const KILL_AFTER = 1000;
-
-/** How much of what a process printed an error repeats: its last 4,000 characters, a screen or two. */
-const PRINTED = 4000;
 
 /** How long after a process has ended the last of what it printed may take to arrive, which its end can overtake. */
 const DRAIN_MS = 500;
@@ -222,21 +224,18 @@ const start = (
       })
     }
   });
-  let printed = "";
+  const printed = lastPrinted();
   const keep = (chunk: Buffer): void => {
-    printed = `${printed}${chunk.toString("utf8")}`.slice(-PRINTED);
+    printed.add(chunk.toString("utf8"));
   };
   const errors = outputLines(report, "stderr");
   let stopping = false;
-  const exited = new Promise<string>((resolve) => {
+  const exited = new Promise<{ started: boolean; how: string }>((resolve) => {
     child.once("exit", (code, signal) => {
-      resolve(
-        `stopped before it was ready (${signal ?? `exit ${String(code)}`})`
-      );
+      resolve({ started: true, how: signal ?? `exit ${String(code)}` });
     });
-    // One that couldn't be started never exits: this is all Node says of it.
     child.once("error", (error) => {
-      resolve(`couldn't be started: ${error.message}`);
+      resolve({ started: false, how: error.message });
     });
   });
   const drained = new Promise<void>((resolve) => {
@@ -266,7 +265,7 @@ const start = (
 
   return {
     child,
-    printed: () => printed,
+    said: () => printed.said(),
     async ended() {
       const how = await exited;
 
@@ -322,11 +321,17 @@ const untilReady = async (
 ): Promise<void> => {
   const over = new AbortController();
   const said = (how: string): string =>
-    `${what}, \`${command.join(" ")}\` ${how}.${started.printed() === "" ? " It printed nothing." : ` The last it printed:\n${started.printed()}`}`;
+    `${what}, \`${command.join(" ")}\` ${how}.${started.said()}`;
   const ended = async (): Promise<never> => {
-    const how = await started.ended();
+    const { started: ran, how } = await started.ended();
 
-    throw new Error(said(how));
+    throw new Error(
+      said(
+        ran
+          ? `stopped before it was ready (${how})`
+          : `couldn't be started: ${how}`
+      )
+    );
   };
 
   try {
@@ -481,16 +486,25 @@ const startCommandHost = async (
   // Answering: stopping it is the engine's to do now.
   const stop = starting.move();
 
+  const died = async (): Promise<string> => {
+    const { how } = await started.ended();
+
+    return `${how}.${started.said()}`;
+  };
+
   return {
     origin: `http://127.0.0.1:${String(hostPort)}`,
+    died: died(),
     async fetch(request) {
       return forward(request, at);
     },
-    async upgrade(url) {
+    async upgrade(url, hear) {
       const { pathname, search } = new URL(url);
       const socket = new WebSocket(
         `ws://127.0.0.1:${String(hostPort)}${pathname}${search}`
       );
+
+      hear?.(socket);
 
       await new Promise<void>((resolve, reject) => {
         socket.once("open", () => {
@@ -688,7 +702,8 @@ export const startGroupHost = async (
 
       return host.fetch(request);
     },
-    upgrade: async (url) => host.upgrade(url),
+    upgrade: async (url, hear) => host.upgrade(url, hear),
+    died: host.died,
     // Together: a host given time to stop on its own shouldn't hold up the console, nor the console the host.
     dispose: once(async () => {
       await Promise.all([stopConsole(), host.dispose()]);

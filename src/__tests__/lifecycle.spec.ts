@@ -71,6 +71,7 @@ vi.mock(import("../engines/reference"), async (original) => {
 
           return new EventTarget() as unknown as WebSocket;
         },
+        died: Promise.withResolvers<string>().promise,
         async dispose() {
           started.stopped += 1;
         }
