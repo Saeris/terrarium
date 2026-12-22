@@ -1368,6 +1368,26 @@ describe("a share", () => {
       expect(failing.state).toBe("closed");
     });
 
+    // Whatever finds the share its addresses asks for these, and each is a listener: the share holds it to as many as it means to have.
+    it("give out no more than its entrances", async () => {
+      const greedy = share({
+        inside: outside,
+        faces: async (given) => {
+          for (let at = 0; at <= ADDRESSES_MOST; at += 1) {
+            // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+            await given.listen(`pds${String(at)}.terrarium.test`);
+          }
+
+          return nowhere();
+        }
+      });
+
+      await expect(greedy.open()).rejects.toThrow(
+        `a share has ${String(ADDRESSES_MOST)} addresses at most`
+      );
+      expect(greedy.state).toBe("closed");
+    });
+
     // Every address is a tunnel, and a viewer's link can ask for one by naming a host: one of them mustn't be able to leave the rest without an address to sign in at.
     it("give a share's addresses only to hosts the sandbox has servers at, and no viewer more than their share of them", async () => {
       await using shared = await sharing({ hosts: [] });
