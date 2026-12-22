@@ -192,8 +192,9 @@ export const standIn = async (
 
 /** A gate that lets anyone in, for tests of what the door does with a request once it's in. Only ever here: nothing of Terrarium's own may answer at a set's addresses without a gate that decides. */
 export const anyone: Gate = {
-  admit: () => ({
+  admit: (_, { faces }) => ({
     to: "enter",
+    open: async (host) => faces.open(host),
     cross: (url) => url.href,
     hold: () => undefined
   })
@@ -233,12 +234,15 @@ export const tunnels =
   async ({ listen }: Pick<Opening, "listen">): Promise<Tunnels> => {
     const origins = new Map<string, string>();
     const opened: string[] = [];
+    const ends = new Map<string | undefined, AsyncDisposable>();
 
     const give = async (host?: string): Promise<string> => {
       const origin = addressOf(port, host ?? "app", naming);
-      const { target } = await listen(host);
+      const end = await listen(host);
 
-      board.set(new URL(origin).host, Number(new URL(target).port));
+      ends.set(host, end);
+
+      board.set(new URL(origin).host, Number(new URL(end.target).port));
 
       if (host !== undefined) {
         origins.set(host, origin);
@@ -263,6 +267,16 @@ export const tunnels =
         await delay(10);
 
         return give(host);
+      },
+      async close(host) {
+        const origin = origins.get(host);
+
+        origins.delete(host);
+
+        if (origin !== undefined) {
+          board.delete(new URL(origin).host);
+          await ends.get(host)?.[Symbol.asyncDispose]();
+        }
       },
       host: (authority) =>
         [...origins].find(

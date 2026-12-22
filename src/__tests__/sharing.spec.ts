@@ -362,6 +362,7 @@ describe("sharing a dev server", () => {
       for (const shortcut of [
         "s + enter to share the dev server through a tunnel, or stop sharing it",
         "i + enter to invite someone else to the share",
+        "n + enter to take back every invitation to the share, and make a new one",
         "a + enter to admit whoever you were just asked about",
         "d + enter to deny whoever you were just asked about",
         // Vite's own are still there.
@@ -485,6 +486,40 @@ describe("sharing a dev server", () => {
     expect(viewers()).toEqual([["Alice", "admitted"]]);
   }, 60_000);
 
+  // A link gets to someone it shouldn't have, who can knock by it for as long as it's good.
+  it("takes back an invitation, with whoever waits by it, and makes another, from the terminal and the api", async () => {
+    const { server } = await develop(options({ cloudflared: [...FAKE] }));
+    const link = await invited();
+    const { share } = {
+      share: apiOf(server)
+    };
+
+    await knock(link);
+    share.current?.admit(share.current.viewers()[0]?.id ?? "");
+    await knock(link);
+    await knock(link);
+
+    using press = terminalOf(server);
+
+    await press("n");
+
+    const second = await invited(2);
+
+    expect(second.href).not.toBe(link.href);
+    expect(said()).toContain("2 waiting by one were turned away");
+    expect(said()).not.toContain("was let go");
+    expect(share.current?.viewers()).toMatchObject([{ state: "admitted" }]);
+    await expect(knock(link)).resolves.toBe("");
+    await expect(knock(second)).resolves.not.toBe("");
+    // Asked about afresh, not held up by whoever was turned away.
+    expect(last()).toContain("is asking to be let in. Press a + enter");
+
+    const third = share.replaceInvitation();
+
+    expect(share.current?.invitations()).toEqual([third]);
+    await expect(knock(second)).resolves.toBe("");
+  }, 60_000);
+
   // Vite's own check on hosts can be turned off, and many do for a tunnel: nothing may rest on it.
   it("leaves no way past the gate by a request's Host, even where Vite takes any", async () => {
     const { devPort } = await develop(options({ cloudflared: [...FAKE] }), {
@@ -552,6 +587,62 @@ describe("sharing a dev server", () => {
       },
       60_000
     );
+
+    // Two projects' dev servers in one process ask for the same share: the restart of one is no reason to let its viewers into the other.
+    it("never hands the share to another project's dev server", async () => {
+      const { server } = await develop(options(share));
+      const link = await invited();
+      const cookie = await knock(link);
+      const { current } = apiOf(server);
+
+      current?.admit(current.viewers()[0]?.id ?? "");
+
+      const { server: other } = await develop(options(share));
+
+      // Nor does the other's restart touch it.
+      await restartWith(other, [terrarium(options(share))]);
+      await expect(
+        ask(ends(started()[0]!), link.host, "/main.js", { cookie })
+      ).resolves.toMatchObject({ status: 200 });
+
+      // Not even one made while the share's own restarts, without the plugin.
+      await restartWith(server, [
+        {
+          name: "another-meanwhile",
+          async configureServer() {
+            await develop(options(share));
+          }
+        }
+      ]);
+
+      await expect(
+        ask(ends(started()[0]!), link.host, "/main.js", { cookie })
+      ).resolves.toMatchObject({ status: 0 });
+      expect(alive(started()[0]!)).toBe(false);
+    }, 60_000);
+
+    // Vite makes the new dev server before it lets go of the old, and goes on with the old if that fails.
+    it("goes on with the share when a restart fails, and closes it when the next leaves nobody to have it", async () => {
+      const bad = {
+        name: "bad",
+        configureServer() {
+          throw new Error("a plugin's own mistake");
+        }
+      };
+      const { server, first, status } = await outlives(share, [
+        terrarium(options(share)),
+        bad
+      ]);
+
+      expect(said()).toContain("server restart failed");
+      expect(status).toBe(200);
+      expect(apiOf(server).current?.state).toBe("open");
+
+      await restartWith(server, []);
+
+      expect(said()).toContain("the share is closed");
+      expect(alive(first)).toBe(false);
+    }, 60_000);
 
     it("opens another in its place when the options ask for it otherwise", async () => {
       const { server, first, status } = await outlives(share, [

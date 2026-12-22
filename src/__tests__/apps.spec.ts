@@ -101,6 +101,26 @@ describe("an app put inside the sandbox", () => {
     await expect(answer.text()).resolves.toBe("signed in");
     expect(heard?.host).toBe("callback.internal");
   });
+
+  // A PDS fetches whatever address of the sandbox's a sign-in names as its client's metadata. Any dev server put here would open its developer's editor for that, whether or not it knows of Terrarium.
+  it("isn't asked to act on its developer's machine by anything but its own page", async () => {
+    // oxlint-disable-next-line unicorn/consistent-function-scoping -- it's this test's own.
+    const asking = async (site?: string): Promise<number> => {
+      heard = undefined;
+
+      const { status } = await terrarium.fetch(
+        new Request("https://callback.internal/__open-in-editor?file=x", {
+          headers: { ...(site !== undefined && { "sec-fetch-site": site }) }
+        })
+      );
+
+      return heard === undefined ? status : 0;
+    };
+
+    await expect(asking()).resolves.toBe(403);
+    await expect(asking("cross-site")).resolves.toBe(403);
+    await expect(asking("same-origin")).resolves.toBe(0);
+  });
 });
 
 describe("apps kept in a file", () => {

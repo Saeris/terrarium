@@ -320,6 +320,22 @@ describe("faces through a transport", () => {
     ]);
   });
 
+  it("take a host's address back, with its tunnel and its entrance, even one still opening, and give it another when it's next needed", async () => {
+    const transport = counting();
+    const given = opening();
+    const faces = await through(transport)(given);
+    const unused = faces.open("alice.terrarium.test");
+
+    await faces.close("alice.terrarium.test");
+    await expect(unused).resolves.toBeUndefined();
+    expect(faces.origin("alice.terrarium.test")).toBeUndefined();
+    expect(transport.closed).toEqual(["https://t1.trycloudflare.com"]);
+    expect([...given.entrances]).toEqual(["http://127.0.0.1:1/app"]);
+    await expect(faces.open("alice.terrarium.test")).resolves.toBe(
+      "https://t2.trycloudflare.com"
+    );
+  });
+
   it("try a host's address again after it failed to open, leaving no entrance behind", async () => {
     const transport = counting();
     const given = opening();

@@ -16,6 +16,8 @@ import {
   closeWith,
   current as shared,
   made,
+  replaceInvitation,
+  restarting,
   sharedAt,
   shareOnce,
   startSharing,
@@ -164,6 +166,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
           return shared();
         },
         start: async (config = sharing) => startSharing(hosting, config),
+        replaceInvitation,
         stop: stopSharing
       }
     },
@@ -254,6 +257,12 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
 
       hosting = { plugin, server, inside, wanted };
       made(hosting);
+
+      // The one way to know a restart of this dev server from the making of another, and what came of it.
+      const restart = server.restart.bind(server);
+
+      server.restart = async (force): Promise<void> =>
+        restarting(plugin, async () => restart(force));
 
       // Vite can't tell a viewer from the developer, and does what either asks.
       server.ws.on("connection", (socket, request) => {

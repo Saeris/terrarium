@@ -39,14 +39,20 @@ const HOUR = 60 * MINUTE;
 /** How long a knock waits for the developer, before it's as if it never was. */
 const KNOCK_LASTS = 10 * MINUTE;
 
-/** The most viewers that wait at once: more than anyone would let in one by one, and few enough that a link passed around can't fill the terminal, or the memory, with knocks. */
+/** The most viewers one invitation has waiting at once, whoever was denied counted until their knock would have lapsed: more than anyone would let in one by one, and few enough that a link passed around can't fill the terminal, or the memory, with knocks. Each invitation has its own, so whoever floods one keeps nobody out who was given another. */
 const WAITING_MOST = 20;
 
-/** The most viewers a share has at once, waiting and let in, where an invitation lets in whoever holds it. */
+/** The most viewers one invitation has at once, waiting and let in, where it lets in whoever holds it. */
 const VIEWERS_MOST = 100;
 
-/** The most addresses a share has: the app's, and one for each of the sandbox's hosts a sign-in goes to. Each is a tunnel, so a process and a request to whoever runs the tunnels, which anyone let in can ask for by naming a host. */
+/** The most addresses a share has: the app's, and one for each of the sandbox's hosts a sign-in goes to. Each is a tunnel, so a process and a request to whoever runs the tunnels. */
 export const ADDRESSES_MOST = 10;
+
+/** The most of them opened for one viewer: a sign-in goes to an account's PDS, or a group's host and its console, and one more is to spare. So it takes several viewers to fill them all, and one who goes on asking gives up their own. */
+export const ADDRESSES_EACH = 4;
+
+/** How long since anyone else used an address before it's given up for one that's wanted: longer than anyone stays on a sign-in page without a request. */
+const IDLE = 5 * MINUTE;
 
 /** How long a pass is good for: as long as a browser takes to follow a redirect, with room to spare. */
 const PASS_LASTS = MINUTE;
@@ -188,6 +194,8 @@ interface Held {
   readonly identity: Identity;
   readonly userAgent: string | undefined;
   readonly from: string | undefined;
+  /** The invitation they came by. */
+  readonly invited: Invited;
   readonly since: number;
   expires: number;
   /** What they have open, WebSockets and responses on their way, closed when they're let in no longer. */
@@ -243,7 +251,7 @@ export interface Invitation {
   readonly expires: number;
   /** How many times it can be redeemed: `Infinity` for any number. */
   readonly uses: number;
-  /** Make it redeemable no longer. */
+  /** Make it redeemable no longer, and turn away whoever came by it and is still waiting. Whoever was let in stays. */
   revoke(): void;
 }
 
@@ -254,6 +262,8 @@ export interface Share extends AsyncDisposable {
   /** Let every viewer go, closing whatever they have open, close the entrances, and let go of the share's addresses. */
   close(): Promise<void>;
   invite(options?: InviteOptions): Invitation;
+  /** Every invitation that can still be redeemed. */
+  invitations(): Invitation[];
   /** Everyone knocking or let in, in the order they came. */
   viewers(): Viewer[];
   admit(id: string): void;
@@ -277,6 +287,17 @@ interface Invited {
   readonly digest: Buffer;
   readonly expires: number;
   uses: number;
+  /** Whoever was denied that came by it: the cookie their browser still has, and when their knock would have lapsed. */
+  readonly denied: Set<{ readonly digest: Buffer; readonly lapses: number }>;
+  readonly invitation: Invitation;
+}
+
+/** An address one of the sandbox's other hosts has: whom it was opened for, and when each viewer last used it. */
+interface Lent {
+  readonly viewer: Held;
+  readonly used: Map<Held, number>;
+  /** Settled once it's open, or never will be. */
+  opened: Promise<unknown>;
 }
 
 const REFUSED: Admission = { to: "refuse" };
@@ -486,6 +507,8 @@ export const share = ({
   const viewers = new Map<string, Held>();
   const invitations = new Set<Invited>();
   const keys = new Set<Key>();
+  /** The addresses given to the sandbox's other hosts, by host. */
+  const addresses = new Map<string, Lent>();
   const passes = new Set<Pass>();
 
   const turn = (step: ShareStep): void => {
@@ -553,7 +576,19 @@ export const share = ({
       for (const key of keys) {
         if (key.viewer === viewer) {
           keys.delete(key);
+
+          // As far as a denial can stick: to this browser, by the cookie it knocked with. One that throws that away is a stranger again.
+          if (next === "denied") {
+            viewer.invited.denied.add({
+              digest: key.digest,
+              lapses: viewer.since + KNOCK_LASTS
+            });
+          }
         }
+      }
+
+      for (const { used } of addresses.values()) {
+        used.delete(viewer);
       }
 
       for (const pass of passes) {
@@ -608,8 +643,98 @@ export const share = ({
     return key?.address === address ? key : undefined;
   };
 
+  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't in use where there are too many: one of their own where they've had their share, and otherwise anyone's. */
+  const give = async (
+    viewer: Held,
+    host: string
+  ): Promise<string | undefined> => {
+    const now = clock.now();
+
+    if (faces === undefined) {
+      return undefined;
+    }
+
+    if (!addresses.has(host)) {
+      const theirs = [...addresses].filter(
+        ([, lent]) => lent.viewer === viewer
+      );
+      const crowded = addresses.size >= ADDRESSES_MOST - 1;
+
+      let spare: [string, Lent] | undefined;
+
+      if (theirs.length >= ADDRESSES_EACH || crowded) {
+        [spare] = (theirs.length >= ADDRESSES_EACH ? theirs : [...addresses])
+          .filter(([, { used }]) =>
+            [...used].every(([by, at]) => by === viewer || now - at >= IDLE)
+          )
+          .toSorted(
+            ([, one], [, other]) =>
+              Math.max(0, ...one.used.values()) -
+              Math.max(0, ...other.used.values())
+          );
+
+        if (spare === undefined) {
+          throw new Error(
+            `terrarium: a share has ${String(ADDRESSES_MOST)} addresses at most, and those there are are in use.`
+          );
+        }
+
+        addresses.delete(spare[0]);
+      }
+
+      // Counted from here on, before anything is waited for.
+      const lent: Lent = {
+        viewer,
+        used: new Map([[viewer, now]]),
+        opened: Promise.resolve()
+      };
+      const open = async (): Promise<string | undefined> => {
+        if (spare !== undefined) {
+          const [gone, { opened }] = spare;
+
+          // One given up while it was still opening is there to close only once it's open.
+          await opened.catch(() => undefined);
+
+          if (!addresses.has(gone)) {
+            await faces?.close(gone);
+          }
+        }
+
+        // Given up in turn, meanwhile.
+        return addresses.get(host) === lent ? faces?.open(host) : undefined;
+      };
+      addresses.set(host, lent);
+
+      const waiting = open();
+
+      lent.opened = waiting;
+
+      try {
+        return await waiting;
+      } catch (error) {
+        if (addresses.get(host) === lent) {
+          addresses.delete(host);
+        }
+
+        throw error;
+      }
+    }
+
+    addresses.get(host)?.used.set(viewer, now);
+
+    return faces.open(host);
+  };
+
   const entering = (viewer: Held): Entering => ({
     to: "enter",
+    async open(host) {
+      try {
+        return await give(viewer, host);
+      } catch (error) {
+        on?.({ type: "unreachable", host, error });
+        throw error;
+      }
+    },
     cross(url) {
       const now = clock.now();
       const { token, digest } = mint();
@@ -678,7 +803,11 @@ export const share = ({
   };
 
   /** A viewer, from a request that redeemed an invitation. */
-  const arrive = (request: IncomingMessage, identity: Identity): Held => {
+  const arrive = (
+    request: IncomingMessage,
+    identity: Identity,
+    invited: Invited
+  ): Held => {
     const from = request.headers["cf-connecting-ip"]?.toString() ?? "";
     const viewer: Held = {
       id: randomBytes(5).toString("hex"),
@@ -689,6 +818,7 @@ export const share = ({
         readable(request.headers["user-agent"] ?? "", BROWSER_MOST) ||
         undefined,
       from: isIP(from) === 0 ? undefined : from,
+      invited,
       since: clock.now(),
       expires: 0,
       open: new Set()
@@ -724,12 +854,20 @@ export const share = ({
       return REFUSED;
     }
 
-    const waiting = [...viewers.values()].filter(
-      (each) => standing(each) === "knocking"
-    ).length;
+    // Whoever was denied by this invitation, asking again by it from the same browser.
+    if (matching(invited.denied, cookieOf(request)) !== undefined) {
+      return REFUSED;
+    }
+
+    const came = [...viewers.values()].filter(
+      (each) => each.invited === invited
+    );
+    const waiting =
+      came.filter((each) => standing(each) === "knocking").length +
+      [...invited.denied].filter(({ lapses }) => clock.now() < lapses).length;
 
     // Not spent on being told so.
-    if (waiting >= WAITING_MOST || viewers.size >= VIEWERS_MOST) {
+    if (waiting >= WAITING_MOST || came.length >= VIEWERS_MOST) {
       return {
         to: "answer",
         answer: answer(
@@ -749,7 +887,7 @@ export const share = ({
       invitations.delete(invited);
     }
 
-    const viewer = arrive(request, identityOf(form.get("name")));
+    const viewer = arrive(request, identityOf(form.get("name")), invited);
 
     return {
       to: "answer",
@@ -837,6 +975,10 @@ export const share = ({
 
       strip(request);
 
+      if (host !== undefined) {
+        addresses.get(host)?.used.set(key.viewer, clock.now());
+      }
+
       return entering(key.viewer);
     }
   };
@@ -908,6 +1050,7 @@ export const share = ({
     }
 
     invitations.clear();
+    addresses.clear();
     await opening?.catch(() => undefined);
 
     try {
@@ -935,14 +1078,8 @@ export const share = ({
           app: found.app,
           origin: (host): string | undefined => found.origin(host),
           host: (authority): string | undefined => found.host(authority),
-          async open(host): Promise<string | undefined> {
-            try {
-              return await found.open(host);
-            } catch (error) {
-              on?.({ type: "unreachable", host, error });
-              throw error;
-            }
-          },
+          open: async (host): Promise<string | undefined> => found.open(host),
+          close: async (host): Promise<void> => found.close(host),
           [Symbol.asyncDispose]: async (): Promise<void> =>
             found[Symbol.asyncDispose]()
         };
@@ -990,19 +1127,35 @@ export const share = ({
       }
 
       const { token, digest } = mint();
-      const invited: Invited = { digest, expires: now + expiresIn, uses };
+      const invited: Invited = {
+        digest,
+        expires: now + expiresIn,
+        uses,
+        denied: new Set(),
+        invitation: {
+          url: `${faces.app}${JOIN}?invite=${token}`,
+          expires: now + expiresIn,
+          uses,
+          revoke: () => {
+            invitations.delete(invited);
+
+            for (const each of viewers.values()) {
+              if (each.invited === invited && each.state === "knocking") {
+                move(each, "revoke");
+              }
+            }
+          }
+        }
+      };
 
       invitations.add(invited);
 
-      return {
-        url: `${faces.app}${JOIN}?invite=${token}`,
-        expires: invited.expires,
-        uses,
-        revoke: () => {
-          invitations.delete(invited);
-        }
-      };
+      return invited.invitation;
     },
+    invitations: () =>
+      [...invitations]
+        .filter(({ expires }) => clock.now() < expires)
+        .map(({ invitation }) => invitation),
     viewers: () => [...viewers.values()].map((each) => view(each)),
     admit: (id) => {
       move(viewer(id), "admit");

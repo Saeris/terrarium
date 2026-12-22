@@ -436,6 +436,8 @@ export interface Terrarium extends AsyncDisposable {
   owns(url: string | URL): boolean;
   /** Whether a request is Terrarium's own traffic, to the processes behind its PDSes, which an interceptor in the same process must let through untouched. Mock Service Worker's lifecycle events still report it, so a test counting its app's requests leaves these out. */
   internal(url: string | URL): boolean;
+  /** Every host a server of the sandbox's own or a mounted app answers at now: each PDS, group host, console and app. Not the names they only vouch for, such as accounts' handles, nor the services it stands in for, such as `plc.directory`. */
+  hosts(): string[];
   /**
    * Put an app inside the sandbox at a `.test` or `.internal` host (`.internal` for an OAuth client, which atproto's OAuth libraries refuse to be at `.test`), so everything else there can reach it: a PDS fetching its OAuth client metadata or a page following a redirect back to it. Returns how to take it away again, which the end of a `using` scope calls too.
    *
@@ -1893,6 +1895,7 @@ export const createTerrarium = async ({
 
       return false;
     },
+    hosts: () => [...new Set([...engines.keys(), ...mounted.keys()])],
     mount(appHost, handler) {
       alive(`mount ${appHost}`);
 

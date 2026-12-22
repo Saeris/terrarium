@@ -21,11 +21,21 @@ export const through =
     listen,
     signal
   }: Opening): Promise<Faces & AsyncDisposable & Pick<Opened, "ready">> => {
+    /** A tunnel to an entrance of its own, let go of together. */
     const give = async (host: string | undefined): Promise<Opened> => {
       const entrance = await listen(host);
 
       try {
-        return await transport.open(entrance.target, signal);
+        const opened = await transport.open(entrance.target, signal);
+
+        return {
+          origin: opened.origin,
+          ready: opened.ready,
+          async [Symbol.asyncDispose]() {
+            await entrance[Symbol.asyncDispose]();
+            await opened[Symbol.asyncDispose]();
+          }
+        };
       } catch (error) {
         await entrance[Symbol.asyncDispose]();
         throw error;
@@ -50,14 +60,29 @@ export const through =
         try {
           const { origin } = await opened;
 
+          // Unless it was taken back meanwhile.
+          if (opening.get(host) !== opened) {
+            return undefined;
+          }
+
           origins.set(host, origin);
 
           return origin;
         } catch (error) {
           // Tried again the next time it's needed.
-          opening.delete(host);
+          if (opening.get(host) === opened) {
+            opening.delete(host);
+          }
+
           throw error;
         }
+      },
+      async close(host) {
+        const opened = opening.get(host);
+
+        opening.delete(host);
+        origins.delete(host);
+        await (await opened?.catch(() => undefined))?.[Symbol.asyncDispose]();
       },
       host: (authority) => {
         for (const [host, origin] of origins) {

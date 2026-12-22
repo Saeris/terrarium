@@ -27,8 +27,10 @@ interface State {
   /** How it was asked for, and its app's address once it's open. */
   config?: ShareConfig | undefined;
   at?: string | undefined;
-  /** The dev server it's a share of, and one a restart made that would go on with it. */
+  /** The dev server it's a share of. */
   host?: Host | undefined;
+  /** While that dev server restarts, what it was made from, and the one made in its place, if that would go on with the share. */
+  source?: object | undefined;
   heir?: Host | undefined;
   /** The dev server made last, whose terminal it is. */
   latest?: Host | undefined;
@@ -36,6 +38,8 @@ interface State {
   asked?: { readonly id: string; readonly at: number } | undefined;
   /** Whether the terminal has the share's shortcuts, which a knock says to press. */
   pressable: boolean;
+  /** Whether what becomes of each viewer goes unsaid, since it's said of all of them together. */
+  quiet?: boolean;
 }
 
 /** Numbered, since a copy of another version's may be here too. */
@@ -194,7 +198,10 @@ const tell = (event: ShareEvent): void => {
       break;
     }
     case "revoked": {
-      say(`${who(event.viewer)} was let go.`);
+      if (state.quiet !== true) {
+        say(`${who(event.viewer)} was let go.`);
+      }
+
       break;
     }
     case "expired": {
@@ -209,6 +216,10 @@ const tell = (event: ShareEvent): void => {
 
   if (event.viewer.id === state.asked?.id) {
     state.asked = undefined;
+  }
+
+  if (state.quiet === true) {
+    return;
   }
 
   askNext();
@@ -295,6 +306,40 @@ export const startSharing = async (
   }
 };
 
+/** Take back every invitation still out, turning away whoever waits by one, and print another: for a link that's got to someone it shouldn't have. */
+export const replaceInvitation = (): Invitation => {
+  const { share } = state;
+
+  if (share?.state !== "open") {
+    throw new Error("terrarium: nothing is shared, so nobody is invited.");
+  }
+
+  const before = waiting().length;
+
+  state.quiet = true;
+
+  try {
+    for (const invitation of share.invitations()) {
+      invitation.revoke();
+    }
+  } finally {
+    state.quiet = false;
+  }
+
+  const gone = before - waiting().length;
+
+  say(
+    `every invitation until now is no good any more${gone > 0 ? `, and ${String(gone)} waiting by one ${gone === 1 ? "was" : "were"} turned away` : ""}. Whoever was let in is still in.`
+  );
+
+  const invitation = share.invite(state.config?.invite);
+
+  announce(invitation);
+  askNext();
+
+  return invitation;
+};
+
 export const stopSharing = async (): Promise<void> => {
   const { share } = state;
 
@@ -302,11 +347,15 @@ export const stopSharing = async (): Promise<void> => {
   await share?.close();
 };
 
-/** A dev server that's been made, by a restart or not. One whose options ask for the share there is, as it is, would go on with it. */
+/** What a dev server was made from, which Vite makes the next from when it restarts: the very object, so no other server has it. */
+const sourceOf = ({ server }: Host): object => server.config.inlineConfig;
+
+/** A dev server that's been made, by a restart or not. One made in place of the share's own, whose options ask for the share as it is, would go on with it: another project's in the same process never would. */
 export const made = (host: Host): void => {
   state.latest = host;
   state.heir =
     state.share !== undefined &&
+    sourceOf(host) === state.source &&
     host.inside !== undefined &&
     host.wanted !== undefined &&
     host.server.config.server.https === undefined &&
@@ -315,16 +364,49 @@ export const made = (host: Host): void => {
       : undefined;
 };
 
+/** See `plugin`'s dev server through `restart`. */
+export const restarting = async (
+  plugin: object,
+  restart: () => Promise<void>
+): Promise<void> => {
+  const { host, latest, source } = state;
+
+  // One asked for while another is going on is the same to Vite.
+  if (host?.plugin !== plugin || source !== undefined) {
+    return restart();
+  }
+
+  state.heir = undefined;
+  state.source = sourceOf(host);
+
+  try {
+    await restart();
+  } finally {
+    state.source = undefined;
+    state.heir = undefined;
+
+    // One that failed leaves the dev server there was, and what it made instead is nobody's.
+    if (state.latest?.inside?.port() === undefined) {
+      state.latest = latest;
+    }
+
+    // Whatever became of it, a share with nothing behind it is closed.
+    if (state.host?.inside?.port() === undefined) {
+      await stopSharing();
+    }
+  }
+};
+
 /** `plugin`'s dev server is closing: its share goes with it, unless it's a restart and the new server goes on with the share. */
 export const closeWith = async (
   plugin: object,
-  restarting: boolean
+  isRestart: boolean
 ): Promise<void> => {
   if (state.host?.plugin !== plugin) {
     return;
   }
 
-  if (restarting && state.heir !== undefined) {
+  if (isRestart && state.heir !== undefined) {
     state.host = state.heir;
     state.heir = undefined;
 
@@ -391,6 +473,12 @@ const shortcuts = (): Array<CLIShortcut<ViteDevServer>> => {
           say("nothing is shared yet, so there's nothing to invite anyone to.");
         }
       }
+    },
+    {
+      key: "n",
+      description:
+        "take back every invitation to the share, and make a new one",
+      run: replaceInvitation
     },
     {
       key: "a",
