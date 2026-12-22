@@ -307,6 +307,23 @@ export const createJetstream = (
     return last;
   };
 
+  /** Call a subscriber's own function, and report what it throws rather than pass it on: to a PDS's firehose, which would stop reading the commit it's in, or to whatever is closing Jetstream. On stderr as well as in the event log, since it may be a test's `expect` that failed, which nothing else would say. */
+  const call = (theirs: () => void): void => {
+    try {
+      theirs();
+    } catch (error) {
+      const line = `A Jetstream listener threw: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`;
+
+      record?.({
+        kind: "output",
+        from: "jetstream",
+        failed: true,
+        data: { stream: "stderr", line }
+      });
+      console.error(line);
+    }
+  };
+
   const deliver = ({ seq, event }: Logged): void => {
     for (const { filter, listener } of subscribers) {
       if (matches(filter, event)) {
@@ -576,12 +593,14 @@ export const createJetstream = (
         filter,
         listener(event: JetstreamEvent, seq: number): void {
           delivered += 1;
-          listener(event, seq);
+          call(() => {
+            listener(event, seq);
+          });
         },
         end(): void {
           // oxlint-disable-next-line eslint/no-use-before-define -- how to stop is made from this subscriber, and Jetstream ends it only once it's subscribed.
           stop();
-          ended?.();
+          call(() => ended?.());
         }
       };
 
