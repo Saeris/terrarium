@@ -26,6 +26,7 @@ import { WebSocket } from "ws";
 import type { Sharing, TerrariumConfig, TerrariumPlugin } from "../config";
 import { answers, type resolves } from "../resolving";
 import { startServer, type Server } from "../server";
+import type { Awaiting } from "../transport";
 import { terrarium } from "../vite";
 import { PROCESS_HOOK_MS } from "./hooks";
 import { freePorts, sandboxPorts } from "./ports";
@@ -176,18 +177,31 @@ const terminalOf = (
   );
 };
 
-/** Have the next address take until the test says to work, and the terminal's patience with it be short. */
-const slowly = (): PromiseWithResolvers<undefined> => {
+/** Have the addresses that `held` says take until the test says to work, each waiting on `awaiting`, and the terminal's patience with them be short: only the next, unless said. */
+const slowly = (
+  awaiting: Awaiting = "publishing",
+  held = (at: number): boolean => at === 0
+): PromiseWithResolvers<undefined> => {
   const there = Promise.withResolvers<undefined>();
   const wait = globalThis.setTimeout;
+  let count = 0;
 
-  vi.mocked(answers).mockImplementationOnce(async (_, __, signal) => {
+  vi.mocked(answers).mockImplementation(async (_, __, signal, on) => {
+    const at = count;
+
+    count += 1;
+
+    if (!held(at)) {
+      return;
+    }
+
     const stopped = new Promise<never>((_resolve, reject) => {
       signal.addEventListener("abort", () => {
         reject(new Error("stopped waiting"));
       });
     });
 
+    on(awaiting);
     await Promise.race([there.promise, stopped]);
   });
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((
@@ -721,7 +735,40 @@ describe("sharing a dev server", () => {
   describe("while its address doesn't work yet", () => {
     afterEach(() => {
       vi.restoreAllMocks();
+      vi.mocked(answers).mockImplementation(async () => undefined);
     });
+
+    // Told Cloudflare is slow, someone whose network is in the way would wait for good.
+    it.each<[Awaiting, string]>([
+      ["answering", "Cloudflare's edge doesn't answer there steadily yet"],
+      ["unheard", "it can't ask Cloudflare's nameservers"],
+      ["untrusted", "no secure connection can be made to it"]
+    ])(
+      "says what it's waiting on when that's something else (%s), once, and what to do where there's something",
+      async (awaiting, words) => {
+        slowly(awaiting);
+        await develop(options({ cloudflared: [...FAKE] }));
+        await vi.waitFor(
+          () => {
+            expect(said()).toContain(words);
+          },
+          { timeout: 15_000 }
+        );
+        // Several times as long as it's patient for.
+        await delay(300);
+        expect(lines.filter((line) => line.includes(words))).toHaveLength(1);
+        expect(said()).not.toContain("hasn't finished publishing");
+        expect(
+          said().includes(
+            "this network seems to block the checks Terrarium makes"
+          )
+        ).toBe(awaiting !== "answering");
+        expect(said().includes("Try another network")).toBe(
+          awaiting !== "answering"
+        );
+      },
+      60_000
+    );
 
     // Cloudflare has taken a quarter of an hour. A link opened before then is dead, and goes on being dead for whoever opened it; and one that's good once, for ten minutes, would run out before it could be used.
     it("prints no invitation, and makes none for anyone who asks, but says once that it's still to come", async () => {
@@ -734,7 +781,7 @@ describe("sharing a dev server", () => {
 
       await vi.waitFor(() => {
         expect(said()).toContain(
-          "Cloudflare hasn't finished publishing the share's address yet, which has taken anywhere from under a minute to over ten minutes. The invitation will be printed here once it works."
+          "the share's address doesn't work yet: Cloudflare hasn't finished publishing its name, which has taken anywhere from under a minute to over ten minutes. The invitation is printed here once it works."
         );
       });
 
@@ -809,6 +856,148 @@ describe("sharing a dev server", () => {
       },
       60_000
     );
+  });
+
+  // Each has taken Cloudflare as long as the app's own, by when a sign-in begun without one has expired.
+  describe("with addresses for its accounts' PDSes", () => {
+    const share = { cloudflared: [...FAKE] as [string, string] };
+    const names = ["ahead-one", "ahead-two"];
+    /** As long as `invited` waits: each address is a process, which takes a while to start where much else is going on. */
+    const patiently = { timeout: 15_000 };
+
+    const withAccounts = (
+      accounts = names,
+      shared: TerrariumConfig["share"] = share
+    ): TerrariumConfig => ({
+      ...options(shared),
+      accounts: Object.fromEntries(accounts.map((name) => [name, {}]))
+    });
+
+    afterEach(() => {
+      delete process.env["FAKE_CLOUDFLARED"];
+      vi.restoreAllMocks();
+      vi.mocked(answers).mockImplementation(async () => undefined);
+    });
+
+    it("prints the invitation as soon as the app's works, with theirs begun already, and says once that they're to come", async () => {
+      const there = slowly("publishing", () => true);
+      const hold = vi.mocked(answers).getMockImplementation();
+      const asked = new Set<string>();
+
+      // The app's works once theirs are waiting on Cloudflare, which goes on.
+      vi.mocked(answers).mockImplementation(async (host, ...rest) => {
+        asked.add(host);
+
+        if (asked.size === 1) {
+          await vi.waitFor(
+            () => {
+              expect(asked.size).toBe(3);
+            },
+            { timeout: 10_000 }
+          );
+        } else {
+          await hold?.(host, ...rest);
+        }
+      });
+      await develop(withAccounts());
+      await invited();
+      await vi.waitFor(() => {
+        expect(started()).toHaveLength(3);
+      }, patiently);
+      await vi.waitFor(() => {
+        expect(said()).toContain(
+          "not every account's PDS has an address that works yet"
+        );
+      }, patiently);
+      await delay(300);
+
+      const slow = lines.filter((line) =>
+        line.includes("not every account's PDS")
+      );
+
+      expect(slow).toHaveLength(1);
+      expect(slow[0]).toContain(
+        "ahead-one.terrarium.test, ahead-two.terrarium.test: Cloudflare hasn't finished publishing"
+      );
+      there.resolve(undefined);
+    }, 60_000);
+
+    it.each<[string, (server: ViteDevServer) => Promise<void>]>([
+      ["the share", async (server) => apiOf(server).stop()],
+      ["the dev server", async (server) => server.close()]
+    ])(
+      "leaves no tunnel, nor anything at the end of one, when %s is stopped while they're being opened",
+      async (_, stop) => {
+        slowly("publishing", (at) => at > 0);
+
+        const { server } = await develop(withAccounts());
+
+        await invited();
+        await vi.waitFor(() => {
+          expect(started()).toHaveLength(3);
+        }, patiently);
+        await stop(server);
+        expect(started()).toHaveLength(3);
+        expect(started().filter(alive)).toEqual([]);
+
+        for (const tunnel of started()) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+          await expect(
+            ask(ends(tunnel), tunnel.host, "/")
+          ).resolves.toMatchObject({ status: 0 });
+        }
+
+        expect(said()).not.toContain("no address could be opened");
+      },
+      60_000
+    );
+
+    it("goes on with the share when Cloudflare refuses theirs, and says so once, trying no more", async () => {
+      process.env["FAKE_CLOUDFLARED"] = "first";
+
+      const { server } = await develop(withAccounts());
+
+      await invited();
+      await vi.waitFor(() => {
+        for (const name of names) {
+          expect(
+            lines.filter(
+              (line) =>
+                line.includes("no address could be opened ahead of time") &&
+                line.includes(`${name}.terrarium.test`)
+            )
+          ).toHaveLength(1);
+        }
+      }, patiently);
+      expect(said()).toContain('status_code="429"');
+      await delay(300);
+      expect(started()).toHaveLength(3);
+      expect(started().filter(alive)).toHaveLength(1);
+      expect(apiOf(server).current?.state).toBe("open");
+    }, 60_000);
+
+    it("keeps them through a restart that keeps the share, and opens those of accounts added by it", async () => {
+      const { server } = await develop(withAccounts());
+
+      await invited();
+      await vi.waitFor(() => {
+        expect(started()).toHaveLength(3);
+      }, patiently);
+
+      const before = started();
+
+      await restartWith(server, [
+        terrarium(withAccounts([...names, "ahead-three"]))
+      ]);
+      await vi.waitFor(() => {
+        expect(started()).toHaveLength(4);
+      }, patiently);
+      await delay(300);
+      expect(started()).toHaveLength(4);
+      expect(started().filter(alive)).toHaveLength(4);
+      expect(started().slice(0, 3)).toEqual(before);
+      expect(invitations()).toHaveLength(1);
+    }, 60_000);
   });
 
   // Its requests are HTTP/2's, which nothing here reads: better no share than one nobody has thought through.

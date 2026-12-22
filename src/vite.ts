@@ -216,7 +216,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       );
 
       if (httpServer === null) {
-        hosting = { plugin, server, inside: undefined, wanted };
+        hosting = { plugin, server, inside: undefined, pdses: [], wanted };
         made(hosting);
 
         if (wanted !== undefined) {
@@ -247,7 +247,13 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
 
       const inside: Inside = { ...outside, server: httpServer };
 
-      hosting = { plugin, server, inside, wanted };
+      hosting = {
+        plugin,
+        server,
+        inside,
+        pdses: accounts.map(({ endpoint }) => new URL(endpoint).hostname),
+        wanted
+      };
       made(hosting);
 
       // The one way to know a restart of this dev server from the making of another, and what came of it.
