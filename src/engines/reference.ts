@@ -231,6 +231,10 @@ export const startReference = async ({
     {
       stdio: ["pipe", "pipe", "pipe"],
       env: helperEnv({
+        // How this process was told to find its modules, as Yarn's Plug'n'Play tells it: the PDS is found the same way. A group host isn't given it, being a program of its own.
+        ...(process.env["NODE_OPTIONS"] !== undefined && {
+          NODE_OPTIONS: process.env["NODE_OPTIONS"]
+        }),
         TERRARIUM_URL: control,
         // Nothing it does leaves the sandbox: a request to anywhere else is refused, and says so on stderr.
         TERRARIUM_UNOWNED: "refuse",

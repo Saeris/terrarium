@@ -2,7 +2,7 @@
  * What a program Terrarium starts beside the sandbox is handed of this process's environment: a group host, its console, the reference PDS. What any program needs to run where it is, and nothing else, since in CI the rest is where a job's secrets are, and the program may be someone else's, or the pull request's own. Anything more is given to it by name (`env` in `groupHost`).
  */
 
-/** Uppercase, as Windows takes them in any case. None may hold a secret: a runner's are named one by one, since a self-hosted one's registration token is a `RUNNER_` variable too, and `NODE_OPTIONS` isn't here, since it's this process's own. */
+/** Uppercase, as Windows takes them in any case. None may hold a secret: a runner's are named one by one, since a self-hosted one's registration token is a `RUNNER_` variable too, and `NODE_OPTIONS` isn't here, since it's this process's own: only the reference PDS, which is Terrarium's own code in a process of its own, is given it. */
 const PASSED: ReadonlySet<string> = new Set([
   // Finding programs, and the libraries they load.
   "PATH",

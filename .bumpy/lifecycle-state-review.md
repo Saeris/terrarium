@@ -4,7 +4,7 @@
 
 A sandbox that goes wrong now says so and ends, rather than hanging, carrying on without a word, or losing what it kept. Three of these can stop something that worked, so read them first.
 
-- A group host's command, its `console` and the reference PDS no longer inherit the environment Terrarium runs in, which in CI holds the job's secrets. They're handed what any program needs to run (`PATH`, the home and temporary directories, the locale, the CI runner's markers) and Terrarium's settings. A group host or console that read anything else from it needs it given by name, in the new `groupHost.env`: `env: { DATABASE_URL: process.env.DATABASE_URL }`. `NODE_OPTIONS` isn't passed on, and neither are `PDS_` variables.
+- A group host's command, its `console` and the reference PDS no longer inherit the environment Terrarium runs in, which in CI holds the job's secrets. They're handed what any program needs to run (`PATH`, the home and temporary directories, the locale, the CI runner's markers) and Terrarium's settings. A group host or console that read anything else from it needs it given by name, in the new `groupHost.env`: `env: { DATABASE_URL: process.env.DATABASE_URL }`. `NODE_OPTIONS` isn't passed on to a group host or its console, and `PDS_` variables aren't passed on to the reference PDS.
 - A state directory is one sandbox's at a time. A second on the same `dir`, or `terrarium start` where a dev server's sandbox already is, is refused with the pid of the process that has it, where before the last to save won. A lock left by a process that was killed is taken over.
 - State that's there and can't be read, a file held by another program or cut short, is an error naming the file, where before some of it was taken for an empty sandbox and written over.
 

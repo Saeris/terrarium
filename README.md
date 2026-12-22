@@ -655,7 +655,7 @@ groupHost: {
 }
 ```
 
-Both get it, over the settings Terrarium chooses, such as `INVITE_REQUIRED`, but it can't change where they are or what they reach: naming `PORT` or `HTTPS_PROXY`, say, is an error. The reference PDS's process is handed as little, so a `PDS_` variable meant for a real one doesn't reach it. `NODE_OPTIONS` isn't passed on to any of them.
+Both get it, over the settings Terrarium chooses, such as `INVITE_REQUIRED`, but it can't change where they are or what they reach: naming `PORT` or `HTTPS_PROXY`, say, is an error. The reference PDS's process is handed as little, so a `PDS_` variable meant for a real one doesn't reach it. `NODE_OPTIONS` isn't passed on to a group host or its console; the reference PDS, which is Terrarium's own code, still gets it, so that it finds its modules as your process does.
 
 In the [Vite plugin](#in-a-vite-dev-server), the same goes in `groupHost`, and a project's groups in `groups`, made once their founders and members are, and left as they are once they're there:
 
