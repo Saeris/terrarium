@@ -24,6 +24,7 @@ import {
   workerdLogs,
   type EventLog,
   type NewEvent,
+  type Reporter,
   type TerrariumEvent,
   type Trace
 } from "./events";
@@ -55,7 +56,7 @@ import {
   REFERENCE_HOST,
   referencePdsNames
 } from "./engines/reference-names";
-import { freePort } from "./free-port";
+import { onNamedPort, onOwnPort } from "./free-port";
 import {
   APPVIEW_HOSTS,
   CDN_HOST,
@@ -817,18 +818,6 @@ export const createTerrarium = async ({
   const stored: StoredAccount[] = state.accounts;
   state.groups ??= [];
 
-  // Whatever has the ports they were on last time has as much right to them.
-  if (listen && ports.pds === 0) {
-    for (const kept of [
-      ...stored,
-      ...Object.values(state.references ?? {}),
-      ...(state.reference ? [state.reference] : [])
-    ]) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- one after another, as they're handed out.
-      kept.port = await freePort();
-    }
-  }
-
   const storedGroups = state.groups;
   /** Each reference PDS the sandbox has started, by name, in the order they were first asked for: kept in the state file as `references`. */
   const storedReferences = new Map(Object.entries(state.references ?? {}));
@@ -843,7 +832,7 @@ export const createTerrarium = async ({
   >();
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
-  /** Ports given to PDSes still starting, which nothing asked for meanwhile may be given too. */
+  /** Ports given to PDSes still starting, which nothing asked for meanwhile may be given too, and those something else turned out to have. */
   const reserved = new Set<number>();
   /** Accounts still being made, whose names and handles nothing asked for meanwhile may take too, and the reference PDS each is being made on. */
   const making: Array<{
@@ -942,12 +931,19 @@ export const createTerrarium = async ({
     return engines.get(at)?.engine;
   };
 
-  const localOf = (account: StoredAccount): string | undefined =>
-    listen ? `http://${host}:${String(account.port)}` : undefined;
-
   /** The name of the reference PDS an account on one is on: the first label of the host its `endpoint` names. */
   const pdsOf = (account: StoredAccount): string =>
     new URL(account.endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length);
+
+  const localOf = (account: StoredAccount): string | undefined => {
+    // A reference PDS's port is its own, wherever it was when the account was made.
+    const { port } =
+      (account.engine === "reference"
+        ? storedReferences.get(pdsOf(account))
+        : undefined) ?? account;
+
+    return listen ? `http://${host}:${String(port)}` : undefined;
+  };
 
   const dataOf = (account: StoredAccount): Account => {
     // Where nothing answers any more isn't an address to give.
@@ -1509,18 +1505,72 @@ export const createTerrarium = async ({
     return port;
   };
 
+  /** The port a new PDS is given: the next of the PDS ports, or 0 when they're to be free ones, until it has one. */
+  const newPdsPort = (): number => (ports.pds === 0 ? 0 : nextPdsPort());
+
+  /**
+   * Start a PDS on the port it was given, `kept.port`, when the sandbox answers on its ports, and otherwise on whichever is free as it binds one.
+   *
+   * With `ports.pds` at 0 that's how it gets the one it answers on too, each time it starts. Otherwise a new PDS's port is Terrarium's choice, so if something else has it, it's given the next. Not the first of them, which is `ports.pds` itself, nor one the state file keeps, where clients of an earlier run look for it.
+   */
+  const onPdsPort = async <T extends { readonly runtime: string }>(
+    kept: { port: number },
+    fresh: boolean,
+    report: Reporter,
+    startOn: (port: number) => Promise<T>
+  ): Promise<T> => {
+    const free = ports.pds === 0 || kept.port === 0;
+
+    if (free || !listen) {
+      const engine = await startOn(0);
+
+      if (free) {
+        kept.port = Number(new URL(engine.runtime).port);
+      }
+
+      return engine;
+    }
+
+    if (!fresh || kept.port === ports.pds) {
+      return onNamedPort(
+        kept.port,
+        fresh ? "`ports.pds`" : `an earlier run, in ${String(stateFile)}`,
+        startOn
+      );
+    }
+
+    let given = false;
+
+    return onOwnPort({
+      report,
+      start: startOn,
+      choose() {
+        // What it was given is something else's, and what it's given next is its own: neither is anyone else's from here on.
+        if (given) {
+          reserved.add(kept.port);
+          kept.port = nextPdsPort();
+          reserved.add(kept.port);
+        }
+
+        given = true;
+
+        return kept.port;
+      }
+    });
+  };
+
   /** A reference PDS as callers see it. */
   const referenceView = (name: string): ReferencePds => {
     const { host: at, handleDomain } = referencePdsNames(name);
-    const port = storedReferences.get(name)?.port;
+    /** 0 until it has one. */
+    const port = storedReferences.get(name)?.port ?? 0;
 
     return {
       name,
       endpoint: `https://${at}`,
       did: `did:web:${at}`,
       handleDomain,
-      ...(listen &&
-        port !== undefined && { local: `http://${host}:${String(port)}` })
+      ...(listen && port !== 0 && { local: `http://${host}:${String(port)}` })
     };
   };
 
@@ -1572,9 +1622,8 @@ export const createTerrarium = async ({
         kept = legacy;
         delete state.reference;
       } else {
-        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
-        const port =
-          listen && ports.pds !== 0 ? nextPdsPort() : await freePort();
+        // Among the PDS ports, as a Cirrus account's is, and taken before anything here waits, so an account asked for meanwhile is given the next.
+        const port = newPdsPort();
 
         reserved.add(port);
 
@@ -1617,32 +1666,42 @@ export const createTerrarium = async ({
         // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts a reference PDS only once it exists.
         await serve(control(terrarium, { from: component }), {
           host: "127.0.0.1",
-          port: await freePort()
+          port: 0
         })
       );
 
       report({ kind: "lifecycle", data: { state: "starting" } });
 
-      const engine = await referenceEngine(component, {
-        secrets,
-        names,
-        // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
-        host: listen ? host : DEFAULT_HOST,
-        // On its own port only when the sandbox answers on its ports; otherwise on whichever is free as it binds one, as Miniflare picks a Cirrus's, since one found free now may be taken by the time it has loaded.
-        port: listen ? port : 0,
-        control: api.url,
-        // The default one's where a sandbox with one reference PDS has always kept it.
-        dir:
-          dir === undefined
-            ? undefined
-            : name === DEFAULT_REFERENCE_PDS
-              ? resolve(dir, "reference")
-              : resolve(dir, "reference-pdses", name),
+      const engine = await onPdsPort(
+        kept,
+        fresh && legacy === undefined,
         report,
-        signal: stopping.signal
-      });
+        async (at) =>
+          referenceEngine(component, {
+            secrets,
+            names,
+            // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
+            host: listen ? host : DEFAULT_HOST,
+            port: at,
+            control: api.url,
+            // The default one's where a sandbox with one reference PDS has always kept it.
+            dir:
+              dir === undefined
+                ? undefined
+                : name === DEFAULT_REFERENCE_PDS
+                  ? resolve(dir, "reference")
+                  : resolve(dir, "reference-pdses", name),
+            report,
+            signal: stopping.signal
+          })
+      );
 
       starting.defer(async () => engine.dispose());
+
+      if (kept.port !== port) {
+        await save();
+      }
+
       report({
         kind: "lifecycle",
         data: { state: "ready", url: engine.runtime }
@@ -1716,7 +1775,11 @@ export const createTerrarium = async ({
     return engine;
   };
 
-  const start = async (account: StoredAccount): Promise<void> => {
+  /** Start the PDS an account is on. A `fresh` account's port may still change. */
+  const start = async (
+    account: StoredAccount,
+    fresh = false
+  ): Promise<void> => {
     if (account.engine === "reference") {
       await referencePds(pdsOf(account));
 
@@ -1744,20 +1807,22 @@ export const createTerrarium = async ({
           alive(`start ${component}`);
           report({ kind: "lifecycle", data: { state: "starting" } });
 
-          return startCirrus({
-            account: {
-              did: account.did,
-              handle: account.handle,
-              hostname: endpoint.host,
-              password: account.password,
-              signingKey: account.signingKey,
-              kemKey
-            },
-            ...(storage !== undefined && { persist: storage }),
-            outbound: async (request) => route(request, component),
-            output: workerdLogs(report),
-            ...(listen && { listen: { host, port: account.port } })
-          });
+          return onPdsPort(account, fresh, report, async (at) =>
+            startCirrus({
+              account: {
+                did: account.did,
+                handle: account.handle,
+                hostname: endpoint.host,
+                password: account.password,
+                signingKey: account.signingKey,
+                kemKey
+              },
+              ...(storage !== undefined && { persist: storage }),
+              outbound: async (request) => route(request, component),
+              output: workerdLogs(report),
+              ...(listen && { listen: { host, port: at } })
+            })
+          );
         })
       );
 
@@ -1790,7 +1855,7 @@ export const createTerrarium = async ({
   /** Start the PDS of an account being made, and if it doesn't start, remove whatever it had written, so the account can be asked for again. */
   const startNew = async (account: StoredAccount): Promise<void> => {
     try {
-      await start(account);
+      await start(account, true);
     } catch (error) {
       const storage = storageOf(account.name);
 
@@ -2362,7 +2427,7 @@ export const createTerrarium = async ({
         }
 
         // Taken before anything here waits, so an account asked for meanwhile is given the next.
-        port = ports.pds === 0 ? await freePort() : nextPdsPort();
+        port = newPdsPort();
         reserved.add(port);
 
         const endpoint = `https://${name}.${PDS_DOMAIN}`;

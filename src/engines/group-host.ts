@@ -11,7 +11,7 @@ import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
 import { startDnsServer } from "../dns";
 import { outputLines, reporter, type Reporter } from "../events";
-import { freePort } from "../free-port";
+import { freePort, onNamedPort, onOwnPort, PortInUseError } from "../free-port";
 import { once } from "../lifetime";
 import type { Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
@@ -314,6 +314,33 @@ const answers = async (url: string, signal: AbortSignal): Promise<void> => {
   }
 };
 
+/** What a program prints when something else has a port it was told to listen on, which is all that says so of somebody else's program: Node's name for the error, the system's own words for it, as Rust, Go, Python and C repeat them, and its numbers on macOS, Linux and Windows as Rust adds them. */
+const SAYS_IN_USE =
+  /\bEADDRINUSE\b|address already in use|\(os error (?:48|98|10048)\)/iu;
+
+/** How long a console that answers has to say it's listening, or that it couldn't: twice what Node has taken to start and say something on a busy machine. */
+const SETTLE_MS = 5000;
+
+/** Until what answered at a console's port can be taken for the console, rather than another program that took the port first, which answers before the console has got as far as finding out. The reference console says where it listens (`Listening on http://127.0.0.1:<port>`), and one that couldn't says so and ends, which `untilReady` hears. One that says neither is taken at its answer after `SETTLE_MS`. */
+const settled = async (
+  started: Started,
+  port: number,
+  signal: AbortSignal
+): Promise<void> => {
+  const pause = async (until: () => boolean): Promise<void> => {
+    for (let waited = 0; waited < SETTLE_MS && !until(); waited += 50) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each look waits on the one before.
+      await sleep(50, undefined, { signal });
+    }
+  };
+
+  await pause(() => started.said().includes(String(port)));
+
+  if (SAYS_IN_USE.test(started.said())) {
+    await pause(() => false);
+  }
+};
+
 /** Until a process is ready, as `waiting` finds it, which it can fail to be in two ways: it ends, or couldn't be started at all, or it takes longer than `ms`. Either says what was run, what came of it, and the last of what it printed. */
 const untilReady = async (
   what: string,
@@ -328,7 +355,7 @@ const untilReady = async (
   const ended = async (): Promise<never> => {
     const { started: ran, how } = await started.ended();
 
-    throw new Error(
+    throw new (SAYS_IN_USE.test(started.said()) ? PortInUseError : Error)(
       said(
         ran
           ? `stopped before it was ready (${how})`
@@ -398,13 +425,14 @@ const startCommandHost = async (
   command: readonly string[],
   vars: Readonly<Record<string, string>>,
   {
-    port,
+    port: hostPort,
     proxyPort = 0,
     dir,
     what,
     component,
     readyMs
-  }: Pick<GroupHostOptions, "port" | "proxyPort" | "dir"> & {
+  }: Pick<GroupHostOptions, "proxyPort" | "dir"> & {
+    readonly port: number;
     /** What an error calls it. */
     readonly what: string;
     readonly component: string;
@@ -415,22 +443,26 @@ const startCommandHost = async (
   await using starting = new AsyncDisposableStack();
   const data = dir ?? starting.use(await temporaryDirectory()).path;
 
-  const hostPort = port ?? (await freePort());
   const adapter = inWsl(command) ? wslAdapter() : undefined;
   const report = reporter(terrarium.events, component);
   // Loaded here: a Worker host reaches the sandbox through Miniflare, and never needs the proxy's certificates (node-forge).
   const { startProxy } = await import("../proxy");
   /** The host's own proxy: every request it makes to someone else's server comes here, and only the sandbox answers. An IP address, since the host resolves names to public addresses only, and on the WSL network rather than every address when it's in WSL. */
   const proxy: Proxy = starting.use(
-    await startProxy(terrarium, {
-      host: adapter?.address ?? "127.0.0.1",
-      port: proxyPort,
-      unowned: "refuse",
-      from: component,
-      upgrade(_, socket) {
-        socket.close(1008, "The group host has no Jetstream to follow.");
-      }
-    })
+    await onNamedPort(
+      proxyPort,
+      `\`groupHost.proxyPort\` (${component})`,
+      async (at) =>
+        startProxy(terrarium, {
+          host: adapter?.address ?? "127.0.0.1",
+          port: at,
+          unowned: "refuse",
+          from: component,
+          upgrade(_, socket) {
+            socket.close(1008, "The group host has no Jetstream to follow.");
+          }
+        })
+    )
   );
   if (adapter !== undefined) {
     await reachesWindows(command, adapter, new URL(proxy.url).port);
@@ -533,7 +565,8 @@ const startCommandHost = async (
   };
 };
 
-export const startGroupHost = async (
+/** Start a host and its console, the host on `port`, which only a Worker's can be left without: Miniflare picks it then. */
+const startOn = async (
   terrarium: Terrarium,
   {
     name = DEFAULT_GROUP_HOST,
@@ -595,11 +628,6 @@ export const startGroupHost = async (
 
   const component = `host:${name}`;
   const what = `The group host ${name}`;
-  // A command's host is told its port, so it's chosen now and its console can start beside it, told where it will be. A Worker's takes its own from Miniflare unless one was asked for, since Miniflare binds the port as it picks it: one picked here first could be taken, by another process picking the same way, before Miniflare came to bind it. Its console is then told where it is once it's there.
-  const hostPort =
-    worker === undefined || port !== undefined
-      ? (port ?? (await freePort()))
-      : undefined;
   const consoleReport = reporter(terrarium.events, `console:${name}`);
   let web: Started | undefined;
   let console: ((request: Request) => Promise<Response>) | undefined;
@@ -620,14 +648,13 @@ export const startGroupHost = async (
   };
 
   /** Its console, told where the host is, or will be: it reaches the host only as each request comes. */
-  const startConsole = async (hostOrigin: string): Promise<void> => {
-    if (consoleCommand === undefined) {
-      return;
-    }
-
-    const webPort = consolePort ?? (await freePort());
+  const startConsoleOn = async (
+    program: readonly string[],
+    hostOrigin: string,
+    webPort: number
+  ): Promise<void> => {
     const started = start(
-      consoleCommand,
+      program,
       {
         PORT: String(webPort),
         HOST: "127.0.0.1",
@@ -650,13 +677,36 @@ export const startGroupHost = async (
 
     await untilReady(
       `${what}'s console`,
-      consoleCommand,
+      program,
       started,
       readyMs,
-      async (signal) => answers(`${origin}/_app/version.json`, signal)
+      async (signal) => {
+        await answers(`${origin}/_app/version.json`, signal);
+        await settled(started, webPort, signal);
+      }
     );
     console = forwardTo(origin);
     consoleOrigin = origin;
+  };
+  const startConsole = async (hostOrigin: string): Promise<void> => {
+    if (consoleCommand === undefined) {
+      return;
+    }
+
+    const startWeb = async (at: number): Promise<void> =>
+      startConsoleOn(consoleCommand, hostOrigin, at);
+
+    await (consolePort === undefined
+      ? onOwnPort({
+          choose: freePort,
+          start: startWeb,
+          report: consoleReport
+        })
+      : onNamedPort(
+          consolePort,
+          `\`groupHost.consolePort\` (${component})`,
+          startWeb
+        ));
   };
   const startingHost =
     worker === undefined
@@ -665,7 +715,8 @@ export const startGroupHost = async (
           command ?? [],
           { ...vars, ...env },
           {
-            port: hostPort,
+            // A command's is always given (`startGroupHost`).
+            port: port ?? 0,
             proxyPort,
             dir,
             what,
@@ -676,7 +727,7 @@ export const startGroupHost = async (
       : startWorkerHost(terrarium, {
           worker,
           vars,
-          port: hostPort,
+          port,
           dir,
           what,
           component,
@@ -684,9 +735,9 @@ export const startGroupHost = async (
         });
   const [hosting, consoling] = await Promise.allSettled([
     startingHost,
-    hostPort === undefined
+    port === undefined
       ? startingHost.then(async ({ origin }) => startConsole(origin))
-      : startConsole(`http://127.0.0.1:${String(hostPort)}`)
+      : startConsole(`http://127.0.0.1:${String(port)}`)
   ]);
 
   // Either one not started stops the other, and the host's failure is the one told, as the one the console needs.
@@ -738,4 +789,26 @@ export const startGroupHost = async (
       await Promise.all([stopConsole(), host.dispose()]);
     })
   };
+};
+
+/** Start a group host and its console. A command's host is told its port, so one is chosen before it starts and its console can start beside it, told where it will be: if something else takes that port first, both are started again on another. A Worker's takes its own from Miniflare, which binds the port as it picks it, and its console is told where it is once it's there. */
+export const startGroupHost = async (
+  terrarium: Terrarium,
+  options: GroupHostOptions
+): Promise<GroupHostEngine> => {
+  const { name = DEFAULT_GROUP_HOST, port, command } = options;
+  const startAt = async (at: number): Promise<GroupHostEngine> =>
+    startOn(terrarium, { ...options, port: at });
+
+  if (port !== undefined) {
+    return onNamedPort(port, `\`groupHost.port\` (host:${name})`, startAt);
+  }
+
+  return command === undefined
+    ? startOn(terrarium, options)
+    : onOwnPort({
+        choose: freePort,
+        start: startAt,
+        report: reporter(terrarium.events, `host:${name}`)
+      });
 };

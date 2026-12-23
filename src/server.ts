@@ -4,10 +4,11 @@ import { createApps, type Apps } from "./apps";
 import { control, healthOf } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
-import { freePort } from "./free-port";
+import { onNamedPort } from "./free-port";
 import type { Unowned } from "./hosts";
 import { once } from "./lifetime";
 import type { Proxy } from "./proxy";
+import type { Listening } from "./serve";
 import {
   createTerrarium,
   DEFAULT_HOST,
@@ -123,11 +124,15 @@ export const isolate = (): void => {
 export const isIsolated = (): boolean =>
   Reflect.get(globalThis, ISOLATED) === true;
 
+/** What a port that's listening before its sandbox is made answers. */
+const early = (): Response =>
+  new Response("The sandbox is still starting.", { status: 503 });
+
 export const startServer = async ({
   dir,
   host = DEFAULT_HOST,
   port = DEFAULT_CONTROL_PORT,
-  ports = portsBeside(port),
+  ports: given,
   groupHost,
   unowned = "network"
 }: ServerOptions = {}): Promise<Server> => {
@@ -136,22 +141,65 @@ export const startServer = async ({
     import("./proxy"),
     import("./serve")
   ]);
-  // Found free before anything starts, since the sandbox is made knowing where they are. The control API and the proxy, which nothing has to know beforehand, get theirs as they bind it.
-  const [plcPort, jetstreamPort] = [
-    ports.plc === 0 ? await freePort() : ports.plc,
-    ports.jetstream === 0 ? await freePort() : ports.jetstream
-  ];
+  const ports = given ?? portsBeside(port);
+  /** Where one of the ports comes from, for an error to say. */
+  const from = (which: keyof typeof OFFSETS): string =>
+    given?.[which] === undefined
+      ? `\`port\` (\`--port\`), ${String(OFFSETS[which])} below it`
+      : `\`ports.${which}\``;
   // Everything started is let go, last first, if what comes after it can't start: a port something else holds, say.
   await using starting = new AsyncDisposableStack();
+  /** The sandbox, once it's made. */
+  let made: Terrarium | undefined;
+  const servePlc = async (at: number): Promise<Listening> =>
+    serve(
+      // Whatever host a client used, it's the PLC directory it asked for.
+      async (request) => {
+        const { pathname, search } = new URL(request.url);
+
+        return (
+          made?.fetch(
+            new Request(`${made.plcUrl}${pathname}${search}`, request),
+            { from: "local" }
+          ) ?? early()
+        );
+      },
+      { host, port: at }
+    );
+  const serveJetstream = async (at: number): Promise<Listening> =>
+    serve(
+      async (request) => made?.fetch(request, { from: "local" }) ?? early(),
+      {
+        host,
+        port: at,
+        upgrade(url, socket) {
+          // oxlint-disable-next-line eslint/no-use-before-define -- nothing is upgraded until `made` is set, once this is there.
+          subscribe(url, socket);
+        },
+        refuses: (url) =>
+          made === undefined || refusal(made.jetstream, url) !== undefined
+      }
+    );
+  // The sandbox is made knowing where these two are, so on free ports they listen before it's made: a port found free now could be another process's by the time they came to. On ports somebody named they listen after it, so a second sandbox on a state directory is told that it's in use, not that a port is.
+  const free = {
+    plc: ports.plc === 0 ? starting.use(await servePlc(0)) : undefined,
+    jetstream:
+      ports.jetstream === 0 ? starting.use(await serveJetstream(0)) : undefined
+  };
   const terrarium = starting.use(
     await createTerrarium({
       ...(dir !== undefined && { dir }),
       groupHost,
       host,
-      ports: { plc: plcPort, jetstream: jetstreamPort, pds: ports.pds },
+      ports: {
+        plc: free.plc?.port ?? ports.plc,
+        jetstream: free.jetstream?.port ?? ports.jetstream,
+        pds: ports.pds
+      },
       listen: true
     })
   );
+
   const apps = await createApps(terrarium, {
     file: dir === undefined ? undefined : join(dir, "apps.json")
   });
@@ -182,43 +230,36 @@ export const startServer = async ({
       connection.close();
     });
   };
+
+  made = terrarium;
+
   const proxy = starting.use(
-    await startProxy(terrarium, {
-      host,
-      port: ports.proxy ?? portsBeside(port).proxy,
-      file: dir === undefined ? undefined : join(dir, "proxy.json"),
-      upgrade: subscribe,
-      apps,
-      unowned
-    })
+    await onNamedPort(
+      ports.proxy ?? portsBeside(port).proxy,
+      from("proxy"),
+      async (at) =>
+        startProxy(terrarium, {
+          host,
+          port: at,
+          file: dir === undefined ? undefined : join(dir, "proxy.json"),
+          upgrade: subscribe,
+          apps,
+          unowned
+        })
+    )
   );
   const api = starting.use(
-    await serve(control(terrarium, { host, apps, proxy }), { host, port })
-  );
-  // Whatever host a client used, it's the PLC directory it asked for.
-  const plc = starting.use(
-    await serve(
-      async (request) => {
-        const { pathname, search } = new URL(request.url);
-
-        return terrarium.fetch(
-          new Request(`${terrarium.plcUrl}${pathname}${search}`, request),
-          { from: "local" }
-        );
-      },
-      { host, port: plcPort }
+    await onNamedPort(port, "`port` (`--port`)", async (at) =>
+      serve(control(terrarium, { host, apps, proxy }), { host, port: at })
     )
+  );
+  // One already listening is let go of here too, before the sandbox it answers from: closing it again does nothing.
+  const plc = starting.use(
+    free.plc ?? (await onNamedPort(ports.plc, from("plc"), servePlc))
   );
   const jetstream = starting.use(
-    await serve(
-      async (request) => terrarium.fetch(request, { from: "local" }),
-      {
-        host,
-        port: jetstreamPort,
-        upgrade: subscribe,
-        refuses: (url) => refusal(terrarium.jetstream, url) !== undefined
-      }
-    )
+    free.jetstream ??
+      (await onNamedPort(ports.jetstream, from("jetstream"), serveJetstream))
   );
   // All started: the server owns them now, and closes them, its listeners first and the sandbox last.
   const owned = starting.move();

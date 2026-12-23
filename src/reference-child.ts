@@ -5,6 +5,7 @@
  */
 
 import { registerHooks } from "node:module";
+import { EXIT_PORT_IN_USE } from "./engines/reference-names";
 
 /** The two modules that make a path from a DID, whose colons Windows won't have in a file name. */
 const NAMES_PATHS_BY_DID =
@@ -107,7 +108,19 @@ Object.assign(pds.app, {
     listen(port, process.env["TERRARIUM_REFERENCE_HOST"] ?? "127.0.0.1")
 });
 
-const address = (await pds.start()).address();
+const server = await pds.start().catch((error: unknown) => {
+  // Said by how it ends, which Terrarium can tell from anything the PDS prints.
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "EADDRINUSE"
+  ) {
+    process.exit(EXIT_PORT_IN_USE);
+  }
+
+  throw error;
+});
+const address = server.address();
 
 console.log(
   JSON.stringify({

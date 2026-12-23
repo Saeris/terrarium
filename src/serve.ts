@@ -9,6 +9,8 @@ import { once } from "./lifetime";
 
 export interface Listening extends AsyncDisposable {
   readonly url: string;
+  /** The port it was given, or the one it got for 0. */
+  readonly port: number;
   /** Stop listening, and end every connection and WebSocket on it, as the end of an `await using` scope does. Closing again waits on the first. */
   close(): Promise<void>;
 }
@@ -75,6 +77,7 @@ export const serve = async (
   handler: (request: Request) => Promise<Response>,
   { host, port, upgrade, refuses }: ServeOptions
 ): Promise<Listening> => {
+  let bound = port;
   /** Where it listens: with the port it was given, until it knows the one it got. */
   let origin = `http://${host}:${String(port)}`;
   const sockets = upgrade && new WebSocketServer({ noServer: true });
@@ -139,7 +142,8 @@ export const serve = async (
   const address = server.address();
 
   if (typeof address === "object" && address !== null) {
-    origin = `http://${host}:${String(address.port)}`;
+    bound = address.port;
+    origin = `http://${host}:${String(bound)}`;
   }
 
   const close = once(
@@ -158,5 +162,5 @@ export const serve = async (
       })
   );
 
-  return { url: origin, close, [Symbol.asyncDispose]: close };
+  return { url: origin, port: bound, close, [Symbol.asyncDispose]: close };
 };

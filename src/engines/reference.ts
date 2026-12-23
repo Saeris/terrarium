@@ -11,12 +11,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";
 import { outputLines, type Reporter } from "../events";
+import { PortInUseError } from "../free-port";
 import { once } from "../lifetime";
 import { temporaryDirectory } from "../temporary";
 import { helperEnv } from "./helper-env";
 import { lastPrinted } from "./ready";
 import {
   DEFAULT_REFERENCE_PDS,
+  EXIT_PORT_IN_USE,
   referencePdsNames,
   type ReferencePdsNames
 } from "./reference-names";
@@ -356,7 +358,7 @@ export const startReference = async ({
       if (!ready) {
         clearTimeout(timer);
         reject(
-          new Error(
+          new (code === EXIT_PORT_IN_USE ? PortInUseError : Error)(
             `The reference PDS stopped before it was ready (exit ${String(code)}).${printed.said()}`
           )
         );
