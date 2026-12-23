@@ -5,6 +5,7 @@ import { control, healthOf } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { freePort } from "./free-port";
+import type { Unowned } from "./hosts";
 import { once } from "./lifetime";
 import type { Proxy } from "./proxy";
 import {
@@ -44,6 +45,8 @@ export interface ServerOptions {
   };
   /** A group host, for Atmosphere Groups: how to start it. Or several, each with a `name` of its own. */
   readonly groupHost?: TerrariumOptions["groupHost"];
+  /** What the proxy does with a request for anywhere the sandbox doesn't own: send it there (`"network"`, the default) or refuse it (`"refuse"`), whoever is using it, browsers included. */
+  readonly unowned?: Unowned | undefined;
 }
 
 export interface Server extends AsyncDisposable {
@@ -54,7 +57,7 @@ export interface Server extends AsyncDisposable {
   /** Jetstream on a local port, for clients nothing intercepts. Intercepted clients use Bluesky's own Jetstream addresses. */
   readonly jetstreamUrl: string;
   /** The proxy for browsers, with what Chrome needs to trust its certificates. */
-  readonly proxy: Pick<Proxy, "url" | "spki" | "ca">;
+  readonly proxy: Pick<Proxy, "url" | "spki" | "ca" | "unowned">;
   /** Apps running elsewhere on the LAN, put inside the sandbox. */
   readonly apps: Apps;
   readonly terrarium: Terrarium;
@@ -125,7 +128,8 @@ export const startServer = async ({
   host = DEFAULT_HOST,
   port = DEFAULT_CONTROL_PORT,
   ports = portsBeside(port),
-  groupHost
+  groupHost,
+  unowned = "network"
 }: ServerOptions = {}): Promise<Server> => {
   // Loaded here, not where the package is imported: the proxy's certificates (node-forge) and the listeners' sockets (ws) are a server's alone.
   const [{ startProxy }, { serve }] = await Promise.all([
@@ -184,7 +188,8 @@ export const startServer = async ({
       port: ports.proxy ?? portsBeside(port).proxy,
       file: dir === undefined ? undefined : join(dir, "proxy.json"),
       upgrade: subscribe,
-      apps
+      apps,
+      unowned
     })
   );
   const api = starting.use(

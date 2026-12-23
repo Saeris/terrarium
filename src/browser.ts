@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as v from "valibot";
+import type { Unowned } from "./hosts";
 
 /**
  * A browser on the sandbox, for a person rather than a test: Chrome (or another Chromium) started in a profile of its own, using the sandbox's proxy and trusting the certificates it makes, so `https://<name>.terrarium.test` sign-in pages and `.internal` apps load as they would on the network. Nothing is installed on the machine, and the person's everyday profile is untouched. The sandbox can be on another machine on the LAN.
@@ -69,7 +70,10 @@ export interface Launched {
 
 const proxySchema = v.object({
   port: v.number(),
-  spki: v.array(v.string())
+  spki: v.array(v.string()),
+  ca: v.string(),
+  /** Left out by a sandbox from before it could be told to refuse, whose proxy doesn't. */
+  unowned: v.optional(v.picklist(["network", "refuse"]), "network")
 });
 
 /** What puts a Chromium on the sandbox: its proxy, and trust in the certificates the proxy makes (by their keys' hashes, which Chrome honours only in a profile of its own). */
@@ -89,10 +93,15 @@ const ANONYMOUS = [
   "--disable-sync"
 ] as const;
 
-/** The sandbox's proxy for browsers, at the host its control API was reached by, and the hashes of the keys its certificates are made with. */
+/** The sandbox's proxy for browsers, at the host its control API was reached by, with the hashes of the keys its certificates are made with, its authority's certificate, and what it does with what the sandbox doesn't own. */
 export const proxyOf = async (
   control: string
-): Promise<{ proxy: string; spki: string[] }> => {
+): Promise<{
+  proxy: string;
+  spki: string[];
+  ca: string;
+  unowned: Unowned;
+}> => {
   const response = await fetch(`${control}/proxy`).catch((error: unknown) => {
     throw new Error(
       `No sandbox at ${control} (${String(error)}). Start one with \`terrarium start\`, or pass --url.`,
@@ -106,9 +115,12 @@ export const proxyOf = async (
     );
   }
 
-  const { port, spki } = v.parse(proxySchema, await response.json());
+  const { port, ...rest } = v.parse(proxySchema, await response.json());
 
-  return { proxy: `http://${new URL(control).hostname}:${String(port)}`, spki };
+  return {
+    proxy: `http://${new URL(control).hostname}:${String(port)}`,
+    ...rest
+  };
 };
 
 export const openBrowser = async ({

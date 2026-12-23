@@ -35,7 +35,7 @@ import { together } from "./together";
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
  * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
- * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
+ * - `GET /proxy`: the proxy for browsers' port, what Chrome needs to trust its certificates, and what it does with a request for anywhere the sandbox doesn't own: `unowned`, `"network"` or `"refuse"`.
  * - `GET /events?since&until&kind&component&failed&expected&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
  * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, how many were refused as the protocol expects, and the latest failures.
  * - `GET /events/:seq`: one event in full, with its headers and the start of a refusal's body.
@@ -50,7 +50,7 @@ export interface ControlOptions {
   /** Where it was told to listen, which it answers at when that's a name: any other name but `localhost` is refused. */
   readonly host?: string;
   readonly apps?: Apps;
-  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca">;
+  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca" | "unowned">;
   /** Who the requests forwarded to `/_proxy` come from, in the event log: `preload` when left out, as any preloaded process's do. */
   readonly from?: string;
 }
@@ -61,7 +61,7 @@ const healthSchema = v.object({
   jetstream: v.string(),
   accounts: v.number(),
   /** Left out by one that isn't listening. */
-  local: v.optional(v.object({ jetstream: v.string() }))
+  local: v.optional(v.object({ plc: v.string(), jetstream: v.string() }))
 });
 
 /** How long a sandbox has to say it's there: longer than one was seen to be too busy to answer, and no longer, since what never answers isn't one. */
@@ -611,7 +611,8 @@ export const control =
         return json({
           port: Number(new URL(browsers.url).port),
           spki: browsers.spki,
-          ca: browsers.ca
+          ca: browsers.ca,
+          unowned: browsers.unowned
         });
       }
 
