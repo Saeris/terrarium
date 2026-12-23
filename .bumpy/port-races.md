@@ -6,4 +6,4 @@ Sandboxes started at once in several processes, as Vitest's workers start them, 
 
 A port you name (`port`, `ports`, `groupHost.port`, `consolePort`, `proxyPort`), or one kept in a state directory, is never moved. If something else has it, the error now says which port it is, which option or file it comes from, and that another sandbox may be running.
 
-A console's port that another program took first is no longer taken for the console because that program answers. A console that never prints the port it listens on, as SvelteKit's Node server does, now takes five seconds longer to start. An account on a reference PDS has the right `local` address after a restart with `ports.pds` at 0.
+A console's port that another program took first is no longer taken for the console because that program answers. A console now counts as started once it has printed the port it listens on, as SvelteKit's Node server does, and answers there. One that never prints its port takes five seconds longer to start. An account on a reference PDS has the right `local` address after a restart with `ports.pds` at 0.
