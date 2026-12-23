@@ -7,7 +7,7 @@ How to run a suite against a Terrarium sandbox in a CI job, what it costs there,
 - **Node 24 or newer**, and an install of your dependencies. That's all: no Docker, no service containers, no hosts entries, no certificate to trust, no secret and no network beyond the install.
 - **A runner.** Terrarium's own suite passes on `ubuntu-latest`, `ubuntu-24.04-arm`, `windows-latest` and `macos-latest`. On Linux, Cirrus's `workerd` needs glibc 2.27 or newer, and the reference PDS's `better-sqlite3` needs 2.29, so any current image does.
 - **A browser, if you test with Playwright.** Playwright brings none: install the one it drives, with `npx --no-install playwright install --only-shell chromium`.
-- **Install scripts, if you turn them off.** Terrarium has none of its own. Of what it installs, `workerd` runs one, to check its binary. `@atproto/pds`, which only the reference PDS needs, adds two: `better-sqlite3`, which fetches or builds a native module, and `protobufjs`.
+- **Install scripts, if you turn them off.** Terrarium has none of its own. Of what it installs, `workerd` runs one, to set up its binary. `@atproto/pds`, which only the reference PDS needs, adds two: `better-sqlite3`, which fetches or builds a native module, and `protobufjs`.
 
 ## Running the suite
 
@@ -28,7 +28,7 @@ Each part of that line is there for a reason:
 
 Terrarium tests itself this way on Linux, Windows and macOS, with a small project that installs it as yours would: [`fixtures/consumer`](../fixtures/consumer), run by [`consumer.yml`](../.github/workflows/consumer.yml). Every line of that workflow says what it's for. Its `test` job, without the two steps that fetch and install the tarball, is a workflow for a project of yours.
 
-It starts a sandbox with the accounts your Vite config names, runs the command with every Node process in it pointed at the sandbox, and exits as the command did. Your code under test doesn't change: it resolves handles, asks `plc.directory`, signs in at each account's PDS and follows Jetstream at the addresses it uses in production, and the sandbox answers.
+`terrarium run` starts a sandbox with the accounts your Vite config names, runs the command with every Node process in it pointed at the sandbox, and exits as the command did. Your code under test doesn't change: it resolves handles, asks `plc.directory`, signs in at each account's PDS and follows Jetstream at the addresses it uses in production, and the sandbox answers.
 
 A suite that makes its own sandbox in `beforeAll` (`createTerrarium`, with [Mock Service Worker](../README.md#in-tests-with-mock-service-worker)) needs no wrapper, and one that tests a Vite app can use the [Vitest global setup](../README.md#testing-against-the-dev-server-with-vitest). The rest of this guide applies to all three.
 
