@@ -314,7 +314,7 @@ describe("a port something else takes first", () => {
       const held = await hold(ports.jetstream);
 
       await expect(failure(startServer({ port }))).resolves.toContain(
-        taken(held, "`port` (`--port`), 4 below it")
+        taken(held, "`port` (`--port`) plus 4")
       );
     });
 

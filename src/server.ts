@@ -145,7 +145,7 @@ export const startServer = async ({
   /** Where one of the ports comes from, for an error to say. */
   const from = (which: keyof typeof OFFSETS): string =>
     given?.[which] === undefined
-      ? `\`port\` (\`--port\`), ${String(OFFSETS[which])} below it`
+      ? `\`port\` (\`--port\`) plus ${String(OFFSETS[which])}`
       : `\`ports.${which}\``;
   // Everything started is let go, last first, if what comes after it can't start: a port something else holds, say.
   await using starting = new AsyncDisposableStack();
