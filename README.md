@@ -98,10 +98,10 @@ A test that fakes the clock, with `vi.useFakeTimers()`, can go on using the sand
 
 ### In CI
 
-Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck.
+Nothing needs a secret or the network beyond installing dependencies: the sandbox answers at the network's own hostnames itself. With every interceptor [refusing what the sandbox doesn't own](#keeping-everything-off-the-network), a test that reaches the real network fails rather than passing by luck. [Terrarium in CI](./docs/ci.md) is the whole guide, with a workflow to copy: what a sandbox costs on GitHub's runners, how to bound a run, and what to do about pull requests from strangers.
 
 - **Linux**: a current image, such as `ubuntu-latest` (24.04). Cirrus's `workerd` needs glibc 2.27 or newer. The reference PDS's `better-sqlite3` loads a prebuilt binary that needs 2.29 at 12.x, the version `@atproto/pds` asks for, and 2.34 at 13.x, so Ubuntu 20.04 (2.31) can't run 13.x.
-- **A browser**, for Playwright: `playwright-core` brings none, so install the Chromium it drives with its system libraries, as Terrarium's own CI does: `yarn playwright-core install --with-deps --only-shell chromium`.
+- **A browser**, for Playwright: `playwright-core` brings none, so install the Chromium it drives: `npx --no-install playwright-core install --only-shell chromium`. GitHub's hosted images have its system libraries; elsewhere, such as in a container, add `--with-deps`.
 - **A group host built from source**, such as the reference host and its console: build it outside the checkout, so the project's test globs and linter don't pick up its files, and cache the build by the host's tag.
 
 [`terrarium run`](#in-another-node-process) and the [Vitest global setup](#testing-against-the-dev-server-with-vitest) behave there as a job needs them to, when `CI` is set, as GitHub sets it:
@@ -109,18 +109,23 @@ Nothing needs a secret or the network beyond installing dependencies: the sandbo
 - **They start a sandbox of their own**, on free ports, and never use one that happens to be running at the usual address. On a machine jobs share, that may be another job's, or something a pull request put there, and it would be given your accounts and trusted with every answer. To use one you started, say so with `TERRARIUM_URL` (or `--url`): the job then fails if no sandbox answers there. A `--port` you give `terrarium run` still holds; the config's ports don't, so read where the sandbox is from `TERRARIUM_URL` in the command (and its local ports from [the variables beside it](#in-a-program-that-isnt-node)), or `inject("terrarium")` in the tests.
 - **They can run at once**, each with its own sandbox. Two in one directory need a state directory each (`--dir`), since a sandbox shares its own with nobody.
 
-Set or not, when its `--timeout` runs out or a signal asks it to stop, as when a job is cancelled, `terrarium run` ends the command with [everything the command started](#in-another-node-process), closes its sandbox, and exits, inside the ten seconds GitHub gives a cancelled job. Nothing else bounds a command that never ends. Give the job a limit of its own too, for whatever comes before:
+Set or not, when its `--timeout` runs out `terrarium run` ends the command with [everything the command started](#in-another-node-process), closes its sandbox, and exits with 124. Nothing else bounds a command that never ends. It does the same when a signal asks it to stop, but a job that's cancelled, or a step at its own time limit, signals only the step's own process. So make that `terrarium run`, with `exec`: behind `npm`, `npx` or the step's shell it's never told on Linux and macOS, and the sandbox and the tests are left running until the job is over. Give the step and the job limits of their own too, for whatever comes before:
 
 ```yaml
 timeout-minutes: 20
 steps:
-  - run: yarn terrarium run "vp test" --unowned refuse --timeout 600000 # ten minutes, in milliseconds
+  - run: exec node_modules/.bin/terrarium run "npm test" --unowned refuse --timeout 600000 # ten minutes, in milliseconds
+    shell: bash # for exec on Windows too, whose own shell makes every failure's exit code 1
+    timeout-minutes: 12
 ```
+
+The command runs in a shell that hasn't `node_modules/.bin` on its `PATH`, so name a script, as here, or `npx --no-install vitest run`.
 
 A suite that isn't Node's, such as Go's, Python's or a script with `curl`, reaches the sandbox at the same addresses [with `--proxy`](#in-a-program-that-isnt-node):
 
 ```yaml
-- run: npx @saeris/terrarium run "go test ./..." --proxy --unowned refuse --timeout 600000
+- run: exec node_modules/.bin/terrarium run "go test ./..." --proxy --unowned refuse --timeout 600000
+  shell: bash
 ```
 
 When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password:
@@ -130,6 +135,8 @@ When a run goes red, a failing test's output carries what went wrong in the sand
   if: failure()
   with: { name: terrarium-events, path: .terrarium/events.jsonl }
 ```
+
+Named by itself like this, the file needs no `include-hidden-files`. A cancelled job isn't a failed one, so this step doesn't run after a cancel.
 
 ### In a browser, with Playwright
 

@@ -61,7 +61,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS runs on main alone: its runners took ten minutes to arrive when this was written, which every pull request would wait for.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     # No `env:` with a secret in it: every step, dependency and child process would get it.
     defaults:
       run:
@@ -96,7 +97,7 @@ jobs:
       - run: npx --no-install playwright install --only-shell chromium
         timeout-minutes: 5
 
-      # `terrarium run` starts the sandbox, refuses what the tests' own Node processes ask of the network (--unowned refuse; the browser can still reach it), and ends them after five minutes with everything they started (--timeout), exiting with 124. The step's own limit is for when it can't.
+      # `terrarium run` starts the sandbox, refuses what the tests ask of the network, from Node or from a browser on the sandbox's proxy (--unowned refuse), and ends them after five minutes with everything they started (--timeout), exiting with 124. The step's own limit is for when it can't.
       # On Linux and macOS a step that's cancelled, or reaches its limit, signals only the step's own process. `exec` makes that Terrarium, which then ends everything: behind bash, npm or npx it isn't told, and the sandbox, the tests and the browser are left running until the job is over.
       # In bash on Windows too, where the default shell makes any failure's exit code 1.
       - run: exec node_modules/.bin/terrarium run "npm test" --unowned refuse --timeout 300000
