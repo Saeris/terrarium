@@ -15,6 +15,7 @@ export interface Listening extends AsyncDisposable {
 
 export interface ServeOptions {
   readonly host: string;
+  /** The port to listen on, or 0 for any free one, which `url` then has. */
   readonly port: number;
   /** Accept WebSocket upgrades, and hand each socket over with the URL it was opened with. */
   readonly upgrade?: (url: URL, socket: WebSocket) => void;
@@ -40,41 +41,63 @@ export const answering = (
   return outgoing;
 };
 
+/** Node's request as a `fetch` handler takes one, its body read. Rejects for one that can't be: a method no `Request` has (`TRACE`), a target that isn't a path, a body its client went before finishing. */
+const requestFrom = async (
+  incoming: IncomingMessage,
+  origin: string
+): Promise<Request> => {
+  const headers = new Headers();
+
+  for (const [name, value] of Object.entries(incoming.headers)) {
+    for (const each of [value ?? []].flat()) {
+      headers.append(name, each);
+    }
+  }
+
+  const hasBody = incoming.method !== "GET" && incoming.method !== "HEAD";
+
+  return new Request(`${origin}${incoming.url ?? "/"}`, {
+    method: incoming.method ?? "GET",
+    headers,
+    ...(hasBody && { body: await buffer(incoming) })
+  });
+};
+
+/** What a failure is answered with: why, under `status`. */
+const failed =
+  (status: number) =>
+  (error: unknown): Response =>
+    new Response(error instanceof Error ? error.message : String(error), {
+      status
+    });
+
 export const serve = async (
   handler: (request: Request) => Promise<Response>,
   { host, port, upgrade, refuses }: ServeOptions
 ): Promise<Listening> => {
-  const origin = `http://${host}:${String(port)}`;
+  /** Where it listens: with the port it was given, until it knows the one it got. */
+  let origin = `http://${host}:${String(port)}`;
   const sockets = upgrade && new WebSocketServer({ noServer: true });
   const answer = (
     incoming: IncomingMessage,
     outgoing: ServerResponse
   ): void => {
+    // Nothing hears this fail, and a failure nothing hears ends the process, and the sandbox with it: whatever goes wrong with one request ends here.
     void (async (): Promise<void> => {
-      const headers = new Headers();
+      try {
+        const request = await requestFrom(incoming, origin).catch(failed(400));
+        const response =
+          request instanceof Response
+            ? request
+            : await handler(request).catch(failed(500));
+        const body = Buffer.from(await response.arrayBuffer());
 
-      for (const [name, value] of Object.entries(incoming.headers)) {
-        for (const each of [value ?? []].flat()) {
-          headers.append(name, each);
-        }
+        outgoing.writeHead(response.status, [...response.headers].flat());
+        outgoing.end(body);
+      } catch {
+        // An answer that broke off, such as one from an app that hung up halfway: its client is hung up on in turn, rather than told it has it all.
+        outgoing.destroy();
       }
-
-      const hasBody = incoming.method !== "GET" && incoming.method !== "HEAD";
-      const response = await handler(
-        new Request(`${origin}${incoming.url ?? "/"}`, {
-          method: incoming.method ?? "GET",
-          headers,
-          ...(hasBody && { body: await buffer(incoming) })
-        })
-      ).catch(
-        (error: unknown) =>
-          new Response(error instanceof Error ? error.message : String(error), {
-            status: 500
-          })
-      );
-
-      outgoing.writeHead(response.status, [...response.headers].flat());
-      outgoing.end(Buffer.from(await response.arrayBuffer()));
     })();
   };
   const server = createServer(answer);
@@ -84,7 +107,15 @@ export const serve = async (
 
   if (sockets) {
     server.on("upgrade", (incoming, stream, head) => {
-      const url = new URL(incoming.url ?? "/", origin);
+      const target = incoming.url ?? "/";
+
+      if (!URL.canParse(target, origin)) {
+        answering(incoming, stream).writeHead(400).end();
+
+        return;
+      }
+
+      const url = new URL(target, origin);
 
       if (refuses?.(url)) {
         answer(incoming, answering(incoming, stream));
@@ -93,6 +124,8 @@ export const serve = async (
       }
 
       sockets.handleUpgrade(incoming, stream, head, (socket) => {
+        // A frame that isn't one, say, which the socket closes itself for.
+        socket.on("error", () => undefined);
         upgrade(url, socket);
       });
     });
@@ -102,6 +135,12 @@ export const serve = async (
     server.once("error", reject);
     server.listen(port, host, resolve);
   });
+
+  const address = server.address();
+
+  if (typeof address === "object" && address !== null) {
+    origin = `http://${host}:${String(address.port)}`;
+  }
 
   const close = once(
     async () =>

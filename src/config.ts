@@ -59,7 +59,7 @@ export interface TerrariumConfig extends ServerOptions {
   readonly referencePdses?: readonly string[];
   /** Groups by name, made on the sandbox's group host (`groupHost`) if they aren't there yet, once the accounts are. One that's already there is left as it is. */
   readonly groups?: Readonly<Record<string, GroupConfig>>;
-  /** What the dev server's requests to addresses the sandbox doesn't own do: `"network"` (the default) or `"refuse"`. */
+  /** What the dev server's requests to addresses the sandbox doesn't own do: `"network"` (the default) or `"refuse"`. Only its own: the sandbox's proxy, which browsers use, still sends them on, unless `terrarium run` started the sandbox, whose proxy then does as its command does. */
   readonly unowned?: Unowned;
   /**
    * Where the dev server goes inside the sandbox, such as `myapp.internal`, as `terrarium apps add` puts an app in: once it's listening, every PDS reaches it there, as an OAuth client's metadata has to be reached, and so does every browser on the sandbox's proxy. A browser outside the sandbox still opens it at the dev server's own address, where the redirects of signing in are translated. At the address it listens on, so a sandbox on another machine reaches it only through `terrarium apps add` with this machine's LAN address. Taken out again when the dev server closes.
@@ -99,6 +99,8 @@ export type TerrariumPlugin = Plugin<{
   readonly options: TerrariumConfig;
   /** Once a dev server that's listening has gone inside the sandbox at `app`, or has failed to, which it says in its log. */
   readonly entered: () => Promise<void>;
+  /** Where the control API of the dev server's sandbox is, once there is one: started on a free port, or found running, it isn't always where the options say. */
+  readonly control: () => Promise<string | undefined>;
   readonly share: Sharing;
 }>;
 

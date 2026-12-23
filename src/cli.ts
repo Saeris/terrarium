@@ -24,7 +24,12 @@ import manifest from "../package.json" with { type: "json" };
 import { openBrowser } from "./browser";
 import { loadConfig, provision, type TerrariumConfig } from "./config";
 import { run } from "./run";
-import { DEFAULT_CONTROL_PORT, startServer } from "./server";
+import {
+  DEFAULT_CONTROL_PORT,
+  onFreePorts,
+  startServer,
+  type ServerOptions
+} from "./server";
 import { DEFAULT_HOST } from "./terrarium";
 
 /**
@@ -58,7 +63,7 @@ const host = option(
 const port = option(
   name("port"),
   description(
-    `The control API's port (default ${String(DEFAULT_CONTROL_PORT)})`
+    `The control API's port (default ${String(DEFAULT_CONTROL_PORT)}), which the rest of the sandbox's follow unless the config names them, or 0 for a free one for each`
   ),
   schema(v.optional(v.number()))
 );
@@ -102,6 +107,13 @@ const app = command(
   command(
     name("start"),
     description("Start a sandbox and keep it running"),
+    option(
+      name("unowned"),
+      description(
+        'What the sandbox\'s proxy does with a request for anywhere else, a browser\'s included: "network" (the default) or "refuse"'
+      ),
+      schema(v.optional(v.picklist(["network", "refuse"])))
+    ),
     config,
     dir,
     host,
@@ -110,20 +122,36 @@ const app = command(
   command(
     name("run"),
     description(
-      'Run a command inside the sandbox, such as "yarn dev": its Node processes reach the sandbox at the network\'s addresses. Uses the sandbox at --url, or starts one for the command and stops it after'
+      'Run a command inside the sandbox, such as "yarn dev": its Node processes reach the sandbox at the network\'s addresses. Uses the sandbox at --url, or starts one for the command and stops it after. In CI (when CI is set), it uses only one that --url or TERRARIUM_URL names, and starts its own on free ports otherwise'
     ),
     argument(name("command"), schema(v.string())),
     option(
       name("unowned"),
       description(
-        'What the command\'s requests to anywhere else do: "network" (the default) or "refuse"'
+        'What the command\'s requests to anywhere else do, and those through the proxy of a sandbox started for it: "network" (the default) or "refuse"'
       ),
       schema(v.optional(v.picklist(["network", "refuse"])))
+    ),
+    toggle(
+      name("proxy"),
+      description(
+        "Send what the command's programs that aren't Node ask for through the sandbox's proxy, trusting its certificates: for a Go or Python suite, or curl. It sets the variables such programs read (HTTPS_PROXY, SSL_CERT_FILE and the like), so one that reads none isn't reached"
+      )
+    ),
+    option(
+      name("timeout"),
+      description(
+        "End the command, with everything it started, once the run has taken this many milliseconds, and exit with 124 (default no limit)"
+      ),
+      // As long as a timer can be.
+      schema(
+        v.optional(v.pipe(v.number(), v.minValue(1), v.maxValue(2_147_483_647)))
+      )
     ),
     option(
       name("url"),
       description(
-        "Where a running sandbox's control API would be (default the --host and --port it would start on)"
+        "Where a running sandbox's control API would be (default the --host and --port it would start on, or none in CI)"
       ),
       schema(v.optional(v.string())),
       env("TERRARIUM_URL")
@@ -477,18 +505,21 @@ const configure = async (
   const found = await loadConfig(flags.config);
 
   return {
-    ...found,
+    ...(flags.port === 0 ? onFreePorts({ ...found }) : found),
     dir: flags.dir ?? found?.dir ?? ".terrarium",
     host: flags.host ?? found?.host ?? DEFAULT_HOST,
     port: flags.port ?? found?.port ?? DEFAULT_CONTROL_PORT
   };
 };
 
-const start = async (flags: Flags): Promise<void> => {
+const start = async (
+  flags: Flags & Pick<ServerOptions, "unowned">
+): Promise<void> => {
   const {
     accounts: wanted,
     groups,
     referencePdses,
+    // The dev server's: the proxy is told by the flag alone.
     unowned: _,
     ...options
   } = await configure(flags);
@@ -502,7 +533,7 @@ const start = async (flags: Flags): Promise<void> => {
 
   progress?.start(`Starting the sandbox in ${options.dir}`);
 
-  const server = await startServer(options);
+  const server = await startServer({ ...options, unowned: flags.unowned });
 
   try {
     await provision(server.url, wanted, groups, referencePdses);
@@ -530,7 +561,9 @@ const start = async (flags: Flags): Promise<void> => {
       const addresses = Object.values(networkInterfaces())
         .flat()
         .filter((each) => each?.family === "IPv4" && !each.internal)
-        .map((each) => `http://${each?.address ?? ""}:${String(options.port)}`);
+        .map(
+          (each) => `http://${each?.address ?? ""}:${new URL(server.url).port}`
+        );
 
       log.info(
         `From other machines, use one of these as --url (or TERRARIUM_URL):\n${addresses.join("\n")}`
@@ -584,15 +617,27 @@ if (!result.ok) {
       break;
     }
     case "/run": {
-      const { command: line, url: running, unowned } = result.model;
+      const {
+        command: line,
+        url: running,
+        unowned,
+        proxy,
+        timeout
+      } = result.model;
       const settings = await configure(result.model);
 
-      process.exitCode = await run({
-        ...settings,
-        command: line,
-        url: running ?? `http://${settings.host}:${String(settings.port)}`,
-        ...(unowned !== undefined && { unowned })
-      });
+      // Whatever the config loaded may hold the process open, for as long as a CI job may take.
+      process.exit(
+        await run({
+          ...settings,
+          command: line,
+          url: running,
+          givenPort: result.model.port,
+          timeout,
+          proxy,
+          ...(unowned !== undefined && { unowned })
+        })
+      );
       break;
     }
     case "/accounts": {
