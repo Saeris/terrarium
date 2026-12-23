@@ -1,6 +1,10 @@
+import { rmSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { proxyOf } from "./browser";
 import { provision, type TerrariumConfig } from "./config";
+import { healthOf } from "./control";
 import { signalled, startTree } from "./process-tree";
+import { proxyEnv } from "./proxy-env";
 import {
   controlAt,
   enter,
@@ -25,6 +29,8 @@ export interface RunOptions extends TerrariumConfig {
   readonly givenPort?: number | undefined;
   /** How long it may take, the sandbox's start included, in milliseconds. Without one, as long as the command does. */
   readonly timeout?: number | undefined;
+  /** Send what the command's programs ask for through the sandbox's proxy, trusting its certificates, if they heed the environment: for those that aren't Node, which nothing preloads. */
+  readonly proxy?: boolean | undefined;
   /** The preload, built beside this module. */
   readonly register?: URL;
 }
@@ -106,6 +112,47 @@ const heed = (hear: (signal: NodeJS.Signals) => void): Disposable => {
   };
 };
 
+/** Where everything in a sandbox a command may need the address of is. */
+interface Addresses {
+  readonly plc: string;
+  readonly jetstream: string;
+  readonly proxy: string;
+  /** The certificate of the proxy's authority. */
+  readonly ca: string;
+}
+
+/** The addresses of the sandbox at `url`. Rejects when its proxy, which is to `refuse` what the sandbox doesn't own, doesn't. */
+const addressesOf = async (
+  url: string,
+  refuse: boolean
+): Promise<Addresses> => {
+  const [{ local }, { proxy, ca, unowned }] = await Promise.all([
+    healthOf(url),
+    proxyOf(url)
+  ]);
+
+  if (local === undefined) {
+    throw new Error(`The sandbox at ${url} has no local ports.`);
+  }
+
+  if (refuse && unowned !== "refuse") {
+    throw new Error(
+      `The sandbox at ${url}, which this run didn't start, has a proxy that sends what the sandbox doesn't own to the network, so --unowned refuse can't hold for what --proxy sends through it. Start that sandbox with \`terrarium start --unowned refuse\`, or have this run start its own: leave out --url and TERRARIUM_URL, and give it --port 0.`
+    );
+  }
+
+  return { ...local, proxy, ca };
+};
+
+/** Remove the files the command was given. As with the sandbox, the run ends as its command did if they can't be. */
+const removeFiles = (dir: string): void => {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  } catch (error) {
+    console.error(`terrarium: ${dir} couldn't be removed:`, error);
+  }
+};
+
 /** Close the sandbox, if this run started it. However that goes, the run ends as its command did: it's said, not thrown, and not waited for past `ms`. */
 const close = async (entered: Entered, ms: number): Promise<void> => {
   if (entered.kind === "adopted") {
@@ -139,6 +186,7 @@ export const run = async ({
   givenPort,
   timeout,
   unowned,
+  proxy = false,
   accounts,
   groups,
   referencePdses,
@@ -203,7 +251,7 @@ export const run = async ({
     });
   }
 
-  const start = async (): Promise<Entered> => {
+  const start = async (): Promise<Entered & { at: Addresses }> => {
     const ci = inCi();
 
     // Told to use one, it would otherwise run against another nobody asked for.
@@ -217,18 +265,22 @@ export const run = async ({
       ci && url === undefined
         ? await enter(undefined, {
             ...onFreePorts(options),
+            unowned,
             ...(givenPort !== undefined && { port: givenPort })
           })
-        : await enter(url ?? controlAt(options), options);
+        : await enter(url ?? controlAt(options), { ...options, unowned });
 
     try {
+      // Before the accounts are made: a sandbox that won't do is left as it was.
+      const at = await addressesOf(entered.url, proxy && unowned === "refuse");
+
       await provision(entered.url, accounts, groups, referencePdses);
+
+      return { ...entered, at };
     } catch (error) {
       await close(entered, CLOSE_MS);
       throw error;
     }
-
-    return entered;
   };
   const starting = start();
   const ready = await Promise.race([
@@ -257,9 +309,23 @@ export const run = async ({
   let bound = CLOSE_MS;
 
   try {
+    const proxied = proxy
+      ? proxyEnv({ control: ready.url, unowned, ...ready.at })
+      : undefined;
+
+    if (proxied) {
+      held.defer(() => {
+        removeFiles(proxied.dir);
+      });
+    }
+
     const tree = startTree(command, {
       ...process.env,
+      ...proxied?.env,
       TERRARIUM_URL: ready.url,
+      TERRARIUM_PLC_URL: ready.at.plc,
+      TERRARIUM_JETSTREAM_URL: ready.at.jetstream,
+      TERRARIUM_PROXY_URL: ready.at.proxy,
       NODE_OPTIONS: [process.env["NODE_OPTIONS"], `--import ${register.href}`]
         .filter(Boolean)
         .join(" "),

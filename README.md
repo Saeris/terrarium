@@ -104,7 +104,7 @@ Nothing needs a secret or the network beyond installing dependencies: the sandbo
 
 [`terrarium run`](#in-another-node-process) and the [Vitest global setup](#testing-against-the-dev-server-with-vitest) behave there as a job needs them to, when `CI` is set, as GitHub sets it:
 
-- **They start a sandbox of their own**, on free ports, and never use one that happens to be running at the usual address. On a machine jobs share, that may be another job's, or something a pull request put there, and it would be given your accounts and trusted with every answer. To use one you started, say so with `TERRARIUM_URL` (or `--url`): the job then fails if no sandbox answers there. A `--port` you give `terrarium run` still holds; the config's ports don't, so read where the sandbox is from `TERRARIUM_URL` in the command, or `inject("terrarium")` in the tests.
+- **They start a sandbox of their own**, on free ports, and never use one that happens to be running at the usual address. On a machine jobs share, that may be another job's, or something a pull request put there, and it would be given your accounts and trusted with every answer. To use one you started, say so with `TERRARIUM_URL` (or `--url`): the job then fails if no sandbox answers there. A `--port` you give `terrarium run` still holds; the config's ports don't, so read where the sandbox is from `TERRARIUM_URL` in the command (and its local ports from [the variables beside it](#in-a-program-that-isnt-node)), or `inject("terrarium")` in the tests.
 - **They can run at once**, each with its own sandbox. Two in one directory need a state directory each (`--dir`), since a sandbox shares its own with nobody.
 
 Set or not, when its `--timeout` runs out or a signal asks it to stop, as when a job is cancelled, `terrarium run` ends the command with [everything the command started](#in-another-node-process), closes its sandbox, and exits, inside the ten seconds GitHub gives a cancelled job. Nothing else bounds a command that never ends. Give the job a limit of its own too, for whatever comes before:
@@ -113,6 +113,12 @@ Set or not, when its `--timeout` runs out or a signal asks it to stop, as when a
 timeout-minutes: 20
 steps:
   - run: yarn terrarium run "vp test" --unowned refuse --timeout 600000 # ten minutes, in milliseconds
+```
+
+A suite that isn't Node's, such as Go's, Python's or a script with `curl`, reaches the sandbox at the same addresses [with `--proxy`](#in-a-program-that-isnt-node):
+
+```yaml
+- run: npx @saeris/terrarium run "go test ./..." --proxy --unowned refuse --timeout 600000
 ```
 
 When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password:
@@ -296,7 +302,34 @@ It uses the sandbox already running at `--url` (`TERRARIUM_URL`, or the `--host`
 
 The command runs in a shell, so quote it as one argument; its output is its own, and it exits as the command did, or with 128 and the signal's number if a signal ended it. `--timeout` is in milliseconds from when the run starts, its sandbox included, and a run that reaches it exits with 124. Then, or on a Ctrl+C or a signal (130 for SIGINT, 143 for SIGTERM), the command is told to stop, with everything it started, and killed if it hasn't within four seconds. On Linux and macOS it runs in a session of its own for that, so a program in it that opens the terminal itself (`/dev/tty`) can't. On Windows a process can only be told by the console, so a timeout kills at once, and what the command started is found through its parent, so one whose parent has already gone is missed.
 
-To stop a run that has gone on too long, use `--timeout` rather than killing it from outside. Killed outright (SIGKILL, or on Windows any signal another process sends, `taskkill /F` included), it can end nothing: the command is left running, and on Linux and macOS so is each Cirrus account's `workerd`. On Linux and macOS send SIGTERM or SIGINT to the `terrarium` process and it stops everything. On Windows `node_modules/.bin/terrarium` is a script, so the pid of what you started is `cmd.exe`'s and ending that alone stops nothing: end its whole tree, with `taskkill /T /F /PID <pid>`. Only Node processes are preloaded: a Worker under `wrangler dev` runs in `workerd`, which needs [Miniflare's outbound](#on-cloudflare-workers-with-miniflare).
+To stop a run that has gone on too long, use `--timeout` rather than killing it from outside. Killed outright (SIGKILL, or on Windows any signal another process sends, `taskkill /F` included), it can end nothing: the command is left running, and on Linux and macOS so is each Cirrus account's `workerd`. On Linux and macOS send SIGTERM or SIGINT to the `terrarium` process and it stops everything. On Windows `node_modules/.bin/terrarium` is a script, so the pid of what you started is `cmd.exe`'s and ending that alone stops nothing: end its whole tree, with `taskkill /T /F /PID <pid>`. Only Node processes are preloaded: a Worker under `wrangler dev` runs in `workerd`, which needs [Miniflare's outbound](#on-cloudflare-workers-with-miniflare), and [anything else](#in-a-program-that-isnt-node) needs `--proxy`.
+
+### In a program that isn't Node
+
+`terrarium run` tells whatever it runs where the sandbox is, so a program in any language can use the sandbox's [local ports](#from-the-command-line) wherever they are:
+
+| Variable                  | Is                                                               |
+| ------------------------- | ---------------------------------------------------------------- |
+| `TERRARIUM_URL`           | The [control API](#the-control-api)                              |
+| `TERRARIUM_PLC_URL`       | The PLC directory                                                |
+| `TERRARIUM_JETSTREAM_URL` | Jetstream's `/subscribe`, a `ws:` address                        |
+| `TERRARIUM_PROXY_URL`     | The proxy browsers use, which answers at the network's addresses |
+
+With `--proxy`, the program needs none of them: it asks for `https://plc.directory` or `https://alice.terrarium.test`, as it would on the network, and the sandbox answers.
+
+```bash
+terrarium run "go test ./..." --proxy
+terrarium run "pytest" --proxy --unowned refuse     # and keep it off the network
+```
+
+It sets the variables such programs take their proxy from (`HTTPS_PROXY` and its like, in both cases, with `NO_PROXY` for this machine and the sandbox's own host), and those they take the certificates they trust from: `SSL_CERT_FILE` (OpenSSL, Python's `ssl`, Go, `curl`), `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `DENO_CERT`. Most of those replace what a program trusts, so they name a file, removed when the run ends, of every certificate Node and the system trust, any your own such variables named, and the sandbox's. A host the sandbox doesn't own keeps its own certificate, and is reached as before. `TERRARIUM_CA_FILE` is the sandbox's certificate alone, for a program that's given one to add.
+
+Only a program that heeds those variables is reached, which is why it's a flag:
+
+- **Those that trust what the system does, whatever the environment says**, refuse the sandbox's certificate. The `curl` in `C:\Windows\System32` is one: give it `--cacert "%TERRARIUM_CA_FILE%" --ssl-no-revoke`. Git for Windows' `curl` isn't. Go on Windows and macOS is another before Go 1.27.
+- **Those that make their own connections**, with a proxy or certificates of their own choosing, are where they always were. aiohttp, for one, reads these only with `trust_env=True`.
+
+`--unowned refuse` has the proxy of the sandbox the run starts refuse what the sandbox doesn't own with a 502, for whatever uses it, a browser included. Hosts your own `NO_PROXY` names aren't left out of the proxy then, since each would be a way past it. It holds for what goes through the proxy alone: a program that ignores the variables still reaches the network. With `--proxy`, a run that uses a sandbox already running fails before its command starts unless that one's proxy refuses too, as one started with `terrarium start --unowned refuse` does.
 
 ### In a Vite dev server
 
@@ -452,6 +485,8 @@ By default, as with Mock Service Worker, what Terrarium doesn't own goes where i
 | `intercept`          | `intercept({ control, unowned: "refuse" })`                      |
 | Miniflare            | `outbound(terrarium, { unowned: "refuse" })`                     |
 | Wrangler             | `startWranglerApp(terrarium, { ...options, unowned: "refuse" })` |
+| A program not Node's | `terrarium run "<command>" --proxy --unowned refuse`             |
+| The sandbox's proxy  | `terrarium start --unowned refuse`                               |
 
 Your app's own services are yours to answer, as with Mock Service Worker: a Playwright route or a handler of your own, registered after Terrarium's.
 
@@ -496,7 +531,7 @@ An account comes back as:
 }
 ```
 
-A running sandbox also answers on local ports, for clients nothing intercepts, such as `curl`: each PDS at its `local` address, a group's host at the group's (on the sandbox's own machine alone), the PLC directory at `http://127.0.0.1:2582` and Jetstream at `ws://127.0.0.1:2584/subscribe`. Signing in with the password works (`com.atproto.server.createSession`).
+A running sandbox also answers on local ports, for clients nothing intercepts, such as `curl`: each PDS at its `local` address, a group's host at the group's (on the sandbox's own machine alone), the PLC directory at `http://127.0.0.1:2582` and Jetstream at `ws://127.0.0.1:2584/subscribe`, or wherever `TERRARIUM_PLC_URL` and `TERRARIUM_JETSTREAM_URL` say in a command [`terrarium run`](#in-a-program-that-isnt-node) runs. Signing in with the password works (`com.atproto.server.createSession`).
 
 ### Jetstream
 
@@ -758,7 +793,7 @@ terrarium apps add myapp.internal http://<this laptop>:5173   # every PDS reache
 terrarium browser https://myapp.internal                  # Chrome, through the sandbox's proxy
 ```
 
-`terrarium browser` starts Chrome (or Edge, Brave or Chromium; `--chrome` for another) on the sandbox's proxy, trusting the certificates it makes for the sandbox's hosts, in a profile of its own that it keeps between launches, signed in to no one. PDS sign-in pages at `https://<name>.terrarium.test`, apps at `.internal` hosts, and Jetstream at Bluesky's addresses all load as they would on the network, and everything else goes through the proxy untouched. Nothing is installed on the laptop, and its everyday browser profile isn't touched. To use another browser, install the proxy's certificate authority from `http://<that address>:2586/ca.pem` and set that address as its HTTP and HTTPS proxy. `curl` takes the same two as `--cacert` and `--proxy`, and on Windows also `--ssl-no-revoke`, since the authority publishes no revocation list.
+`terrarium browser` starts Chrome (or Edge, Brave or Chromium; `--chrome` for another) on the sandbox's proxy, trusting the certificates it makes for the sandbox's hosts, in a profile of its own that it keeps between launches, signed in to no one. PDS sign-in pages at `https://<name>.terrarium.test`, apps at `.internal` hosts, and Jetstream at Bluesky's addresses all load as they would on the network, and everything else goes through the proxy untouched. Nothing is installed on the laptop, and its everyday browser profile isn't touched. To use another browser, install the proxy's certificate authority from `http://<that address>:2586/ca.pem` and set that address as its HTTP and HTTPS proxy. `curl` takes the same two as `--cacert` and `--proxy`, and Windows' own also needs `--ssl-no-revoke`, since the authority publishes no revocation list; [`terrarium run --proxy`](#in-a-program-that-isnt-node) sets both for a command.
 
 A browser on the proxy trusts the certificates the proxy makes, so keep it out of your own accounts. On Windows, Edge signs a new profile in to the Microsoft account Windows is signed in with, by itself, and syncs your settings, startup pages and site permissions into it, unless it's started with `--disable-features=msImplicitSignin`. Chrome signs a profile in when someone signs in to a Google site in it. `terrarium browser` starts every browser with that switch and with `--disable-sync`, which keeps anything from syncing even if someone signs in, and anything else you start on the proxy needs both, including Edge under Playwright, which passes `--disable-sync` but not the other. Chromium keeps only the last `--disable-features` it's given, so one you pass to Playwright replaces Playwright's own list: pass that list with `msImplicitSignin` added. A profile an earlier `terrarium browser` made may be signed in already: delete it from `terrarium-browser` in your system's temporary directory.
 
@@ -804,7 +839,7 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /hosts`                                                                            | Every host a PDS, group host, console or app is at          |
 | `GET /apps`, `POST /apps` `{ host, url }`                                               | Apps elsewhere on the LAN, put inside the sandbox           |
 | `DELETE /apps/:host`                                                                    | Take an app out                                             |
-| `GET /proxy`                                                                            | The proxy's port, and what Chrome needs to trust it         |
+| `GET /proxy`                                                                            | The proxy's port, its certificate, and whether it refuses   |
 | `GET /events?since&until&kind&component&failed&expected&limit&format=text`              | The [event log](#the-event-log), filtered                   |
 | `GET /events/summary?since&until&component&format=text`                                 | Counts, the latest failures, and what's in flight           |
 | `GET /events/:seq`                                                                      | One event in full                                           |
@@ -967,22 +1002,22 @@ Hand `terrarium.fetch` to a client that accepts a custom `fetch`, and `terrarium
 
 ## 🎛 Configuration
 
-| Option                               | Vite plugin       | CLI                 | Default                                                          |
-| ------------------------------------ | ----------------- | ------------------- | ---------------------------------------------------------------- |
-| State directory                      | `dir`             | `--dir`             | `.terrarium` (in memory for `createTerrarium()` without `dir`)   |
-| Host every service is addressed by   | `host`            | `--host`            | `127.0.0.1`                                                      |
-| Control API port                     | `port`            | `--port`            | `2580`                                                           |
-| PLC directory port                   | `ports.plc`       |                     | Two above the control API's: `2582`                              |
-| Jetstream port                       | `ports.jetstream` |                     | Four above: `2584`                                               |
-| First PDS port                       | `ports.pds`       |                     | Twenty above: `2600`, then one more per account or reference PDS |
-| Proxy for browsers' port             | `ports.proxy`     |                     | Six above the control API's: `2586`                              |
-| Accounts, their records and lexicons | `accounts`        |                     | None                                                             |
-| Reference PDSes with no accounts yet | `referencePdses`  |                     | None: each starts when an account names it                       |
-| Requests to anywhere else            | `unowned`         | `--unowned` (`run`) | `"network"`                                                      |
-| The dev server's host in the sandbox | `app`             |                     | None: it isn't put in                                            |
-| A group host, and how to start it    | `groupHost`       |                     | None: no groups                                                  |
-| Groups, their roles and members      | `groups`          |                     | None                                                             |
-| Sharing the dev server               | `share`           |                     | Not shared until asked                                           |
+| Option                               | Vite plugin       | CLI                                            | Default                                                          |
+| ------------------------------------ | ----------------- | ---------------------------------------------- | ---------------------------------------------------------------- |
+| State directory                      | `dir`             | `--dir`                                        | `.terrarium` (in memory for `createTerrarium()` without `dir`)   |
+| Host every service is addressed by   | `host`            | `--host`                                       | `127.0.0.1`                                                      |
+| Control API port                     | `port`            | `--port`                                       | `2580`                                                           |
+| PLC directory port                   | `ports.plc`       |                                                | Two above the control API's: `2582`                              |
+| Jetstream port                       | `ports.jetstream` |                                                | Four above: `2584`                                               |
+| First PDS port                       | `ports.pds`       |                                                | Twenty above: `2600`, then one more per account or reference PDS |
+| Proxy for browsers' port             | `ports.proxy`     |                                                | Six above the control API's: `2586`                              |
+| Accounts, their records and lexicons | `accounts`        |                                                | None                                                             |
+| Reference PDSes with no accounts yet | `referencePdses`  |                                                | None: each starts when an account names it                       |
+| Requests to anywhere else            | `unowned`         | `--unowned` (`run`, and `start` for its proxy) | `"network"`                                                      |
+| The dev server's host in the sandbox | `app`             |                                                | None: it isn't put in                                            |
+| A group host, and how to start it    | `groupHost`       |                                                | None: no groups                                                  |
+| Groups, their roles and members      | `groups`          |                                                | None                                                             |
+| Sharing the dev server               | `share`           |                                                | Not shared until asked                                           |
 
 The plugin's `dir` is relative to the Vite config. `ports` takes the PLC, Jetstream and PDS ports together, and the proxy's on its own. Any of them can be 0, for a free one. `ports` left out follow `port`, so a sandbox given a port of its own is clear of one on the usual ports, and `port: 0` makes them all free ones, as `--port 0` does whatever `ports` says: the control API then says where the rest are (`GET /health`), and `terrarium start`'s line of JSON, or its summary, where that is. With `ports.pds` at 0 each PDS is given a free port every time the sandbox starts. A group host's ports are in `groupHost`: `port` for the host, `consolePort` for its console and, for a command, `proxyPort` for the proxy it sends its requests through (on the WSL network's address when it runs in WSL), each a free one when left out. `groupHost` can be a list of [several hosts](#several-group-hosts), each with its own ports.
 
