@@ -4,6 +4,8 @@ import manifest from "./package.json" with { type: "json" };
 
 export default defineConfig({
   lint: mergeLint(lint, {
+    // Projects of their own, whose dependencies aren't installed here.
+    ignorePatterns: ["fixtures/**"],
     overrides: [
       {
         // The CLI and the processes Terrarium starts speak on stdout and stderr: what they print is what they're for.
