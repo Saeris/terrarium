@@ -23,6 +23,7 @@ import * as v from "valibot";
 import manifest from "../package.json" with { type: "json" };
 import { openBrowser } from "./browser";
 import { loadConfig, provision, type TerrariumConfig } from "./config";
+import { inert } from "./inert";
 import { run } from "./run";
 import { DEFAULT_CONTROL_PORT, onFreePorts, startServer } from "./server";
 import { DEFAULT_HOST } from "./terrarium";
@@ -466,9 +467,9 @@ const call = async (
   const body = await response.text();
 
   if (response.ok) {
-    console.log(body);
+    console.log(inert(body));
   } else {
-    console.error(body);
+    console.error(inert(body));
     process.exitCode = 1;
   }
 };

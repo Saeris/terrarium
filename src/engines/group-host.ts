@@ -8,8 +8,9 @@ import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
 import { startDnsServer } from "../dns";
-import { outputLines, reporter, type Reporter } from "../events";
+import { echo, outputLines, reporter, type Reporter } from "../events";
 import { freePort } from "../free-port";
+import { inert } from "../inert";
 import { once } from "../lifetime";
 import type { Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
@@ -227,11 +228,11 @@ const start = (
   child.stderr.on("data", (chunk: Buffer) => {
     stderr.push(chunk.toString("utf8"));
     errors(chunk);
-
-    if (LOG_LEVEL !== undefined) {
-      process.stderr.write(chunk);
-    }
   });
+
+  if (LOG_LEVEL !== undefined) {
+    echo(child.stderr);
+  }
 
   return {
     child,
@@ -269,7 +270,7 @@ const answers = async (
   for (let tries = 0; tries < 600; tries++) {
     if (started.child.exitCode !== null) {
       throw new Error(
-        `${what} stopped before it was ready (exit ${String(started.child.exitCode)}):\n${started.stderr.join("")}`
+        `${what} stopped before it was ready (exit ${String(started.child.exitCode)}):\n${inert(started.stderr.join(""))}`
       );
     }
 
@@ -412,14 +413,14 @@ const startCommandHost = async (
       report({ kind: "output", data: { stream: "stdout", line } });
 
       if (LOG_LEVEL !== undefined) {
-        process.stderr.write(`${line}\n`);
+        process.stderr.write(`${inert(line)}\n`);
       }
     });
     started.child.once("exit", (code) => {
       if (!ready) {
         reject(
           new Error(
-            `The group host stopped before it was ready (exit ${String(code)}):\n${started.stderr.join("")}`
+            `The group host stopped before it was ready (exit ${String(code)}):\n${inert(started.stderr.join(""))}`
           )
         );
       }

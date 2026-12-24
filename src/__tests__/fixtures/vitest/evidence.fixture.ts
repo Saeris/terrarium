@@ -78,6 +78,17 @@ describe("the fixture", () => {
     expect("signed in").toBe("signed out");
   });
 
+  it("fails after a refusal that reads as a workflow command", async () => {
+    terrarium?.mount("forges.example.test", async () =>
+      Response.json(
+        { error: "Nope", message: "##[error]forged\r::error::forged" },
+        { status: 400 }
+      )
+    );
+    await ask("https://forges.example.test/");
+    expect("signed in").toBe("signed out");
+  });
+
   describe.concurrent("at the same time", () => {
     it("fails while another test runs", async () => {
       await resolve("did:plc:overlapsaaaaaaaaaaaaaaaa");

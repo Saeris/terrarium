@@ -74,11 +74,15 @@ const newKeyPair = (): { privateKey: string; publicKey: string } =>
     privateKeyEncoding: { type: "pkcs8", format: "pem" }
   });
 
-/** A positive serial number, as certificates need. */
-const serial = (): string =>
-  randomBytes(16)
-    .toString("hex")
-    .replace(/^[89a-f]/u, "7");
+/** A positive serial number, as certificates need, whose first byte is never zero. DER wants an integer in its shortest form, node-forge drops only one needless zero byte from the front of the hex it's given, and OpenSSL refuses a certificate whose serial still has one (`illegal padding`): sixteen random bytes begin with two once in 65,536, which took down whichever connection that certificate was made for. */
+const serial = (): string => {
+  const bytes = randomBytes(16);
+
+  // 0x40 to 0x7f: the top bit clear, so it's positive, and the next set, so it's never zero.
+  bytes[0] = ((bytes[0] ?? 0) & 0x7f) | 0x40;
+
+  return bytes.toString("hex");
+};
 
 const DAY = 24 * 60 * 60 * 1000;
 

@@ -33,6 +33,11 @@ const note = async (): Promise<string> => {
   });
 };
 
+// What a dependency or a remote answer has a dev server print.
+if (process.env["FIXTURE_PRINTS"] !== undefined) {
+  process.stdout.write(process.env["FIXTURE_PRINTS"]);
+}
+
 export default defineConfig({
   // A run's own, so two at once don't share it.
   cacheDir: `node_modules/.vite-${String(port)}`,

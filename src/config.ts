@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import * as v from "valibot";
 import type { Plugin, PluginOption } from "vite";
 import type { Unowned } from "./hosts";
+import { inert } from "./inert";
 import type { ServerOptions } from "./server";
 import type { Invitation, InviteOptions, Share } from "./share";
 import type {
@@ -154,7 +155,7 @@ const referencePdsesOn = async (
 
   if (!started.ok) {
     throw new Error(
-      `Terrarium couldn't start the reference PDS${names.length > 1 ? "es" : ""} ${names.join(", ")}: ${await started.text()}`
+      `Terrarium couldn't start the reference PDS${names.length > 1 ? "es" : ""} ${names.join(", ")}: ${inert(await started.text())}`
     );
   }
 };
@@ -188,7 +189,7 @@ const accountsOn = async (
 
   if (made && !made.ok) {
     throw new Error(
-      `Terrarium couldn't make ${missing.map(([name]) => name).join(", ")}: ${await made.text()}`
+      `Terrarium couldn't make ${missing.map(([name]) => name).join(", ")}: ${inert(await made.text())}`
     );
   }
 
@@ -231,7 +232,7 @@ const writeRecords = async (
 
     if (!seeded.ok) {
       throw new Error(
-        `Terrarium refused ${name}'s records: ${await seeded.text()}`
+        `Terrarium refused ${name}'s records: ${inert(await seeded.text())}`
       );
     }
   }
@@ -247,7 +248,9 @@ const writeGroupRecords = async (
     const found = await call(url, `/groups/${name}`);
 
     if (!found.ok) {
-      throw new Error(`There's no group called ${name}: ${await found.text()}`);
+      throw new Error(
+        `There's no group called ${name}: ${inert(await found.text())}`
+      );
     }
 
     return v.parse(groupSchema, await found.json());
@@ -262,7 +265,7 @@ const writeGroupRecords = async (
 
     if (!seeded.ok) {
       throw new Error(
-        `Terrarium refused ${name}'s records: ${await seeded.text()}`
+        `Terrarium refused ${name}'s records: ${inert(await seeded.text())}`
       );
     }
   }
@@ -279,7 +282,7 @@ const publishLexicons = async (
 
     if (!published.ok) {
       throw new Error(
-        `Terrarium refused ${name}'s lexicons: ${await published.text()}`
+        `Terrarium refused ${name}'s lexicons: ${inert(await published.text())}`
       );
     }
   }
@@ -307,7 +310,7 @@ const makeGroups = async (
 
   if (!made.ok) {
     throw new Error(
-      `Terrarium couldn't make the group${missing.length > 1 ? "s" : ""} ${missing.map(([name]) => name).join(", ")}: ${await made.text()}`
+      `Terrarium couldn't make the group${missing.length > 1 ? "s" : ""} ${missing.map(([name]) => name).join(", ")}: ${inert(await made.text())}`
     );
   }
 };

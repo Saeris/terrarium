@@ -43,6 +43,7 @@ import {
   type GroupRole,
   type JoinPolicy
 } from "./groups";
+import { inert } from "./inert";
 import type { startReference } from "./engines/reference";
 import {
   DEFAULT_REFERENCE_PDS,
@@ -701,7 +702,7 @@ const referenceEngine = async (
 
       if (!response.ok) {
         throw new Error(
-          `${account.handle} couldn't sign in on the reference PDS: ${await response.text()}`
+          `${account.handle} couldn't sign in on the reference PDS: ${inert(await response.text())}`
         );
       }
 
@@ -947,7 +948,7 @@ export const createTerrarium = async ({
           failed: true,
           data: { state: "lost", message }
         });
-        console.error(message);
+        console.error(inert(message));
       }
     }
   };
@@ -1310,7 +1311,7 @@ export const createTerrarium = async ({
 
     if (!published.ok) {
       throw new Error(
-        `The PLC directory refused ${account.did}'s #atproto_kem key: ${await published.text()}`
+        `The PLC directory refused ${account.did}'s #atproto_kem key: ${inert(await published.text())}`
       );
     }
 
@@ -2078,7 +2079,7 @@ export const createTerrarium = async ({
 
           if (!created.ok) {
             throw new Error(
-              `The reference PDS ${onPds} refused ${name}: ${await created.text()}`
+              `The reference PDS ${onPds} refused ${name}: ${inert(await created.text())}`
             );
           }
 
@@ -2143,7 +2144,7 @@ export const createTerrarium = async ({
 
         if (!registered.ok) {
           throw new Error(
-            `The PLC directory refused ${did}: ${await registered.text()}`
+            `The PLC directory refused ${did}: ${inert(await registered.text())}`
           );
         }
 
@@ -2207,7 +2208,7 @@ export const createTerrarium = async ({
 
         if (!response.ok) {
           throw new Error(
-            `${account.handle}'s PDS refused the seed: ${await response.text()}`
+            `${account.handle}'s PDS refused the seed: ${inert(await response.text())}`
           );
         }
 
@@ -2259,7 +2260,7 @@ export const createTerrarium = async ({
         if (!response.ok) {
           throw new Error(
             // oxlint-disable-next-line eslint/no-await-in-loop -- the refusal ends the loop.
-            `The group host refused ${group.handle}'s seed: ${await response.text()}`
+            `The group host refused ${group.handle}'s seed: ${inert(await response.text())}`
           );
         }
 
