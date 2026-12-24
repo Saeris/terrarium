@@ -108,4 +108,9 @@ jobs:
           TERRARIUM_GROUP_CONSOLE: '["node","${{ runner.temp }}/group-host/web/build"]'
 
       # The file skips what it isn't given a host for, and a run that skipped everything would pass. So the job fails unless the tests a Worker's host and its console allow did run.
-      - run: node -e 'const { numPassedTests } = require(`${process.env.RUNNER_TEMP}/groups.json`); console.log(`${numPassedTests} group tests passed`); process.exit(numPassedTests >= 36 ? 0 : 1)'
+      - run: |
+          node -e '
+            const { numPassedTests } = require(`${process.env.RUNNER_TEMP}/groups.json`);
+            console.log(`${numPassedTests} group tests passed`);
+            process.exit(numPassedTests >= 36 ? 0 : 1);
+          '
