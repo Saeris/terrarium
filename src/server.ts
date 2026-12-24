@@ -133,7 +133,7 @@ export const startServer = async ({
     })
   );
   const api = starting.use(
-    await serve(control(terrarium, { apps, proxy }), { host, port })
+    await serve(control(terrarium, { host, apps, proxy }), { host, port })
   );
   // Whatever host a client used, it's the PLC directory it asked for.
   const plc = starting.use(

@@ -732,6 +732,8 @@ One machine runs the sandbox, and everyone else develops against it from their o
 terrarium start --host 0.0.0.0           # then the others use http://<its LAN address>:2580
 ```
 
+That's its IP address: [the control API](#the-control-api) doesn't answer at a machine's name, such as `my-laptop.local`, unless the sandbox was started with that name as its `--host`.
+
 On each laptop, with `TERRARIUM_URL=http://<that address>:2580` or `--url`:
 
 ```bash
@@ -792,6 +794,10 @@ The CLI is a thin client for the running sandbox's control API on `http://127.0.
 | `GET /events/:seq`                                                                      | One event in full                                           |
 | `POST /events/marks` `{ label }`                                                        | A mark, to read since                                       |
 | `GET /health`                                                                           | The PLC and Jetstream URLs, and how many accounts there are |
+
+A body is JSON, sent with `content-type: application/json` (with `curl`, `-H "content-type: application/json"`); any other type gets a `415`.
+
+It has no password, and gives out every account's, so it answers no web page but one of its own: a request from a page of another origin gets a `403`, another port on the same machine included, and so does one that reached it by a name other than `localhost` or the `host` the sandbox was told to listen at, since a page's own name can be made to resolve to your machine. Reach it by IP address from anywhere else. Other programs on the machine, and anyone who can reach its port on a [LAN](#on-a-lan), are let in.
 
 ### The event log
 

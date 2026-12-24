@@ -596,6 +596,7 @@ describe("the event log", () => {
 
     const marked = await ask("/events/marks", {
       method: "POST",
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({ label: "over the api" })
     });
 
