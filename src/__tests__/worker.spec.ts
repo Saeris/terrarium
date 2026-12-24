@@ -92,6 +92,20 @@ describe("a Worker pointed at the sandbox", () => {
             location: "https://hop.internal/landed"
           })
           .end();
+      } else if (url.startsWith("/to?")) {
+        response
+          .writeHead(302, { location: decodeURIComponent(url.slice(4)) })
+          .end();
+      } else if (url === "/credentials") {
+        const { authorization, cookie } = request.headers;
+
+        response.end(
+          JSON.stringify({
+            authorization,
+            cookie,
+            proxy: request.headers["proxy-authorization"]
+          })
+        );
       } else {
         response.end(`${method} ${url}`);
       }
@@ -101,6 +115,7 @@ describe("a Worker pointed at the sandbox", () => {
     });
     localUrl = `http://127.0.0.1:${String((local.address() as AddressInfo).port)}`;
     await server.apps.add({ host: "hop.internal", url: localUrl });
+    await server.apps.add({ host: "other.internal", url: localUrl });
 
     // The module as a Worker loads it: bundled, with nothing of Node's to resolve.
     const built = await build({
@@ -188,5 +203,61 @@ describe("a Worker pointed at the sandbox", () => {
       status: 502,
       text: "Terrarium refused a request to https://example.com, which it doesn't own."
     });
+  });
+
+  // What the Worker sends one server isn't the next one's to have: a redirect would otherwise hand an account's token to wherever it points.
+  it("keeps credentials through a redirect on one origin, and drops them on the way to another", async () => {
+    const headers = {
+      authorization: "Bearer secret",
+      cookie: "session=secret",
+      "proxy-authorization": "Basic secret"
+    };
+    const landing = async (origin: string): Promise<unknown> =>
+      JSON.parse(
+        (
+          await ask(
+            worker,
+            `https://hop.internal/to?${encodeURIComponent(`${origin}/credentials`)}`,
+            { headers }
+          )
+        ).text
+      );
+
+    await expect(landing("https://hop.internal")).resolves.toEqual({
+      authorization: "Bearer secret",
+      cookie: "session=secret",
+      proxy: "Basic secret"
+    });
+    // Another of the sandbox's own hosts is another origin too.
+    await expect(landing("https://other.internal")).resolves.toEqual({});
+  });
+
+  // A server on this machine is let through, but where it redirects to may not be.
+  it.for(["the sandbox", "this machine"])(
+    "refuses to follow a redirect out from %s, when it's told nothing may leave",
+    async (from) => {
+      const origin = from === "the sandbox" ? "https://hop.internal" : localUrl;
+
+      await expect(
+        ask(
+          refusing,
+          `${origin}/to?${encodeURIComponent("https://leak.invalid/out")}`
+        )
+      ).resolves.toMatchObject({
+        status: 502,
+        text: "Terrarium refused a request to https://leak.invalid, which it doesn't own."
+      });
+    }
+  );
+
+  it("still follows a redirect on this machine when it's told nothing may leave", async () => {
+    await expect(
+      ask(refusing, `${localUrl}/to?${encodeURIComponent("/landed")}`)
+    ).resolves.toMatchObject({ status: 200, text: "GET /landed" });
+    await expect(
+      ask(refusing, `${localUrl}/to?${encodeURIComponent("/landed")}`, {
+        redirect: "manual"
+      })
+    ).resolves.toMatchObject({ status: 302, location: "/landed" });
   });
 });
