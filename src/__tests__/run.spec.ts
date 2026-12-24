@@ -2,7 +2,16 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi
+} from "vite-plus/test";
 import { run } from "../run";
 import { startServer, type Server } from "../server";
 import { sandboxPorts } from "./ports";
@@ -59,6 +68,15 @@ describe("terrarium run", () => {
     dir = await mkdtemp(join(tmpdir(), "terrarium-run-"));
     app = join(dir, "app.mjs");
     await writeFile(app, APP);
+  });
+
+  // As on a developer's machine, wherever this suite runs: what a CI job does instead is `ci.spec.ts`'s.
+  beforeEach(() => {
+    vi.stubEnv("CI", undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   afterAll(async () => {

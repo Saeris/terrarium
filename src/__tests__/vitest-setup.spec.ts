@@ -36,14 +36,17 @@ describe("a Vitest global setup that starts the project's dev server", () => {
   let state: string;
   let ready: string;
 
-  /** The fixture project's tests, as its CI job would run them. */
+  /** The fixture project's tests, as a developer runs them, or with `CI`, as its CI job does. */
   const start = (env: Readonly<Record<string, string>> = {}): ChildProcess =>
     spawn(process.execPath, [VITEST, "run", "--config", "vitest.config.ts"], {
       cwd: FIXTURE,
       env: {
         ...Object.fromEntries(
           Object.entries(process.env).filter(
-            ([name]) => !name.startsWith("VITEST")
+            ([name]) =>
+              !name.startsWith("VITEST") &&
+              name !== "CI" &&
+              name !== "TERRARIUM_URL"
           )
         ),
         NO_COLOR: "1",
@@ -226,6 +229,75 @@ describe("a Vitest global setup that starts the project's dev server", () => {
       expect(printed).not.toMatch(/^\s*::error::forged/mu);
       expect(printed).toContain(`Port ${String(port + 40)} is already in use`);
       await expect(isRunning(control)).resolves.toBe(false);
+    },
+    RUN_MS
+  );
+
+  // On a machine CI jobs share, the sandbox at the config's port may be another job's, or one a pull request put there, and this one's tests would hand it their accounts.
+  it(
+    "starts a sandbox of its own in CI, whatever is at the config's port",
+    async () => {
+      await using other = await startServer({
+        port,
+        ports: {
+          plc: port + 2,
+          jetstream: port + 4,
+          proxy: port + 6,
+          pds: port + 20
+        }
+      });
+      const { passed, printed } = await run({ CI: "true" });
+
+      expect(printed).toMatch(/Tests {2}3 passed \(3\)/u);
+      expect(passed).toBe(true);
+      expect(other.terrarium.accounts()).toEqual([]);
+      // Its own, so it began from nothing.
+      expect(existsSync(join(state, "stale"))).toBe(false);
+    },
+    RUN_MS
+  );
+
+  // The tests would be told the sandbox is where nothing is, and each fail for it.
+  it(
+    "fails the run when there's no sandbox at TERRARIUM_URL, naming it",
+    async () => {
+      const nowhere = `http://127.0.0.1:${String(port + 30)}`;
+      const { passed, printed } = await run({ TERRARIUM_URL: nowhere });
+
+      expect(passed).toBe(false);
+      expect(printed).toContain(
+        `TERRARIUM_URL is ${nowhere}, but no Terrarium sandbox answers there`
+      );
+      await expect(isRunning(control)).resolves.toBe(false);
+    },
+    RUN_MS
+  );
+
+  // It was taken for the dev server's, which threw in Vitest's own process and lost the real one, for a wait of five minutes.
+  it(
+    "isn't misled by what a plugin of the project's says to it first",
+    async () => {
+      const { passed, printed } = await run({ FIXTURE_SPEAKS: "1" });
+
+      expect(printed).toMatch(/Tests {2}3 passed \(3\)/u);
+      expect(passed).toBe(true);
+    },
+    RUN_MS
+  );
+
+  // The tests only see ECONNREFUSED: what the dev server said as it went is all that says why.
+  it(
+    "says what the dev server printed when it ends while the tests run",
+    async () => {
+      const { passed, printed } = await run({ FIXTURE_FAILS: "running" });
+
+      expect(passed).toBe(false);
+      expect(printed).toContain(
+        "the dev server ended with 1 while the tests were using it"
+      );
+      // And as the run's own failure, for one whose tests happened to pass.
+      expect(printed).toContain("Terrarium's globalSetup: the dev server");
+      expect(printed).toContain("the app fell over");
     },
     RUN_MS
   );

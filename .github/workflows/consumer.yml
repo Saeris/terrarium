@@ -1,0 +1,114 @@
+name: Consumer
+
+# Terrarium as a project that installs it has it, on every system GitHub hosts: fixtures/consumer, with npm and the package's tarball. In a project of yours, the `test` job is the whole workflow, without `needs`, the paths into fixtures/consumer, and the two steps that fetch and install the tarball.
+on:
+  # Runs a fork's code with a token that can only read, and no secrets. Never pull_request_target, which would run it with both a token that can write and the secrets.
+  pull_request:
+    # What can't change the result, rather than what can: anything new runs it. Don't make a workflow with paths a required check, since a pull request it skips waits for it for ever.
+    paths-ignore: &unrelated
+      - "**/*.md"
+      - ".bumpy/**"
+      - "src/__tests__/**"
+  push:
+    branches: [main]
+    paths-ignore: *unrelated
+
+# The token can read the repository and nothing else, whatever the code run here does with it. A job that needs more gets it for itself, never here.
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces, so runs don't pile up. Runs on main are left to finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The tarball a release would publish. Yours comes from the npm registry.
+  build:
+    name: Build the package
+    runs-on: ubuntu-latest
+    # A job that hangs is stopped here. Without a limit, it's held for six hours.
+    timeout-minutes: 10
+    steps:
+      # Every action is pinned to a commit, since a tag can be moved to other code. Dependabot and Renovate update the commit and the comment.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Otherwise the token stays on disk, where anything run here could read it.
+          persist-credentials: false
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: lts
+          cache: true
+
+      - run: yarn build:engines
+      - run: vp pack
+      - run: yarn pack --out terrarium.tgz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terrarium
+          path: terrarium.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: [build]
+    # A machine of GitHub's, new for each job. Don't run a fork's code on a runner of your own that's used again.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs on main alone: its runners took ten minutes to arrive when this was written, which every pull request would wait for.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+    # No `env:` with a secret in it: every step, dependency and child process would get it.
+    defaults:
+      run:
+        working-directory: fixtures/consumer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Otherwise the token stays on disk, where the tests and every dependency could read it.
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The oldest Terrarium runs on.
+          node-version: 24
+          # npm's downloads, which npm checks against the lockfile as it installs them. Nothing checks a cached node_modules or .terrarium, so cache neither.
+          cache: npm
+          cache-dependency-path: fixtures/consumer/package-lock.json
+
+      # Installs what the lockfile says and nothing newer, and fails if package.json disagrees with it.
+      - run: npm ci
+        timeout-minutes: 5
+
+      # These two are for testing Terrarium itself: a project that has it in its lockfile has it already.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: terrarium
+          path: fixtures/consumer
+      - run: npm install --no-save ./terrarium.tgz
+        timeout-minutes: 5
+
+      # The browser the locked Playwright drives. `--no-install` keeps npx from running a package that isn't in the lockfile. GitHub's machines have the libraries it needs: elsewhere, such as in a container, add --with-deps.
+      - run: npx --no-install playwright install --only-shell chromium
+        timeout-minutes: 5
+
+      # `terrarium run` starts the sandbox, refuses what the tests ask of the network, from Node or from a browser on the sandbox's proxy (--unowned refuse), and ends them after five minutes with everything they started (--timeout), exiting with 124. The step's own limit is for when it can't.
+      # On Linux and macOS a step that's cancelled, or reaches its limit, signals only the step's own process. `exec` makes that Terrarium, which then ends everything: behind bash, npm or npx it isn't told, and the sandbox, the tests and the browser are left running until the job is over.
+      # In bash on Windows too, where the default shell makes any failure's exit code 1.
+      - run: exec node_modules/.bin/terrarium run "npm test" --unowned refuse --timeout 300000
+        shell: bash
+        timeout-minutes: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: terrarium-events-${{ matrix.os }}
+          # This file alone, by its name: the directory around it holds every account's keys and password, and anyone who can read the repository can download what's uploaded. Named like this it needs no include-hidden-files, which would let the rest of the directory in if the path were ever widened.
+          path: fixtures/consumer/.terrarium/events.jsonl
+          if-no-files-found: ignore
+          retention-days: 3

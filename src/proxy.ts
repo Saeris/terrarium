@@ -56,6 +56,8 @@ export interface Proxy extends AsyncDisposable {
   readonly spki: readonly string[];
   /** The authority's certificate, PEM, for anyone who'd rather install it than use `terrarium browser`. */
   readonly ca: string;
+  /** What it does with a request for anywhere the sandbox doesn't own. */
+  readonly unowned: Unowned;
   close(): Promise<void>;
 }
 
@@ -565,6 +567,7 @@ export const startProxy = async (
     url: `http://${host}:${String(typeof address === "object" && address !== null ? address.port : port)}`,
     spki: [spkiHash(authority.caCert), spkiHash(authority.hostKey)],
     ca: authority.caCert,
+    unowned,
     close,
     [Symbol.asyncDispose]: close
   };

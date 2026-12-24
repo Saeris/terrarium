@@ -7,7 +7,12 @@ import {
   formatSummary,
   type EventQuery
 } from "./events";
-import { isLoopback, PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./hosts";
+import {
+  isLoopback,
+  PLC_HOST,
+  PROXY_UNOWNED_HEADER,
+  PROXY_URL_HEADER
+} from "./hosts";
 import type { Proxy } from "./proxy";
 import type { Account, Group, ReferencePds, Terrarium } from "./terrarium";
 import { together } from "./together";
@@ -30,7 +35,7 @@ import { together } from "./together";
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
  * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
- * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
+ * - `GET /proxy`: the proxy for browsers' port, what Chrome needs to trust its certificates, and what it does with a request for anywhere the sandbox doesn't own: `unowned`, `"network"` or `"refuse"`.
  * - `GET /events?since&until&kind&component&failed&expected&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
  * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, how many were refused as the protocol expects, and the latest failures.
  * - `GET /events/:seq`: one event in full, with its headers and the start of a refusal's body.
@@ -45,10 +50,43 @@ export interface ControlOptions {
   /** Where it was told to listen, which it answers at when that's a name: any other name but `localhost` is refused. */
   readonly host?: string;
   readonly apps?: Apps;
-  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca">;
+  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca" | "unowned">;
   /** Who the requests forwarded to `/_proxy` come from, in the event log: `preload` when left out, as any preloaded process's do. */
   readonly from?: string;
 }
+
+/** The part of what `GET /health` answers that every sandbox's does and nothing else's would. */
+const healthSchema = v.object({
+  plc: v.literal(`https://${PLC_HOST}`),
+  jetstream: v.string(),
+  accounts: v.number(),
+  /** Left out by one that isn't listening. */
+  local: v.optional(v.object({ plc: v.string(), jetstream: v.string() }))
+});
+
+/** How long a sandbox has to say it's there: longer than one was seen to be too busy to answer, and no longer, since what never answers isn't one. */
+const HEALTH_MS = 10_000;
+
+/** What the sandbox whose control API is at `url` says of itself. Rejects when nothing answers there in time, or what does isn't a sandbox. */
+export const healthOf = async (
+  url: string
+): Promise<v.InferOutput<typeof healthSchema>> => {
+  const response = await fetch(`${url}/health`, {
+    signal: AbortSignal.timeout(HEALTH_MS)
+  });
+  const said = v.safeParse(
+    v.pipe(v.string(), v.parseJson(), healthSchema),
+    await response.text()
+  );
+
+  if (!response.ok || !said.success) {
+    throw new Error(
+      `what answers there, with a ${String(response.status)}, isn't a Terrarium sandbox's control API`
+    );
+  }
+
+  return said.output;
+};
 
 const newAccountSchema = v.object({
   name: v.string(),
@@ -573,7 +611,8 @@ export const control =
         return json({
           port: Number(new URL(browsers.url).port),
           spki: browsers.spki,
-          ca: browsers.ca
+          ca: browsers.ca,
+          unowned: browsers.unowned
         });
       }
 

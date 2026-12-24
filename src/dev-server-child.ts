@@ -8,7 +8,7 @@ import { rm } from "node:fs/promises";
 import * as v from "valibot";
 import { createServer } from "vite";
 import { loadConfig, PLUGIN_NAME, type TerrariumPlugin } from "./config";
-import { controlUrl, isRunning } from "./server";
+import { controlUrl, inCi, isolate, isRunning } from "./server";
 import { withholdSharing } from "./sharing";
 
 withholdSharing();
@@ -25,11 +25,26 @@ if (options === undefined) {
   );
 }
 
-const control = controlUrl(options);
+const told = process.env["TERRARIUM_URL"];
+
+// The plugin would start one where its options say instead, and the tests would be run against what nobody asked for.
+if (told !== undefined && !(await isRunning(told))) {
+  throw new Error(
+    `TERRARIUM_URL is ${told}, but no Terrarium sandbox answers there: start it first, or leave TERRARIUM_URL out to have one started for the tests.`
+  );
+}
+
+/** Whether to use no sandbox but one started here: what's running at the usual address of a CI machine may be another job's. */
+const own = told === undefined && inCi();
+
+if (own) {
+  isolate();
+}
+
 const app = options.app === undefined ? {} : { app: `https://${options.app}` };
 
-/** Where the sandbox has the app running, if it does. */
-const inside = async (): Promise<string | undefined> =>
+/** Where the sandbox at `control` has the app running, if it does. */
+const inside = async (control: string): Promise<string | undefined> =>
   v
     .parse(
       v.array(v.object({ host: v.string(), url: v.string() })),
@@ -49,11 +64,18 @@ const answers = async (url: string): Promise<boolean> => {
 };
 
 /** Tell the process that started this one, and wait until it's been told. */
-const say = async (url: string, already: boolean): Promise<void> =>
+const say = async (
+  url: string,
+  control: string,
+  already: boolean
+): Promise<void> =>
   new Promise((resolve) => {
-    process.send?.({ server: { url, control, ...app }, already }, () => {
-      resolve();
-    });
+    process.send?.(
+      { terrarium: "started", server: { url, control, ...app }, already },
+      () => {
+        resolve();
+      }
+    );
   });
 
 const start = async (): Promise<void> => {
@@ -87,8 +109,14 @@ const start = async (): Promise<void> => {
 
   await plugin.api?.entered();
 
+  const control = await plugin.api?.control();
+
+  if (control === undefined) {
+    throw new Error("The dev server is listening, but it has no sandbox.");
+  }
+
   const { origin, port } = new URL(local);
-  const there = options.app === undefined ? undefined : await inside();
+  const there = options.app === undefined ? undefined : await inside(control);
 
   // The plugin says why on stderr, and leaves the dev server running.
   if (
@@ -100,14 +128,15 @@ const start = async (): Promise<void> => {
     );
   }
 
-  await say(origin, false);
+  await say(origin, control, false);
 };
 
-const running = await isRunning(control);
-const already = running ? await inside() : undefined;
+const usual = controlUrl(options);
+const running = !own && (await isRunning(usual));
+const already = running ? await inside(usual) : undefined;
 
 if (already !== undefined && (await answers(already))) {
-  await say(already, true);
+  await say(already, usual, true);
   process.exit(0);
 }
 
