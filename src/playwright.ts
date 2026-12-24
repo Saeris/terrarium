@@ -11,6 +11,7 @@ import { JETSTREAM_HOSTS, isLoopback, refuse, type Unowned } from "./hosts";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { SUBSCRIBE_EVENTS } from "./jetstream-v2";
 import { once } from "./lifetime";
+import { redirectedHeaders } from "./redirect";
 import {
   consoleOf,
   DEFAULT_GROUP_HOST,
@@ -133,11 +134,12 @@ const fetchMetadata = (
   };
 };
 
-/** Follow a redirect chain as a browser does: 307 and 308 keep the method and body, the rest become a GET. Terrarium answers what it owns; the rest goes to the network. */
+/** Follow a redirect chain as a browser does: 307 and 308 keep the method and body, the rest become a GET, and credentials stay with the origin they were sent to. Terrarium answers what it owns; the rest goes to the network, or is refused when `unowned` says so, as it would be had the page asked for it there itself. */
 const follow = async (
   first: Request,
   firstResponse: Response,
-  terrarium: Terrarium
+  terrarium: Terrarium,
+  unowned: Unowned
 ): Promise<Response> => {
   let request = first;
   let response = firstResponse;
@@ -155,9 +157,11 @@ const follow = async (
     // oxlint-disable-next-line eslint/no-await-in-loop -- each hop follows the response before it.
     const body = keep ? await request.clone().arrayBuffer() : undefined;
 
-    request = new Request(new URL(location, request.url), {
+    const to = new URL(location, request.url);
+
+    request = new Request(to, {
       method: keep ? request.method : "GET",
-      headers: request.headers,
+      headers: redirectedHeaders(request.headers, request.url, to),
       redirect: "manual",
       ...(body !== undefined && body.byteLength > 0 && { body })
     });
@@ -167,6 +171,12 @@ const follow = async (
     response = await (terrarium.owns(following.url)
       ? terrarium.fetch(following, { from: FROM })
       : observe(terrarium.events, following, FROM, async (trace) => {
+          if (unowned === "refuse" && !isLoopback(to.hostname)) {
+            trace.to = "refused";
+
+            return new Response(refuse(to), { status: 502 });
+          }
+
           trace.to = "network";
 
           return fetch(following);
@@ -245,7 +255,7 @@ export const route = async (
 
     // `fetch` and XHR follow redirects inside the browser, out of reach of the same problem: follow them here, as the browser would.
     await intercepted.fulfill(
-      await fulfilment(await follow(first, response, terrarium))
+      await fulfilment(await follow(first, response, terrarium, unowned))
     );
   };
 

@@ -10,8 +10,9 @@ import type { WebSocket as WorkerWebSocket } from "miniflare";
 import { WebSocket } from "ws";
 import { forwardTo } from "../apps";
 import { startDnsServer } from "../dns";
-import { outputLines, reporter, type Reporter } from "../events";
+import { echo, outputLines, reporter, type Reporter } from "../events";
 import { freePort } from "../free-port";
+import { inert } from "../inert";
 import { once } from "../lifetime";
 import type { Proxy } from "../proxy";
 import type { Terrarium } from "../terrarium";
@@ -260,11 +261,11 @@ const start = (
   child.stderr.on("data", (chunk: Buffer) => {
     keep(chunk);
     errors(chunk);
-
-    if (LOG_LEVEL !== undefined) {
-      process.stderr.write(chunk);
-    }
   });
+
+  if (LOG_LEVEL !== undefined) {
+    echo(child.stderr);
+  }
 
   return {
     child,
@@ -487,7 +488,7 @@ const startCommandHost = async (
     report({ kind: "output", data: { stream: "stdout", line } });
 
     if (LOG_LEVEL !== undefined) {
-      process.stderr.write(`${line}\n`);
+      process.stderr.write(`${inert(line)}\n`);
     }
   });
 
