@@ -10,6 +10,7 @@ import {
   type EventSummary,
   type TerrariumEvent
 } from "./events";
+import { inert } from "./inert";
 
 /**
  * A failing Vitest test that brings its own evidence: what went wrong in the sandbox while it ran. Each test drops a mark in the sandbox's event log as it starts, labelled with its full name, and a test that fails gets the failed requests, refused PLC operations, crashes and stderr lines since that mark added to its errors, so the default reporter prints them beside the assertion and the JSON and JUnit reports keep them. A test that passes adds nothing.
@@ -176,11 +177,14 @@ const evidenceIn = async (
 };
 
 /** What went wrong in the sandbox during a failed test, as an error: Vitest adds an error thrown by a test's `onTestFailed` to its others, which the reporters print and keep as they do the assertion's. An annotation can't be added once a test has failed. Without a stack, since where it was made says nothing about the test. */
-const evidenceError = (message: string): Error =>
-  Object.assign(new Error(message), {
+const evidenceError = (seen: string): Error => {
+  const message = inert(seen);
+
+  return Object.assign(new Error(message), {
     name: "TerrariumEvents",
     stack: `TerrariumEvents: ${message}`
   });
+};
 
 /**
  * Give each test that fails the sandbox's account of what went wrong while it ran. Call it once, in a setup file or at the top of a test file: each test then drops a mark labelled with its full name in every sandbox open in this process as it starts (one it opens itself isn't read), and in the one whose control API is at `url` when given (as a sandbox `terrarium start`, `terrarium run` or the Vite plugin started); a test that fails gets what each saw since its mark added to its errors. With no sandbox open and no `url`, it does nothing.

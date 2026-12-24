@@ -23,6 +23,7 @@ import {
   refuse,
   type Unowned
 } from "./hosts";
+import { inert } from "./inert";
 
 /**
  * This process, pointed at a running sandbox: every request it makes to the sandbox's addresses goes to the sandbox's control API, and Jetstream connections to its local Jetstream, while everything else goes where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine. What `@saeris/terrarium/register` and the Vite plugin do to the process they're in.
@@ -345,7 +346,11 @@ const install = async (
 
         if (!answer.headers.has(PROXY_UNOWNED_HEADER)) {
           if (!answer.ok) {
-            throw dnsError(name, "ESERVFAIL", `: ${await answer.text()}`);
+            throw dnsError(
+              name,
+              "ESERVFAIL",
+              `: ${inert(await answer.text())}`
+            );
           }
 
           const records =
@@ -368,7 +373,9 @@ const install = async (
 
       if (refusing()) {
         console.error(
-          `Terrarium refused a DNS lookup of ${name}, which it doesn't own.`
+          inert(
+            `Terrarium refused a DNS lookup of ${name}, which it doesn't own.`
+          )
         );
 
         throw dnsError(name, "EREFUSED");

@@ -4,13 +4,24 @@ import {
   readFileSync,
   writeFileSync
 } from "node:fs";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { styleText } from "node:util";
+import * as v from "valibot";
 import { PRIVATE_FILE } from "./files";
+import { inert } from "./inert";
+import {
+  redactHeaders,
+  redactQuery,
+  redactText,
+  schemeOf,
+  withoutTokens
+} from "./redact";
 
 /**
  * The sandbox's event log: one stream of what happened in it, for a person or an agent finding out why something went wrong without instrumenting anything. Every request the sandbox routes, with where it came from and went, its status, and why it was refused; each component starting, stopping and what it prints; the PLC directory's operations; what each host's firehose said and what Jetstream did with it; and marks a test drops in. Always on, and recorded where requests already pass, so looking doesn't change what's looked at.
  *
- * Each event is small and has a `seq`, so a reader asks for what it needs (since a mark, failures only, one component) and gets one line each, and only the event it asks for by `seq` comes with its headers and the body of a refusal. Secrets are never kept: a token, cookie, DPoP proof or client assertion is noted as there, with a JWT's claims, never itself.
+ * Each event is small and has a `seq`, so a reader asks for what it needs (since a mark, failures only, one component) and gets one line each, and only the event it asks for by `seq` comes with its headers and the body of a refusal. Secrets are taken out before an event is kept, wherever it came from (`clean`, and `./redact`): a token, cookie, DPoP proof or client assertion is noted as there, with a JWT's claims, never itself.
  */
 
 /** What an event can be about. */
@@ -70,7 +81,7 @@ export interface Auth {
 
 export interface RequestData {
   readonly method: string;
-  /** Its origin and path. The query is in its detail, with anything secret in it taken out. */
+  /** Its origin and path, with a token in the path taken out. The query is in its detail, likewise. */
   readonly url: string;
   /** The XRPC method, when it's a call to one. */
   readonly xrpc?: string;
@@ -85,12 +96,15 @@ export interface RequestData {
   readonly lookup?: { readonly name: string; readonly did: string | null };
 }
 
-/** What only an event asked for by `seq` has: the headers each way, with secrets taken out, and the start of a refusal's body. */
+/** What only an event asked for by `seq` has: the query and the headers each way, with the values of those not known to be safe taken out, and why it was refused, in full. */
 export interface RequestDetail {
   readonly query?: Readonly<Record<string, string>>;
   readonly requestHeaders: Readonly<Record<string, string>>;
   readonly responseHeaders?: Readonly<Record<string, string>>;
+  /** The start of a refusal's body: of a JSON object, only its `error`, `message` and `error_description`, as JSON; of anything else, what it says, without the tokens in it. */
   readonly body?: string;
+  /** How many other fields a JSON refusal had, when it had any and could be read whole. */
+  readonly otherFields?: number;
 }
 
 export interface LifecycleData {
@@ -341,7 +355,9 @@ const reopen = (file: string): TerrariumEvent[] => {
           try {
             const parsed: unknown = JSON.parse(line);
 
-            return isEvent(parsed) ? [parsed] : [];
+            // Cleaned again, since an older Terrarium kept more than this one does.
+            // oxlint-disable-next-line eslint/no-use-before-define -- called only once the module has loaded.
+            return isEvent(parsed) ? [clean(parsed)] : [];
           } catch {
             // A line cut short when the sandbox was stopped mid-write.
             return [];
@@ -466,7 +482,8 @@ export const createEventLog = (file?: string): EventLog => {
   const keep = (event: NewEvent, seq: number): TerrariumEvent => {
     const { time = Date.now(), ...rest } = event;
     // `seq` and `time` first, where a reader of the JSON looks.
-    const recorded = { seq, time, ...rest } as TerrariumEvent;
+    // oxlint-disable-next-line eslint/no-use-before-define -- called only once the module has loaded.
+    const recorded = clean({ seq, time, ...rest });
     const entry = keptOf(recorded);
     const after = events.findLastIndex((each) => each.seq < seq) + 1;
 
@@ -561,7 +578,7 @@ export const createEventLog = (file?: string): EventLog => {
           ...(from !== undefined && { from }),
           to: trace.to,
           method: request.method,
-          url: `${url.origin}${url.pathname}`,
+          url: withoutTokens(`${url.origin}${url.pathname}`),
           phase: answered === undefined ? "waiting" : "answered",
           ...(seq !== undefined && { seq }),
           ms: now - (answered ?? time)
@@ -759,6 +776,13 @@ export const outputLines = (
   };
 };
 
+/** Print what a component does as it comes, on this process's stderr, as the settings that show a component's own logs ask: a line at a time, since a command GitHub's runner would read could be in two chunks. */
+export const echo = (from: Readable): void => {
+  createInterface({ input: from }).on("line", (line) => {
+    process.stderr.write(`${inert(line)}\n`);
+  });
+};
+
 /** What Miniflare hands a Worker's `console` output and `workerd`'s own messages to: each one reported, and still printed as Miniflare prints them, through `console`, so whatever manages this process's console (a test runner, which keeps a passing run quiet) still does. Written straight to the process's streams they went round it, and every Worker's warnings landed in every test run's output. */
 export const workerdLogs =
   (report: Reporter) =>
@@ -774,36 +798,14 @@ export const workerdLogs =
     // As Miniflare prints them when no one else takes them: errors and warnings in red.
     if (level === "error" || level === "warn") {
       // oxlint-disable-next-line eslint/no-console -- the Worker's own console, passed on to this process's as Miniflare passes it.
-      console.error(styleText("red", message, { stream: process.stderr }));
+      console.error(
+        styleText("red", inert(message), { stream: process.stderr })
+      );
     } else {
       // oxlint-disable-next-line eslint/no-console -- likewise.
-      console.log(message);
+      console.log(inert(message));
     }
   };
-
-/** Headers whose values are secret: their presence is kept, not their values. */
-const SECRET_HEADER =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|dpop)$|token|secret|password|key|signature|session/iu;
-
-/** Query parameters whose values may be secret, or let someone finish a sign-in. */
-const SECRET_PARAM =
-  /token|code|secret|password|assertion|key|sig|state|verifier|nonce|jwt/iu;
-
-const REDACTED = "[redacted]";
-
-const headersOf = (headers: Headers): Record<string, string> => {
-  const kept: Record<string, string> = {};
-
-  for (const [name, value] of headers) {
-    kept[name] = SECRET_HEADER.test(name)
-      ? name === "authorization"
-        ? `${value.split(" ")[0] ?? ""} ${REDACTED}`
-        : REDACTED
-      : value;
-  }
-
-  return kept;
-};
 
 /** A JWT's claims, unverified, or nothing if it isn't one. */
 export const claimsOf = (
@@ -852,12 +854,12 @@ export const claimsOf = (
 
 const authOf = (headers: Headers): Auth | undefined => {
   const authorization = headers.get("authorization");
-  const [scheme, token] = authorization?.split(" ") ?? [];
-  const claims = claimsOf(token);
+  const scheme = schemeOf(authorization);
+  const claims = claimsOf(authorization?.split(" ")[1]);
   const dpop = headers.get("dpop");
   const proof = claimsOf(dpop);
   const auth: Auth = {
-    ...(scheme !== undefined && scheme !== "" && { scheme }),
+    ...(scheme !== undefined && { scheme }),
     ...(claims && { token: claims }),
     ...(dpop !== null && {
       dpop: proof?.iat === undefined ? {} : { iat: proof.iat }
@@ -938,52 +940,223 @@ const assertionOf = (
   })();
 };
 
-/** An error's name and message, from a JSON body that has them. */
-const errorSchemaOf = (
-  text: string
-): { name?: string; message?: string } | undefined => {
+/** The fields XRPC and OAuth say why they refused in: all that's kept of a JSON refusal, since the rest can hand back what was refused. */
+const REASONS = ["error", "message", "error_description"] as const;
+
+const objectSchema = v.record(v.string(), v.unknown());
+
+/** Why a JSON object refused, and how many fields it has besides, or nothing if `text` isn't one. One cut short is looked through for the reasons, since it doesn't parse, and what else it had can't be counted. */
+const reasonsIn = (
+  text: string,
+  cut: boolean
+):
+  | {
+      readonly reasons: Partial<Record<(typeof REASONS)[number], string>>;
+      readonly others?: number;
+    }
+  | undefined => {
   // Only what looks like a JSON object is parsed: a parse that fails, on every plain-text refusal, costs more than the rest of recording.
   if (!text.trimStart().startsWith("{")) {
     return undefined;
   }
 
-  try {
-    const said: unknown = JSON.parse(text);
+  const reasons: Partial<Record<(typeof REASONS)[number], string>> = {};
 
-    if (typeof said !== "object" || said === null) {
-      return undefined;
+  try {
+    const said = v.parse(objectSchema, JSON.parse(text));
+    const names = Object.keys(said);
+
+    for (const name of names) {
+      const reason = REASONS.find((each) => each === name);
+      const value = said[name];
+
+      if (reason !== undefined && typeof value === "string") {
+        reasons[reason] = redactText(value);
+      }
     }
 
-    const name: unknown = Reflect.get(said, "error");
-    const message: unknown =
-      Reflect.get(said, "message") ?? Reflect.get(said, "error_description");
-
-    return {
-      ...(typeof name === "string" && { name }),
-      ...(typeof message === "string" && { message: message.slice(0, 500) })
-    };
+    return { reasons, others: names.length - Object.keys(reasons).length };
   } catch {
-    return undefined;
+    if (!cut) {
+      return undefined;
+    }
   }
+
+  for (const name of REASONS) {
+    const found = new RegExp(
+      `"${name}"\\s*:\\s*(?<value>"(?:[^"\\\\]|\\\\.)*")`,
+      "u"
+    ).exec(text)?.groups?.["value"];
+
+    if (found !== undefined) {
+      try {
+        reasons[name] = redactText(String(JSON.parse(found)));
+      } catch {
+        // Not a string JSON has.
+      }
+    }
+  }
+
+  return { reasons };
 };
+
+/** What's kept of a refusal's body: why it refused, and the body itself without what's secret in it. */
+const refusalIn = (
+  text: string,
+  cut: boolean
+): {
+  error: { readonly name?: string; readonly message?: string };
+  body: string;
+  otherFields?: number;
+} => {
+  const said = reasonsIn(text, cut);
+
+  if (said === undefined) {
+    const body = redactText(text);
+
+    return { error: { message: body.trim().slice(0, 300) }, body };
+  }
+
+  const { reasons, others = 0 } = said;
+  const { error: name, message = reasons.error_description } = reasons;
+
+  return {
+    error:
+      name === undefined && message === undefined
+        ? { message: "JSON with no reason in it" }
+        : {
+            ...(name !== undefined && { name }),
+            ...(message !== undefined && { message: message.slice(0, 500) })
+          },
+    body: JSON.stringify(reasons),
+    ...(others > 0 && { otherFields: others })
+  };
+};
+
+/** Whether a body that long was cut short as it was read. */
+const wasCut = (body: string): boolean => Buffer.byteLength(body) >= BODY_CAP;
 
 /** Why a response refused, from a copy of its body: an XRPC, OAuth or PLC error, or the start of whatever it said. */
 const refusalOf = async (
   response: Response
-): Promise<{ error: RequestData["error"]; body: string }> => {
+): Promise<ReturnType<typeof refusalIn>> => {
   const body = await readCapped(
     response.body ?? new ReadableStream(),
     BODY_CAP
   );
-  const error = errorSchemaOf(body);
 
-  return {
-    error:
-      error !== undefined && Object.keys(error).length > 0
-        ? error
-        : { message: body.trim().slice(0, 300) },
-    body
-  };
+  return refusalIn(body, wasCut(body));
+};
+
+const withoutScheme = ({ scheme: _, ...auth }: Auth): Auth => auth;
+
+/** A request's data, without what's secret in it: the same object when there's nothing to take out, as for nearly every request. */
+const cleanData = (data: RequestData): RequestData => {
+  const url = withoutTokens(data.url);
+  const { auth, error, lookup } = data;
+  const name = error?.name === undefined ? undefined : redactText(error.name);
+  const message = error?.message;
+  // An older Terrarium kept the start of a JSON refusal it found no reason in, whatever that was.
+  const said =
+    message === undefined
+      ? undefined
+      : message.startsWith("{")
+        ? refusalIn(message, true).error.message
+        : redactText(message);
+  const did = lookup?.did ? redactText(lookup.did) : lookup?.did;
+  // It took a key sent as the whole header for its scheme, too.
+  const schemed =
+    auth?.scheme === undefined ||
+    schemeOf(`${auth.scheme} token`) !== undefined;
+
+  return url === data.url &&
+    name === error?.name &&
+    said === message &&
+    did === lookup?.did &&
+    schemed
+    ? data
+    : {
+        ...data,
+        url,
+        ...(!schemed && { auth: withoutScheme(auth) }),
+        ...(error && {
+          error: {
+            ...(name !== undefined && { name }),
+            ...(said !== undefined && { message: said })
+          }
+        }),
+        ...(lookup && did !== undefined && { lookup: { ...lookup, did } })
+      };
+};
+
+const bodyOf = (text: string): Pick<RequestDetail, "body" | "otherFields"> => {
+  const { error: _, ...kept } = refusalIn(text, wasCut(text));
+
+  return kept;
+};
+
+/** A request's detail that wasn't worked out here, without what's secret in it: one read back from the file. */
+const cleanDetail = (
+  { query, requestHeaders, responseHeaders, body, ...rest }: RequestDetail,
+  url: string
+): RequestDetail => ({
+  ...(query && {
+    query: redactQuery(url, Object.entries(query))
+  }),
+  requestHeaders: redactHeaders(Object.entries(requestHeaders)),
+  ...(responseHeaders && {
+    responseHeaders: redactHeaders(Object.entries(responseHeaders))
+  }),
+  ...(body !== undefined && bodyOf(body)),
+  ...rest
+});
+
+/** An event without what's secret in it, whoever recorded it and whenever: every event the log keeps goes through here, on its way in and out of the file, so no part of the sandbox has to remember to. The same event when there's nothing to take out. */
+const clean = (event: TerrariumEvent): TerrariumEvent => {
+  switch (event.kind) {
+    case "request": {
+      const data = cleanData(event.data);
+      const { detail } = event;
+
+      return data === event.data && detail === undefined
+        ? event
+        : {
+            ...event,
+            data,
+            ...(detail && { detail: cleanDetail(detail, data.url) })
+          };
+    }
+    case "output": {
+      const line = redactText(event.data.line);
+
+      return line === event.data.line
+        ? event
+        : { ...event, data: { ...event.data, line } };
+    }
+    case "lifecycle": {
+      const { message } = event.data;
+
+      return message === undefined
+        ? event
+        : { ...event, data: { ...event.data, message: redactText(message) } };
+    }
+    case "plc": {
+      const { error } = event.data;
+
+      return error === undefined
+        ? event
+        : { ...event, data: { ...event.data, error: redactText(error) } };
+    }
+    // Terrarium's own words, DIDs and record keys, and a test's name.
+    case "firehose":
+    case "jetstream":
+    case "mark": {
+      return event;
+    }
+    default: {
+      return event satisfies never;
+    }
+  }
 };
 
 /** The refusals known by the error they name alone. */
@@ -1055,20 +1228,6 @@ export interface Trace {
   lookup?: RequestData["lookup"];
 }
 
-const queryOf = (url: URL): Record<string, string> | undefined => {
-  if (url.search === "") {
-    return undefined;
-  }
-
-  const query: Record<string, string> = {};
-
-  for (const [name, value] of url.searchParams) {
-    query[name] = SECRET_PARAM.test(name) ? REDACTED : value;
-  }
-
-  return query;
-};
-
 const XRPC = /^\/xrpc\/(?<nsid>[^/]+)$/u;
 
 /** A request's event as `observe` makes it, before it's recorded: each optional field of `RequestData` and the event there, and `undefined` when it has nothing. */
@@ -1106,6 +1265,7 @@ export const observe = async (
     answer: {
       error?: RequestData["error"];
       body?: string;
+      otherFields?: number;
       headers?: Headers;
       lookup?: RequestData["lookup"];
       claims?: Claims | undefined;
@@ -1150,13 +1310,16 @@ export const observe = async (
     const made = recorded as unknown as NewEvent;
 
     lazyDetail.set(made, () => {
-      const query = queryOf(url);
+      const { headers: given, body, otherFields } = answer;
 
       return {
-        ...(query && { query }),
-        requestHeaders: headersOf(headers),
-        ...(answer.headers && { responseHeaders: headersOf(answer.headers) }),
-        ...(answer.body !== undefined && { body: answer.body })
+        ...(url.search !== "" && {
+          query: redactQuery(url.pathname, url.searchParams)
+        }),
+        requestHeaders: redactHeaders(headers),
+        ...(given && { responseHeaders: redactHeaders(given) }),
+        ...(body !== undefined && { body }),
+        ...(otherFields !== undefined && { otherFields })
       };
     });
 
@@ -1177,9 +1340,9 @@ export const observe = async (
           claims: await assertion,
           error: {
             ...(error instanceof Error && { name: error.name }),
-            message: (error instanceof Error
-              ? error.message
-              : String(error)
+            // Before it's cut short, which could leave the start of a token that no longer looks like one.
+            message: redactText(
+              error instanceof Error ? error.message : String(error)
             ).slice(0, 500)
           }
         }))()
