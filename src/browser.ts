@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as v from "valibot";
 import type { Unowned } from "./hosts";
+import { inert } from "./inert";
 
 /**
  * A browser on the sandbox, for a person rather than a test: Chrome (or another Chromium) started in a profile of its own, using the sandbox's proxy and trusting the certificates it makes, so `https://<name>.terrarium.test` sign-in pages and `.internal` apps load as they would on the network. Nothing is installed on the machine, and the person's everyday profile is untouched. The sandbox can be on another machine on the LAN.
@@ -111,7 +112,7 @@ export const proxyOf = async (
 
   if (!response.ok) {
     throw new Error(
-      `The sandbox at ${control} has no proxy for browsers: ${await response.text()}`
+      `The sandbox at ${control} has no proxy for browsers: ${inert(await response.text())}`
     );
   }
 

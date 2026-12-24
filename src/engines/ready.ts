@@ -2,6 +2,7 @@
 import { clearTimeout, setTimeout } from "node:timers";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Miniflare } from "miniflare";
+import { inert } from "../inert";
 
 /**
  * How long anything Terrarium starts has to be ready: a group host, its console, and each Miniflare that runs a Cirrus account or a Worker group host. The reference PDS, which takes far longer to load, has a limit of its own (`READY_MS` in `./reference`).
@@ -79,6 +80,6 @@ export const lastPrinted = (): {
     said: () =>
       printed === ""
         ? " It printed nothing."
-        : ` The last it printed:\n${printed}`
+        : ` The last it printed:\n${inert(printed)}`
   };
 };

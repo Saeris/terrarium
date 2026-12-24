@@ -95,12 +95,18 @@ export const dohAnswer = (
   );
 };
 
-/** Addresses on this machine. The app under test and the sandbox's control API live here, so an interceptor refusing what Terrarium doesn't own lets these through. */
+/** An IPv4 address in 127.0.0.0/8, whole: `127.attacker.example` is a name anyone can register. */
+const LOOPBACK_V4 = /^127(?:\.\d{1,3}){3}$/u;
+
+/** `::1`, or an IPv4 address in 127.0.0.0/8 mapped into IPv6, which `URL` writes in hexadecimal: `[::ffff:127.0.0.1]` is `[::ffff:7f00:1]`. */
+const LOOPBACK_V6 = /^\[?::(?:1|ffff:7f[\da-f]{2}:[\da-f]{1,4})\]?$/u;
+
+/** Addresses on this machine. The app under test and the sandbox's control API live here, so an interceptor refusing what Terrarium doesn't own lets these through. Given a `URL`'s `hostname`, which has every other spelling of an address, such as `127.1` or `2130706433`, written out in full. */
 export const isLoopback = (hostname: string): boolean =>
   hostname === "localhost" ||
   hostname.endsWith(".localhost") ||
-  hostname.startsWith("127.") ||
-  hostname === "[::1]";
+  LOOPBACK_V4.test(hostname) ||
+  LOOPBACK_V6.test(hostname);
 
 /** The header carrying the address a request forwarded to the control API's `/_proxy` was really for. Here, not with the control API, so that what forwards from a Worker (`./worker`) loads none of Node. */
 export const PROXY_URL_HEADER = "x-terrarium-url";
@@ -108,7 +114,7 @@ export const PROXY_URL_HEADER = "x-terrarium-url";
 /** Set on the answer to a forwarded request the sandbox doesn't own, so the interceptor that forwarded it can send it where it was going instead. */
 export const PROXY_UNOWNED_HEADER = "x-terrarium-unowned";
 
-/** What an interceptor does with a request for an address Terrarium doesn't own: let it reach the network, as Mock Service Worker does by default, or refuse it, which proves what's under test never leaves the sandbox. */
+/** What an interceptor does with a request for an address Terrarium doesn't own: let it reach the network, as Mock Service Worker does by default, or refuse it, which catches what's under test reaching the network by mistake. It doesn't contain hostile code: it stops what the interceptor sees, and there are ways around each. */
 export type Unowned = "network" | "refuse";
 
 /** Say on stderr that a request was refused, since the app under test may swallow the failure, and return what was said. */
