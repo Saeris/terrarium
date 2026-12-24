@@ -218,9 +218,15 @@ describe("a Vitest global setup that starts the project's dev server", () => {
         host: "127.0.0.1",
         port: port + 40
       });
-      const { passed, printed } = await run();
+      const { passed, printed } = await run({
+        GITHUB_ACTIONS: "true",
+        FIXTURE_PRINTS: "\n::error::forged\n"
+      });
 
       expect(passed).toBe(false);
+      // What it printed goes in the job's log, which GitHub's runner reads for commands.
+      expect(printed).toContain(String.raw`\u003a:error::forged`);
+      expect(printed).not.toMatch(/^\s*::error::forged/mu);
       expect(printed).toContain(`Port ${String(port + 40)} is already in use`);
       await expect(isRunning(control)).resolves.toBe(false);
     },

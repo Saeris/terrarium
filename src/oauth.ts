@@ -1,4 +1,5 @@
 import type { Account } from "./terrarium";
+import { inert } from "./inert";
 
 /**
  * Approving an app's OAuth sign-in on an account's own PDS without a browser, as the person would on its page: what `signIn` from `@saeris/terrarium/playwright` does in a page, done over HTTP. Nothing here loads a sandbox, so a test process whose sandbox runs elsewhere imports it for free.
@@ -115,7 +116,7 @@ const onCirrus = async (
       ?.groups?.["said"] ?? refusal;
 
   throw new Error(
-    `${account.handle}'s PDS refused the sign-in: ${wordsOf(said)}`
+    `${account.handle}'s PDS refused the sign-in: ${inert(wordsOf(said))}`
   );
 };
 
@@ -175,7 +176,7 @@ const onReference = async (
   const cookies = jar();
   const { origin } = new URL(account.endpoint);
   const failed = async (step: string, response: Response): Promise<Error> => {
-    const body = (await response.text()).slice(0, 2000);
+    const body = inert((await response.text()).slice(0, 2000));
 
     return new Error(
       `${account.handle}'s PDS, the reference PDS (@atproto/pds ${await versionOf(sandbox, account.endpoint)}), refused ${step}: ${String(response.status)} ${body}. Terrarium approves there through the API the PDS's own sign-in page calls, which isn't public and may change between versions; signIn from @saeris/terrarium/playwright approves through the page itself.`

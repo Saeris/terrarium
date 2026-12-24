@@ -272,7 +272,7 @@ const createMcpServer = (url: string): McpServer => {
     "event",
     {
       description:
-        "One event in full, as JSON, by its seq (the number after # in events or events_summary). The only place a request's headers (secrets redacted) and the first 4 KB of a refusal's body appear: use it on a failure to see what the service that refused it said.",
+        "One event in full, as JSON, by its seq (the number after # in events or events_summary). The only place a request's query and headers (each value not known to be safe redacted) and what a refusal's body said appear: use it on a failure to see what the service that refused it said.",
       inputSchema: input<{ readonly seq: number }>(
         { seq: { type: "integer", minimum: 1, description: "Its seq." } },
         ["seq"]

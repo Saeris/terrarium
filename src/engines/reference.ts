@@ -10,8 +10,9 @@ import { clearTimeout, setTimeout } from "node:timers";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";
-import { outputLines, type Reporter } from "../events";
+import { echo, outputLines, type Reporter } from "../events";
 import { PortInUseError } from "../free-port";
+import { inert } from "../inert";
 import { once } from "../lifetime";
 import { temporaryDirectory } from "../temporary";
 import { helperEnv } from "./helper-env";
@@ -272,11 +273,11 @@ export const startReference = async ({
   child.stderr?.on("data", (chunk: Buffer) => {
     printed.add(chunk.toString("utf8"));
     errors?.(chunk);
-
-    if (LOG_LEVEL !== undefined) {
-      process.stderr.write(chunk);
-    }
   });
+
+  if (LOG_LEVEL !== undefined && child.stderr) {
+    echo(child.stderr);
+  }
 
   const exited = new Promise<number | null>((resolve) => {
     child.once("exit", resolve);
@@ -351,7 +352,7 @@ export const startReference = async ({
       report?.({ kind: "output", data: { stream: "stdout", line } });
 
       if (LOG_LEVEL !== undefined) {
-        process.stderr.write(`${line}\n`);
+        process.stderr.write(`${inert(line)}\n`);
       }
     });
     child.once("exit", (code) => {
