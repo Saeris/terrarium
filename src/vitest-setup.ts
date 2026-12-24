@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import type { TestProject } from "vitest/node";
+import { inert } from "./inert";
 
 /**
  * A project's dev server for its Vitest tests: `globalSetup` starts it in its sandbox before the first test, as `vite dev` does with the Terrarium plugin in its config, tells the tests where both are, and stops both after the last.
@@ -197,7 +198,9 @@ export const globalSetup =
       await stop(dev);
 
       throw new Error(
-        `Terrarium's globalSetup couldn't ready the dev server in ${cwd}: ${error instanceof Error ? error.message : String(error)}. It printed:\n${printed}`,
+        inert(
+          `Terrarium's globalSetup couldn't ready the dev server in ${cwd}: ${error instanceof Error ? error.message : String(error)}. It printed:\n${printed}`
+        ),
         { cause: error }
       );
     }

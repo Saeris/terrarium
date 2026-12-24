@@ -222,6 +222,18 @@ const lineOf = (line: string): unknown => {
   }
 };
 
+/** Write the file whole: since when it has kept everything, and what it keeps. */
+const writeWhole = (
+  file: string,
+  since: number,
+  kept: readonly Logged[]
+): void => {
+  writeFileSync(
+    file,
+    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join("")
+  );
+};
+
 /** What `file` kept, its last `RETAIN` events, written back as only those, or a new file. */
 const reopen = (file: string): { since: number; kept: Logged[] } => {
   const [first = "", ...rest] = existsSync(file)
@@ -240,10 +252,7 @@ const reopen = (file: string): { since: number; kept: Logged[] } => {
       : parsed.output.since
     : Date.now() * 1000 - STARTING;
 
-  writeFileSync(
-    file,
-    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join("")
-  );
+  writeWhole(file, since, kept);
 
   return { since, kept };
 };
@@ -289,6 +298,15 @@ export const createJetstream = (
   let last = events.at(-1)?.event.time_us ?? 0;
   let next = (events.at(-1)?.seq ?? 0) + 1;
   let dropped = false;
+  /** Events in the file since it was last written whole. */
+  let written = events.length;
+
+  /** Since when everything is kept: the oldest event's time, once one before it was dropped. */
+  const since = (): number => {
+    const oldest = events[first];
+
+    return dropped && oldest ? oldest.event.time_us : keptSince;
+  };
 
   /** Microseconds since the epoch, never repeating and never going back: it's every subscriber's cursor. */
   const now = (): number => {
@@ -311,11 +329,6 @@ export const createJetstream = (
     next += 1;
     events.push(logged);
 
-    if (file !== undefined) {
-      // One at a time, in order, and on disk before anyone hears of it: the sandbox can be stopped at any moment.
-      appendFileSync(file, `${JSON.stringify(logged)}\n`);
-    }
-
     if (events.length - first > RETAIN) {
       first = events.length - RETAIN;
       dropped = true;
@@ -323,6 +336,19 @@ export const createJetstream = (
       if (first >= TRIM) {
         events.splice(0, first);
         first = 0;
+      }
+    }
+
+    if (file !== undefined) {
+      // On disk before anyone hears of it: the sandbox can be stopped at any moment. Written whole again once it's twice what's kept, as the event log's is, so it never grows past that; otherwise one at a time, in order.
+      if (written >= RETAIN * 2) {
+        const kept = events.slice(first);
+
+        writeWhole(file, since(), kept);
+        written = kept.length;
+      } else {
+        appendFileSync(file, `${JSON.stringify(logged)}\n`);
+        written += 1;
       }
     }
 
@@ -668,7 +694,7 @@ export const createJetstream = (
       return {
         floor: oldest?.seq ?? next,
         next,
-        since: dropped && oldest ? oldest.event.time_us : keptSince
+        since: since()
       };
     },
     seqAt(time) {

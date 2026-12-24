@@ -9,6 +9,7 @@ import {
   type TerrariumPlugin
 } from "./config";
 import type { Interception } from "./intercept";
+import { inert } from "./inert";
 import type { Inside } from "./outside";
 import type { Server } from "./server";
 import {
@@ -330,7 +331,7 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
           });
 
           if (!added.ok) {
-            throw new Error(await added.text());
+            throw new Error(inert(await added.text()));
           }
 
           server.config.logger.info(
