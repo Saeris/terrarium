@@ -278,7 +278,7 @@ terrarium run "yarn dev"                        # or "vp test", or anything else
 terrarium run "yarn dev" --unowned refuse       # and keep it off the network
 ```
 
-It uses the sandbox already running at `--url` (`TERRARIUM_URL`, or the `--host` and `--port` it would start on) and leaves it running. With none there, it starts one for the command, from `--dir`, and stops it when the command ends. The command runs in a shell, so quote it as one argument; its output is its own, and it exits as the command did. Only Node processes are preloaded: a Worker under `wrangler dev` runs in `workerd`, which needs [Miniflare's outbound](#on-cloudflare-workers-with-miniflare).
+It uses the sandbox already running at `--url` (`TERRARIUM_URL`, or the `--host` and `--port` it would start on) and leaves it running. With none there, it starts one for the command, from `--dir`, and stops it when the command ends. The command runs in a shell, so quote it as one argument; its output is its own, and it exits as the command did. Only Node processes are preloaded: a Worker under `wrangler dev` runs in `workerd`, which needs [Miniflare's outbound](#on-cloudflare-workers-with-miniflare). So `--unowned refuse` catches a command that reaches the network by mistake, and [doesn't contain hostile code](#keeping-everything-off-the-network).
 
 ### In a Vite dev server
 
@@ -424,7 +424,7 @@ await page.goto(app.url); // with route(context, terrarium)
 
 ### Keeping everything off the network
 
-By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To prove a test never leaves the sandbox, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through.
+By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To catch a test that reaches for the network, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through, except from a Worker given `outbound` or started by `startWranglerApp`, where those are refused too.
 
 | Where                | How                                                              |
 | -------------------- | ---------------------------------------------------------------- |
@@ -434,6 +434,8 @@ By default, as with Mock Service Worker, what Terrarium doesn't own goes where i
 | `intercept`          | `intercept({ control, unowned: "refuse" })`                      |
 | Miniflare            | `outbound(terrarium, { unowned: "refuse" })`                     |
 | Wrangler             | `startWranglerApp(terrarium, { ...options, unowned: "refuse" })` |
+
+That catches a test that reaches the network by mistake. It doesn't contain hostile code: it doesn't cover a client that goes around the global `fetch` (the `undici` package's own `request` and `fetch`, a raw socket), a program that isn't Node, anything listening on another port of this machine, or, under Playwright, an address a server on this machine redirects the page to, which the browser follows by itself. To run code you don't trust, such as a stranger's pull request, limit what the machine it runs on can reach.
 
 Your app's own services are yours to answer, as with Mock Service Worker: a Playwright route or a handler of your own, registered after Terrarium's.
 
