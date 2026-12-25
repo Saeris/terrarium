@@ -2,7 +2,10 @@ import type { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { networkInterfaces } from "node:os";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
@@ -326,9 +329,7 @@ describe("a sandbox whose reference PDS stops", () => {
       () => {
         expect(unhandled).toEqual([]);
         expect(said).toHaveBeenCalledWith(
-          expect.stringContaining(
-            `lost https://${REFERENCE_HOST}'s firehose and couldn't reconnect`
-          )
+          expect.stringContaining("pds:reference stopped on its own")
         );
       },
       { timeout: 5000 }
@@ -338,4 +339,41 @@ describe("a sandbox whose reference PDS stops", () => {
       (await terrarium.fetch(new Request(`${terrarium.plcUrl}/_health`))).status
     ).toBe(200);
   }, 60_000);
+});
+
+// A port found free before the PDS is started has to stay free for as long as it loads, over a minute on a busy runner, while other test files' sandboxes look for ports too, and Terrarium in one can't know what another has been given. Nothing outside a sandbox in memory asks for its PDS by port, so the PDS takes whichever is free as it binds.
+describe("a reference PDS in a sandbox that doesn't listen", () => {
+  it("starts whatever has taken the port it was last given", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "terrarium-reference-port-"));
+    const { ports } = await sandboxPorts();
+
+    try {
+      {
+        await using first = await createTerrarium({ dir, ports });
+
+        await first.createAccount({ name: "rae", engine: "reference" });
+      }
+
+      const { references } = JSON.parse(
+        await readFile(join(dir, "terrarium.json"), "utf8")
+      ) as { references: { reference: { port: number } } };
+      const taken = createServer();
+
+      taken.listen(references.reference.port, "127.0.0.1");
+      await once(taken, "listening");
+
+      try {
+        await using terrarium = await createTerrarium({ dir, ports });
+
+        expect(
+          (await terrarium.fetch(`https://${REFERENCE_HOST}/xrpc/_health`))
+            .status
+        ).toBe(200);
+      } finally {
+        taken.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }, 200_000);
 });

@@ -182,9 +182,10 @@ describe("apps kept in a file", () => {
   it("fails each request whose app couldn't be saved", async () => {
     const file = join(dir, "unwritable");
 
+    const apps = await createApps(terrarium, { file });
+
     await mkdir(file);
 
-    const apps = await createApps(terrarium, { file });
     const added = await Promise.allSettled([
       apps.add({ host: "one.internal", url: "http://127.0.0.1:1" }),
       apps.add({ host: "two.internal", url: "http://127.0.0.1:1" })

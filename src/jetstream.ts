@@ -191,6 +191,16 @@ const frameOf = (
   }
 };
 
+/** Where a frame is in its host's firehose, for asking to go on from there: nothing for one that doesn't say, such as an error. */
+export const seqOf = (frame: Uint8Array): number | undefined => {
+  const parsed = v.safeParse(
+    v.object({ seq: v.number() }),
+    frameOf(frame)?.body
+  );
+
+  return parsed.success ? parsed.output.seq : undefined;
+};
+
 /** A CBOR value as JSON: links as `{ $link }`, bytes as `{ $bytes }`, which is how Jetstream writes records. */
 const asJson = (value: unknown): unknown =>
   // oxlint-disable-next-line unicorn/prefer-structured-clone -- not a clone: the round trip runs the links' and bytes' `toJSON`, which structuredClone doesn't.
@@ -222,6 +232,18 @@ const lineOf = (line: string): unknown => {
   }
 };
 
+/** Write the file whole: since when it has kept everything, and what it keeps. */
+const writeWhole = (
+  file: string,
+  since: number,
+  kept: readonly Logged[]
+): void => {
+  writeFileSync(
+    file,
+    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join("")
+  );
+};
+
 /** What `file` kept, its last `RETAIN` events, written back as only those, or a new file. */
 const reopen = (file: string): { since: number; kept: Logged[] } => {
   const [first = "", ...rest] = existsSync(file)
@@ -240,10 +262,7 @@ const reopen = (file: string): { since: number; kept: Logged[] } => {
       : parsed.output.since
     : Date.now() * 1000 - STARTING;
 
-  writeFileSync(
-    file,
-    [{ since }, ...kept].map((line) => `${JSON.stringify(line)}\n`).join("")
-  );
+  writeWhole(file, since, kept);
 
   return { since, kept };
 };
@@ -289,12 +308,38 @@ export const createJetstream = (
   let last = events.at(-1)?.event.time_us ?? 0;
   let next = (events.at(-1)?.seq ?? 0) + 1;
   let dropped = false;
+  /** Events in the file since it was last written whole. */
+  let written = events.length;
+
+  /** Since when everything is kept: the oldest event's time, once one before it was dropped. */
+  const since = (): number => {
+    const oldest = events[first];
+
+    return dropped && oldest ? oldest.event.time_us : keptSince;
+  };
 
   /** Microseconds since the epoch, never repeating and never going back: it's every subscriber's cursor. */
   const now = (): number => {
     last = Math.max(Date.now() * 1000, last + 1);
 
     return last;
+  };
+
+  /** Call a subscriber's own function, and report what it throws rather than pass it on: to a PDS's firehose, which would stop reading the commit it's in, or to whatever is closing Jetstream. On stderr as well as in the event log, since it may be a test's `expect` that failed, which nothing else would say. */
+  const call = (theirs: () => void): void => {
+    try {
+      theirs();
+    } catch (error) {
+      const line = `A Jetstream listener threw: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`;
+
+      record?.({
+        kind: "output",
+        from: "jetstream",
+        failed: true,
+        data: { stream: "stderr", line }
+      });
+      console.error(line);
+    }
   };
 
   const deliver = ({ seq, event }: Logged): void => {
@@ -311,11 +356,6 @@ export const createJetstream = (
     next += 1;
     events.push(logged);
 
-    if (file !== undefined) {
-      // One at a time, in order, and on disk before anyone hears of it: the sandbox can be stopped at any moment.
-      appendFileSync(file, `${JSON.stringify(logged)}\n`);
-    }
-
     if (events.length - first > RETAIN) {
       first = events.length - RETAIN;
       dropped = true;
@@ -323,6 +363,19 @@ export const createJetstream = (
       if (first >= TRIM) {
         events.splice(0, first);
         first = 0;
+      }
+    }
+
+    if (file !== undefined) {
+      // On disk before anyone hears of it: the sandbox can be stopped at any moment. Written whole again once it's twice what's kept, as the event log's is, so it never grows past that; otherwise one at a time, in order.
+      if (written >= RETAIN * 2) {
+        const kept = events.slice(first);
+
+        writeWhole(file, since(), kept);
+        written = kept.length;
+      } else {
+        appendFileSync(file, `${JSON.stringify(logged)}\n`);
+        written += 1;
       }
     }
 
@@ -566,12 +619,14 @@ export const createJetstream = (
         filter,
         listener(event: JetstreamEvent, seq: number): void {
           delivered += 1;
-          listener(event, seq);
+          call(() => {
+            listener(event, seq);
+          });
         },
         end(): void {
           // oxlint-disable-next-line eslint/no-use-before-define -- how to stop is made from this subscriber, and Jetstream ends it only once it's subscribed.
           stop();
-          ended?.();
+          call(() => ended?.());
         }
       };
 
@@ -668,7 +723,7 @@ export const createJetstream = (
       return {
         floor: oldest?.seq ?? next,
         next,
-        since: dropped && oldest ? oldest.event.time_us : keptSince
+        since: since()
       };
     },
     seqAt(time) {

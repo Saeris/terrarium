@@ -765,11 +765,19 @@ for (const host of KINDS) {
               main: {
                 type: "permission-set",
                 title: "Posts",
+                detail: "Write posts as the group.",
                 permissions: [
                   { type: "permission", resource: "repo", collection: [POST] }
                 ]
               }
             }
+          };
+          /** The same set without its `detail`, which atproto lets a permission set leave out. */
+          const { detail: _, ...undetailed } = authPost.defs.main;
+          const authTerse = {
+            ...authPost,
+            id: "com.example.authTerse",
+            defs: { main: undetailed }
           };
           let terrarium: Terrarium;
           let browser: Browser;
@@ -789,7 +797,7 @@ for (const host of KINDS) {
               name: "lexicons",
               handle: "lexicons.example.dev"
             });
-            await terrarium.publishLexicons("lexicons", [authPost]);
+            await terrarium.publishLexicons("lexicons", [authPost, authTerse]);
             bob = await terrarium.createAccount({ name: "bob" });
             carol = await terrarium.createAccount({ name: "carol" });
             club = await terrarium.createGroup({
@@ -878,6 +886,25 @@ for (const host of KINDS) {
               said: await written.text()
             }).toMatchObject({ status: 200 });
           }, 120_000);
+
+          // An app's permission set is its author's to word, and atproto asks for no `detail`. The reference host fails to answer its console about such an app since 0.16.0 (8de8b58), and the console says the request has expired: expected to fail there, so this test says when it's mended.
+          it(
+            "signs in an app whose permission set has no detail",
+            { fails: host.kind === "command", timeout: 120_000 },
+            async () => {
+              const TERSE = "terse.example.internal";
+              const terse = mountApp(
+                terrarium,
+                TERSE,
+                `atproto include:${authTerse.id}`,
+                () => club.handle
+              );
+
+              await expect(
+                signInAsClub(bob, TERSE, terse)
+              ).resolves.toBeDefined();
+            }
+          );
 
           // Only a sign-in at the host makes a session as a group, so what the app stored of one is all a test has to see what the app may do as the group, or whether the host still honours it.
           it("lets a test act as the group with the session the app stored, held to what the member's role allows", async () => {

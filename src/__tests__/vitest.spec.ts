@@ -126,7 +126,8 @@ describe("a failing Vitest test's evidence", () => {
     let run: Run;
 
     beforeAll(async () => {
-      run = await runFixture(secret);
+      // As in a job on GitHub's runners, which read what's printed for commands.
+      run = await runFixture(secret, { GITHUB_ACTIONS: "true" });
     }, HOOK_MS);
 
     it("shows the refusal from the failing test's own window, and not the one from the test before it", () => {
@@ -159,7 +160,7 @@ describe("a failing Vitest test's evidence", () => {
       ).toBe("passed");
       // Its refusal is in no one's evidence: it happened before any failing test began.
       expect(run.printed).not.toContain(PASSES);
-      expect(run.evidence.size).toBe(5);
+      expect(run.evidence.size).toBe(6);
     });
 
     // A test that times out on a request the sandbox never answered has no failure in the log to show: what's still in flight is the evidence.
@@ -211,6 +212,16 @@ describe("a failing Vitest test's evidence", () => {
       expect(evidence).toContain(
         `Not only this test's: "the fixture > at the same time > runs alongside" ran at the same time, so some of these may be theirs.`
       );
+    });
+
+    // A refusal is quoted in the job's log, where the runner would take a command in it for the job's own.
+    it("prints nothing of a refusal that GitHub's runner would take for a command", () => {
+      expect(
+        run.evidence.get(
+          "the fixture fails after a refusal that reads as a workflow command"
+        )
+      ).toContain(String.raw`Nope: ##\u005berror]forged\r::error::forged`);
+      expect(run.printed).not.toMatch(/##\[error\]|[\r\n]\s*::error::forged/u);
     });
 
     it("never prints a token or a cookie, only a JWT's claims", () => {

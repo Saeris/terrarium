@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import * as v from "valibot";
 import type { Plugin, PluginOption } from "vite";
 import type { Unowned } from "./hosts";
+import { inert } from "./inert";
 import type { ServerOptions } from "./server";
 import type { Invitation, InviteOptions, Share } from "./share";
 import type {
@@ -59,7 +60,7 @@ export interface TerrariumConfig extends ServerOptions {
   readonly referencePdses?: readonly string[];
   /** Groups by name, made on the sandbox's group host (`groupHost`) if they aren't there yet, once the accounts are. One that's already there is left as it is. */
   readonly groups?: Readonly<Record<string, GroupConfig>>;
-  /** What the dev server's requests to addresses the sandbox doesn't own do: `"network"` (the default) or `"refuse"`. */
+  /** What the dev server's requests to addresses the sandbox doesn't own do: `"network"` (the default) or `"refuse"`. Only its own: the sandbox's proxy, which browsers use, still sends them on, unless `terrarium run` started the sandbox, whose proxy then does as its command does. */
   readonly unowned?: Unowned;
   /**
    * Where the dev server goes inside the sandbox, such as `myapp.internal`, as `terrarium apps add` puts an app in: once it's listening, every PDS reaches it there, as an OAuth client's metadata has to be reached, and so does every browser on the sandbox's proxy. A browser outside the sandbox still opens it at the dev server's own address, where the redirects of signing in are translated. At the address it listens on, so a sandbox on another machine reaches it only through `terrarium apps add` with this machine's LAN address. Taken out again when the dev server closes.
@@ -99,6 +100,8 @@ export type TerrariumPlugin = Plugin<{
   readonly options: TerrariumConfig;
   /** Once a dev server that's listening has gone inside the sandbox at `app`, or has failed to, which it says in its log. */
   readonly entered: () => Promise<void>;
+  /** Where the control API of the dev server's sandbox is, once there is one: started on a free port, or found running, it isn't always where the options say. */
+  readonly control: () => Promise<string | undefined>;
   readonly share: Sharing;
 }>;
 
@@ -152,7 +155,7 @@ const referencePdsesOn = async (
 
   if (!started.ok) {
     throw new Error(
-      `Terrarium couldn't start the reference PDS${names.length > 1 ? "es" : ""} ${names.join(", ")}: ${await started.text()}`
+      `Terrarium couldn't start the reference PDS${names.length > 1 ? "es" : ""} ${names.join(", ")}: ${inert(await started.text())}`
     );
   }
 };
@@ -186,7 +189,7 @@ const accountsOn = async (
 
   if (made && !made.ok) {
     throw new Error(
-      `Terrarium couldn't make ${missing.map(([name]) => name).join(", ")}: ${await made.text()}`
+      `Terrarium couldn't make ${missing.map(([name]) => name).join(", ")}: ${inert(await made.text())}`
     );
   }
 
@@ -229,7 +232,7 @@ const writeRecords = async (
 
     if (!seeded.ok) {
       throw new Error(
-        `Terrarium refused ${name}'s records: ${await seeded.text()}`
+        `Terrarium refused ${name}'s records: ${inert(await seeded.text())}`
       );
     }
   }
@@ -245,7 +248,9 @@ const writeGroupRecords = async (
     const found = await call(url, `/groups/${name}`);
 
     if (!found.ok) {
-      throw new Error(`There's no group called ${name}: ${await found.text()}`);
+      throw new Error(
+        `There's no group called ${name}: ${inert(await found.text())}`
+      );
     }
 
     return v.parse(groupSchema, await found.json());
@@ -260,7 +265,7 @@ const writeGroupRecords = async (
 
     if (!seeded.ok) {
       throw new Error(
-        `Terrarium refused ${name}'s records: ${await seeded.text()}`
+        `Terrarium refused ${name}'s records: ${inert(await seeded.text())}`
       );
     }
   }
@@ -277,7 +282,7 @@ const publishLexicons = async (
 
     if (!published.ok) {
       throw new Error(
-        `Terrarium refused ${name}'s lexicons: ${await published.text()}`
+        `Terrarium refused ${name}'s lexicons: ${inert(await published.text())}`
       );
     }
   }
@@ -305,7 +310,7 @@ const makeGroups = async (
 
   if (!made.ok) {
     throw new Error(
-      `Terrarium couldn't make the group${missing.length > 1 ? "s" : ""} ${missing.map(([name]) => name).join(", ")}: ${await made.text()}`
+      `Terrarium couldn't make the group${missing.length > 1 ? "s" : ""} ${missing.map(([name]) => name).join(", ")}: ${inert(await made.text())}`
     );
   }
 };

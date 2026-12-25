@@ -10,7 +10,7 @@ import { http } from "msw/http";
 import { setupServer } from "msw/node";
 import { ws } from "msw/ws";
 import * as v from "valibot";
-import { PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./control";
+import { healthOf, PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./control";
 import { JETSTREAM_SOCKETS } from "./jetstream-socket";
 import {
   dohHandle,
@@ -23,6 +23,7 @@ import {
   refuse,
   type Unowned
 } from "./hosts";
+import { inert } from "./inert";
 
 /**
  * This process, pointed at a running sandbox: every request it makes to the sandbox's addresses goes to the sandbox's control API, and Jetstream connections to its local Jetstream, while everything else goes where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine. What `@saeris/terrarium/register` and the Vite plugin do to the process they're in.
@@ -167,17 +168,14 @@ export const intercept = async ({
     url.hostname !== sandbox.hostname;
 
   try {
-    const healthy = await fetch(`${control}/health`).catch((error: unknown) => {
+    const healthy = await healthOf(control).catch((error: unknown) => {
       throw new Error(
         `Terrarium found no sandbox at ${control} (${String(error)}). Start one with \`terrarium start\`, or set TERRARIUM_URL.`,
         { cause: error }
       );
     });
     // A sandbox that isn't listening, such as the one a reference PDS reaches through a private control API, has no Jetstream port to pipe to.
-    const reported = v.parse(
-      v.object({ local: v.optional(v.object({ jetstream: v.string() })) }),
-      await healthy.json()
-    ).local?.jetstream;
+    const reported = healthy.local?.jetstream;
     // At the host this process reached the sandbox by: one it reports for itself may be an address only it can use, such as 0.0.0.0.
     const jetstreamUrl = reported === undefined ? undefined : new URL(reported);
 
@@ -359,7 +357,11 @@ export const intercept = async ({
 
         if (!answer.headers.has(PROXY_UNOWNED_HEADER)) {
           if (!answer.ok) {
-            throw dnsError(name, "ESERVFAIL", `: ${await answer.text()}`);
+            throw dnsError(
+              name,
+              "ESERVFAIL",
+              `: ${inert(await answer.text())}`
+            );
           }
 
           const records =
@@ -382,7 +384,9 @@ export const intercept = async ({
 
       if (unowned === "refuse") {
         console.error(
-          `Terrarium refused a DNS lookup of ${name}, which it doesn't own.`
+          inert(
+            `Terrarium refused a DNS lookup of ${name}, which it doesn't own.`
+          )
         );
 
         throw dnsError(name, "EREFUSED");

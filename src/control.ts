@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import * as v from "valibot";
 import type { Apps } from "./apps";
 import {
@@ -6,7 +7,12 @@ import {
   formatSummary,
   type EventQuery
 } from "./events";
-import { isLoopback, PROXY_UNOWNED_HEADER, PROXY_URL_HEADER } from "./hosts";
+import {
+  isLoopback,
+  PLC_HOST,
+  PROXY_UNOWNED_HEADER,
+  PROXY_URL_HEADER
+} from "./hosts";
 import type { Proxy } from "./proxy";
 import type { Account, Group, ReferencePds, Terrarium } from "./terrarium";
 import { together } from "./together";
@@ -29,21 +35,58 @@ import { together } from "./together";
  * - `POST /jetstream/pause`, `POST /jetstream/resume`: hold events back, then release them, as a relay that falls behind and catches up.
  * - `POST /jetstream/ignore/:name`, `POST /jetstream/heed/:name`: stop carrying an account's events, then start again, as a relay that drops a PDS.
  * - `GET /apps`, `POST /apps` `{ host, url }`, `DELETE /apps/:host`: apps running elsewhere on the LAN, put inside the sandbox at a `.internal` host.
- * - `GET /proxy`: the proxy for browsers' port, and what Chrome needs to trust its certificates.
+ * - `GET /proxy`: the proxy for browsers' port, what Chrome needs to trust its certificates, and what it does with a request for anywhere the sandbox doesn't own: `unowned`, `"network"` or `"refuse"`.
  * - `GET /events?since&until&kind&component&failed&expected&limit&format=text`: the event log, filtered, the latest 50 by default, without bodies or headers.
  * - `GET /events/summary?since&until&component&format=text`: how many of each, how many requests failed, how many were refused as the protocol expects, and the latest failures.
  * - `GET /events/:seq`: one event in full, with its headers and the start of a refusal's body.
  * - `POST /events/marks` `{ label }`: a mark, to read since.
  * - `GET /health`
+ *
+ * A body is JSON, sent as `application/json`. Nothing asks who a caller is, so what a web page's requests say of themselves is what keeps pages out: see `turnedAway`.
  */
 
 /** What a running server adds to the sandbox, for the control API to manage. */
 export interface ControlOptions {
+  /** Where it was told to listen, which it answers at when that's a name: any other name but `localhost` is refused. */
+  readonly host?: string;
   readonly apps?: Apps;
-  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca">;
+  readonly proxy?: Pick<Proxy, "url" | "spki" | "ca" | "unowned">;
   /** Who the requests forwarded to `/_proxy` come from, in the event log: `preload` when left out, as any preloaded process's do. */
   readonly from?: string;
 }
+
+/** The part of what `GET /health` answers that every sandbox's does and nothing else's would. */
+const healthSchema = v.object({
+  plc: v.literal(`https://${PLC_HOST}`),
+  jetstream: v.string(),
+  accounts: v.number(),
+  /** Left out by one that isn't listening. */
+  local: v.optional(v.object({ plc: v.string(), jetstream: v.string() }))
+});
+
+/** How long a sandbox has to say it's there: longer than one was seen to be too busy to answer, and no longer, since what never answers isn't one. */
+const HEALTH_MS = 10_000;
+
+/** What the sandbox whose control API is at `url` says of itself. Rejects when nothing answers there in time, or what does isn't a sandbox. */
+export const healthOf = async (
+  url: string
+): Promise<v.InferOutput<typeof healthSchema>> => {
+  const response = await fetch(`${url}/health`, {
+    signal: AbortSignal.timeout(HEALTH_MS)
+  });
+  const said = v.safeParse(
+    v.pipe(v.string(), v.parseJson(), healthSchema),
+    await response.text()
+  );
+
+  if (!response.ok || !said.success) {
+    throw new Error(
+      `what answers there, with a ${String(response.status)}, isn't a Terrarium sandbox's control API`
+    );
+  }
+
+  return said.output;
+};
 
 const newAccountSchema = v.object({
   name: v.string(),
@@ -406,6 +449,72 @@ const proxy = async (
   );
 };
 
+/** Whether the control API answers a caller that reached it at `hostname`: an IP address, `localhost`, or `own`, the name it was told to listen at. Any other name may be a web page's own, made to resolve here so that the page's browser takes the control API for the page's server and lets it read every answer (DNS rebinding). Nobody can do that with an address, and every browser takes `localhost` to be this machine. Not `isLoopback`, which takes any name that starts with `127.`. */
+const answersAt = (hostname: string, own: string | undefined): boolean =>
+  isIP(hostname.replaceAll(/^\[|\]$/gu, "")) !== 0 ||
+  hostname === "localhost" ||
+  hostname.endsWith(".localhost") ||
+  hostname === own?.toLowerCase();
+
+/**
+ * Why a request isn't answered at all, or undefined when it is. The control API has no password, and gives out every account's, so a web page open on this machine could read and change the sandbox if it were let in: a page can't help saying the name it reached this by, the site it's from, and the type of a body it's allowed to send without asking.
+ *
+ * What's forwarded to `/_proxy` carries the headers of the request it stands for, whose origin and type are for the PDS it's addressed to to judge, so only its host is checked. A page can't send one: that takes `PROXY_URL_HEADER`, which a browser asks leave to send to another origin first, and is never given it here.
+ */
+const turnedAway = async (
+  request: Request,
+  area: string | undefined,
+  own: string | undefined
+): Promise<Response | undefined> => {
+  const here = new URL(request.url).origin.replace("//0.0.0.0", "//127.0.0.1");
+  // HTTP/1.1 requires one, so a request without it is one made in this process, or by no browser.
+  const host = request.headers.get("host");
+  const reached = host === null ? here : `http://${host}`;
+
+  if (
+    host !== null &&
+    !(URL.canParse(reached) && answersAt(new URL(reached).hostname, own))
+  ) {
+    return problem(
+      `Terrarium's control API doesn't answer at the name "${host}", which could be a web page's own: use localhost or its machine's IP address instead (${here}).`,
+      403
+    );
+  }
+
+  if (area === "_proxy") {
+    return undefined;
+  }
+
+  const origin = request.headers.get("origin");
+  const site = request.headers.get("sec-fetch-site");
+
+  if (
+    (origin !== null && origin !== new URL(reached).origin) ||
+    site === "cross-site" ||
+    site === "same-site"
+  ) {
+    return problem(
+      `Terrarium's control API doesn't answer web pages of another origin${origin === null ? "" : ` (${origin})`}: ask it from a test, a server or the command line.`,
+      403
+    );
+  }
+
+  const type = request.headers.get("content-type");
+
+  if (
+    type?.split(";")[0]?.trim().toLowerCase() !== "application/json" &&
+    // From a copy, since a body with nothing in it is no body.
+    (await request.clone().arrayBuffer()).byteLength > 0
+  ) {
+    return problem(
+      `Terrarium's control API takes JSON, sent with \`content-type: application/json\`, not ${type ?? "a body of no type"}.`,
+      415
+    );
+  }
+
+  return undefined;
+};
+
 /** Whether whoever asked is on this machine, by the host they reached the control API at: where a group host is for them, since it listens at `127.0.0.1` alone. */
 const onThisMachine = (request: Request): boolean => {
   const host = request.headers.get("host");
@@ -432,11 +541,17 @@ const reachableBy = (request: Request): ((address: string) => string) => {
 export const control =
   (
     terrarium: Terrarium,
-    { apps, proxy: browsers, from = "preload" }: ControlOptions = {}
+    { host, apps, proxy: browsers, from = "preload" }: ControlOptions = {}
   ) =>
   async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     const [, area, name, sub] = pathname.split("/");
+    const refused = await turnedAway(request, area, host);
+
+    if (refused) {
+      return refused;
+    }
+
     const reachable = reachableBy(request);
     const shown = (account: Account): Account =>
       account.local === undefined
@@ -496,7 +611,8 @@ export const control =
         return json({
           port: Number(new URL(browsers.url).port),
           spki: browsers.spki,
-          ca: browsers.ca
+          ca: browsers.ca,
+          unowned: browsers.unowned
         });
       }
 
