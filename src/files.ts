@@ -1,6 +1,49 @@
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as v from "valibot";
+
+/** The mode of a file only this user may read, as one that holds keys, passwords or what was signed in with has to be. Windows has no such modes, and takes this for an ordinary file: who may read it there is its directory's access list's to say. */
+export const PRIVATE_FILE = 0o600;
+
+/** What Terrarium itself keeps at the top of a state directory. */
+const STATE_FILES = [
+  "terrarium.json",
+  "plc.json",
+  "proxy.json",
+  "apps.json",
+  "events.jsonl",
+  "jetstream.jsonl"
+];
+
+/** Make a file or directory that may be there this user's alone. One that's another user's, as in a volume mounted into a container, can't be, and is used all the same, once that's been said. */
+export const makePrivate = async (
+  path: string,
+  mode = PRIVATE_FILE
+): Promise<void> => {
+  try {
+    await chmod(path, mode);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return;
+    }
+
+    console.error(
+      `Terrarium couldn't keep ${path} from this machine's other users, who may be able to read the sandbox's keys and passwords: ${String(error)}`
+    );
+  }
+};
+
+/** Make a sandbox's state directory, or open one there already, readable by this user alone. That covers everything in it, what the engines write included: nobody else can reach a file inside, whatever its own mode. Terrarium's own files are private themselves too, for when they're copied out, those an older version left readable among them. */
+export const openStateDirectory = async (dir: string): Promise<void> => {
+  await mkdir(dir, { recursive: true });
+  await makePrivate(dir, 0o700);
+  await Promise.all(
+    STATE_FILES.flatMap((name) => [name, `${name}.tmp`]).map(async (name) =>
+      makePrivate(join(dir, name))
+    )
+  );
+};
 
 /** A save waiting for the one before it to finish: every save of the file asked for meanwhile joins it, and it writes what the last of them asks for. */
 interface Waiting {
@@ -60,7 +103,7 @@ const write = async (
   waiting.delete(file);
 
   try {
-    await writeFile(`${file}.tmp`, turn.contents());
+    await writeFile(`${file}.tmp`, turn.contents(), { mode: PRIVATE_FILE });
     await renameOver(`${file}.tmp`, file);
   } finally {
     // A save asked for since waits for this one, so with none waiting this was the last.
@@ -71,7 +114,7 @@ const write = async (
 };
 
 /**
- * Replace a file with what `contents` gives, written whole beside it and renamed into place, so the file is always a whole state. Saves of one file take turns: a save asked for while another is under way waits for it, and every save asked for meanwhile shares that one write, which calls `contents` once its turn comes, so the file ends with every change, and a burst of changes costs at most two writes rather than one each. Each caller hears whether the write carrying its change failed.
+ * Replace a file with what `contents` gives, readable by this user alone, written whole beside it and renamed into place, so the file is always a whole state. Saves of one file take turns: a save asked for while another is under way waits for it, and every save asked for meanwhile shares that one write, which calls `contents` once its turn comes, so the file ends with every change, and a burst of changes costs at most two writes rather than one each. Each caller hears whether the write carrying its change failed.
  */
 export const replaceFile = async (
   file: string,

@@ -7,6 +7,9 @@
 import { registerHooks } from "node:module";
 import { EXIT_PORT_IN_USE } from "./engines/reference-names";
 
+// What it writes is its accounts' keys, sessions and password hashes: this user's alone to read. Windows has no such modes, and ignores it.
+process.umask(0o077);
+
 /** The two modules that make a path from a DID, whose colons Windows won't have in a file name. */
 const NAMES_PATHS_BY_DID =
   /\/@atproto\/pds\/dist\/(?:actor-store\/actor-store|disk-blobstore)\.js$/u;

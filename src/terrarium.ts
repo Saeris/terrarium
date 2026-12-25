@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 // Not the globals, which a test's fake timers take the place of in this process.
@@ -28,7 +28,7 @@ import {
   type TerrariumEvent,
   type Trace
 } from "./events";
-import { checked, readJson, replaceFile } from "./files";
+import { checked, openStateDirectory, readJson, replaceFile } from "./files";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import type { GroupHostEngine } from "./engines/group-host";
 import {
@@ -778,7 +778,7 @@ export const createTerrarium = async ({
   unmade.use(directory);
 
   if (dir) {
-    await mkdir(dir, { recursive: true });
+    await openStateDirectory(dir);
     directory.use(await lockDirectory(dir));
   }
 

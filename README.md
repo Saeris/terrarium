@@ -128,7 +128,7 @@ A suite that isn't Node's, such as Go's, Python's or a script with `curl`, reach
   shell: bash
 ```
 
-When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password, while [the file has its secrets taken out](#the-event-log), though not the run's URLs, handles and DIDs:
+When a run goes red, a failing test's output carries what went wrong in the sandbox during it if [`evidence`](#a-failing-tests-evidence) is in a Vitest setup file. Beyond that, a sandbox keeps nothing on disk without a state directory: given one (`createTerrarium({ dir })`, `--dir`, or the Vite plugin's `dir`; `terrarium start` and `terrarium run` use `.terrarium`), it keeps its last 10,000 events in `events.jsonl` there, one JSON event a line. Upload that file alone when a job fails, since the directory around it holds every account's keys and password, and is readable only by the user who started the sandbox (except on Windows, where who can read it is up to the folder it's in), while [the file has its secrets taken out](#the-event-log), though not the run's URLs, handles and DIDs:
 
 ```yaml
 - uses: actions/upload-artifact@v7
@@ -299,7 +299,7 @@ await intercept({ control: "http://127.0.0.1:2580", unowned: "refuse" }); // in 
 using interception = await intercept({ control }); // or until the end of a scope
 ```
 
-A second call for the same sandbox changes nothing, its `unowned` included, so a setup file can run for every test file, and letting it go leaves the first in place. One for another sandbox throws, since a process is pointed at one at a time.
+A second call for the same sandbox shares the first's interception, so a setup file can run for every test file, and the process stays pointed at the sandbox until every caller has let go. `"refuse"` wins: from when any caller asks for it, what the sandbox doesn't own is refused for the whole process, whoever asked first and for what, until every caller that asked for it has let go. So a setup file that asks for it keeps a suite off the network under `terrarium run "vp test"` too, whose preload lets everything else out. A call for another sandbox throws, since a process is pointed at one at a time.
 
 Or let `terrarium run` do both, in one shell:
 

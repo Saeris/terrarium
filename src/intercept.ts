@@ -28,7 +28,7 @@ import { inert } from "./inert";
 /**
  * This process, pointed at a running sandbox: every request it makes to the sandbox's addresses goes to the sandbox's control API, and Jetstream connections to its local Jetstream, while everything else goes where it always did, or, with `unowned: "refuse"`, fails unless it's to this machine. What `@saeris/terrarium/register` and the Vite plugin do to the process they're in.
  *
- * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS, and domains' `_lexicon` records. Once per process: a second call for the same sandbox, such as the Vite plugin's in a dev server `terrarium run` already preloaded, leaves the first in place, with its `unowned`, and one for another sandbox throws.
+ * Interception is Mock Service Worker's, and `node:dns`'s `resolveTxt` for handles' `_atproto` records, which resolvers such as `@atproto/identity`'s look up before they try HTTPS, and domains' `_lexicon` records. Once per process: a second call for the same sandbox, such as the Vite plugin's in a dev server `terrarium run` already preloaded, shares the first's, which stays in place until every caller has let go of it, and one for another sandbox throws. `"refuse"` wins: while any caller that asked for it holds on, what the sandbox doesn't own is refused for every caller.
  *
  * In a test's own process, for a sandbox in another, such as in a Vitest setup file:
  *
@@ -40,17 +40,30 @@ import { inert } from "./inert";
 export interface InterceptOptions {
   /** The sandbox's control API, such as `http://127.0.0.1:2580`. */
   readonly control: string;
-  /** What a request to an address the sandbox doesn't own does: reach the network (the default), or be refused with a 502. */
+  /** What a request to an address the sandbox doesn't own does: reach the network (the default), or be refused with a 502, for the whole process, whatever its other callers asked for. */
   readonly unowned?: Unowned;
 }
 
 export interface Interception extends Disposable {
-  /** Stop intercepting: the process's requests go where they were going again. What the end of a `using` scope does. */
+  /** Let go of the interception: once every caller has, the process's requests go where they were going again. What the end of a `using` scope does. */
   close(): void;
 }
 
 /** Where the process keeps which sandbox it's pointed at, its control API's address, while it is. */
 const ACTIVE = Symbol.for("@saeris/terrarium/intercept");
+
+/** The process's one interception, which every caller shares. */
+interface Shared {
+  /** Every caller that hasn't let go of it, and what it asked for. The last to let go ends the interception. */
+  readonly holders: Set<{ readonly unowned: Unowned }>;
+  /** What ends it, once it's in place. */
+  readonly installed: Promise<() => void>;
+}
+
+/** Where the process keeps it, beside `ACTIVE`. Numbered, since a copy of another version's may be here too. */
+const SHARED = Symbol.for("@saeris/terrarium/intercept/shared/1");
+
+const everywhere: typeof globalThis & { [SHARED]?: Shared } = globalThis;
 
 /** Made once for the process, as `./msw`'s is: a link per interception would leave another listener on Mock Service Worker's shared channel each time. */
 const jetstream = ws.link(JETSTREAM_SOCKETS);
@@ -133,34 +146,12 @@ const dnsError = (name: string, code: string, detail = ""): Error =>
     hostname: name
   });
 
-/** Point this process at the sandbox whose control API is at `control`, until it's closed. */
-export const intercept = async ({
-  control,
-  unowned = "network"
-}: InterceptOptions): Promise<Interception> => {
-  const sandbox = new URL(control);
-  const active: unknown = Reflect.get(globalThis, ACTIVE);
-
-  if (typeof active === "string") {
-    // Its requests would go on reaching the first, unnoticed.
-    if (active !== sandbox.href) {
-      throw new Error(
-        `This process is already pointed at the sandbox at ${active}, so it can't be pointed at the one at ${sandbox.href}: close that interception first.`
-      );
-    }
-
-    return {
-      close() {
-        // The first interception is the one to close.
-      },
-      [Symbol.dispose]() {
-        // The first interception is the one to close.
-      }
-    };
-  }
-
-  Reflect.set(globalThis, ACTIVE, sandbox.href);
-
+/** Put the process's one interception in place, and give what ends it. `refusing` is asked of each request, since callers come and go. */
+const install = async (
+  control: string,
+  sandbox: URL,
+  refusing: () => boolean
+): Promise<() => void> => {
   /** Anywhere but the sandbox and this machine. The sandbox may be on another machine on the LAN, so its own host isn't outside. */
   const outside = (url: URL): boolean =>
     !isSandboxAddress(url) &&
@@ -244,20 +235,15 @@ export const intercept = async ({
             return answer;
           }
 
-          return unowned === "refuse"
+          return refusing()
             ? new Response(refuse(request.url), { status: 502 })
             : passthrough();
         }
       ),
-      ...(unowned === "refuse"
-        ? [
-            http.all(
-              ({ request }) => outside(new URL(request.url)),
-              ({ request }) =>
-                new Response(refuse(request.url), { status: 502 })
-            )
-          ]
-        : []),
+      http.all(
+        ({ request }) => refusing() && outside(new URL(request.url)),
+        ({ request }) => new Response(refuse(request.url), { status: 502 })
+      ),
       ...(jetstreamUrl
         ? [
             jetstream.addEventListener("connection", ({ client }) => {
@@ -321,7 +307,7 @@ export const intercept = async ({
     server.listen({
       // Anything left over is let through, except, when refusing, a WebSocket leaving the machine: throwing here fails it.
       onUnhandledFrame: ({ frame }) => {
-        if (unowned !== "refuse" || frame.protocol !== "ws") {
+        if (!refusing() || frame.protocol !== "ws") {
           return;
         }
 
@@ -382,7 +368,7 @@ export const intercept = async ({
         }
       }
 
-      if (unowned === "refuse") {
+      if (refusing()) {
         console.error(
           inert(
             `Terrarium refused a DNS lookup of ${name}, which it doesn't own.`
@@ -467,58 +453,114 @@ export const intercept = async ({
     // So modules that imported them by name, as `@atproto/identity` does, get these too.
     syncBuiltinESMExports();
 
-    let closed = false;
-    const interception: Interception = {
-      close() {
-        // Once: again, it would undo whatever interception was made since.
-        if (closed) {
-          return;
-        }
+    return () => {
+      server.close();
 
-        closed = true;
-        server.close();
-
-        for (const [target, value] of [
-          [dns.promises, network.promises],
-          [dns, network.callback]
-        ] as const) {
-          Object.defineProperty(target, "resolveTxt", {
-            configurable: true,
-            enumerable: true,
-            writable: true,
-            value
-          });
-        }
-
-        for (const [target, value] of [
-          [nodeHttp, requests.http],
-          [nodeHttps, requests.https]
-        ] as const) {
-          Object.defineProperty(target, "request", {
-            configurable: true,
-            enumerable: true,
-            writable: true,
-            value
-          });
-        }
-
-        Object.defineProperty(tls, "connect", {
+      for (const [target, value] of [
+        [dns.promises, network.promises],
+        [dns, network.callback]
+      ] as const) {
+        Object.defineProperty(target, "resolveTxt", {
           configurable: true,
           enumerable: true,
           writable: true,
-          value: connecting
+          value
         });
-        syncBuiltinESMExports();
-        Reflect.deleteProperty(globalThis, ACTIVE);
-      },
-      [Symbol.dispose]() {
-        this.close();
       }
-    };
 
-    return interception;
+      for (const [target, value] of [
+        [nodeHttp, requests.http],
+        [nodeHttps, requests.https]
+      ] as const) {
+        Object.defineProperty(target, "request", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value
+        });
+      }
+
+      Object.defineProperty(tls, "connect", {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: connecting
+      });
+      syncBuiltinESMExports();
+      Reflect.deleteProperty(globalThis, ACTIVE);
+      Reflect.deleteProperty(globalThis, SHARED);
+    };
   } catch (error) {
     Reflect.deleteProperty(globalThis, ACTIVE);
+    Reflect.deleteProperty(globalThis, SHARED);
     throw error;
   }
+};
+
+/** Point this process at the sandbox whose control API is at `control`, until it's closed. */
+export const intercept = async ({
+  control,
+  unowned = "network"
+}: InterceptOptions): Promise<Interception> => {
+  const sandbox = new URL(control);
+  const active: unknown = Reflect.get(globalThis, ACTIVE);
+
+  // Its requests would go on reaching the first, unnoticed.
+  if (typeof active === "string" && active !== sandbox.href) {
+    throw new Error(
+      `This process is already pointed at the sandbox at ${active}, so it can't be pointed at the one at ${sandbox.href}: close that interception first.`
+    );
+  }
+
+  const holder = { unowned };
+  let shared = everywhere[SHARED];
+
+  if (shared) {
+    shared.holders.add(holder);
+  } else if (typeof active === "string") {
+    // Put in place by a version of Terrarium that shares nothing, such as a `terrarium run` installed apart from the project's: it can't be made to refuse.
+    if (unowned === "refuse") {
+      throw new Error(
+        "This process is already pointed at the sandbox by an older version of Terrarium, which can't be made to refuse what the sandbox doesn't own: use one version of Terrarium for both."
+      );
+    }
+
+    return {
+      close() {
+        // That version's interception is its own to close.
+      },
+      [Symbol.dispose]() {
+        // That version's interception is its own to close.
+      }
+    };
+  } else {
+    const holders: Shared["holders"] = new Set([holder]);
+
+    Reflect.set(globalThis, ACTIVE, sandbox.href);
+    shared = {
+      holders,
+      installed: install(control, sandbox, () =>
+        [...holders].some((each) => each.unowned === "refuse")
+      )
+    };
+    everywhere[SHARED] = shared;
+  }
+
+  const { holders, installed } = shared;
+  // Another caller's may still be going in: until it's there, nothing is refused.
+  const uninstall = await installed;
+
+  const interception: Interception = {
+    close() {
+      // Once: again, it would undo whatever interception was made since.
+      if (holders.delete(holder) && holders.size === 0) {
+        uninstall();
+      }
+    },
+    [Symbol.dispose]() {
+      this.close();
+    }
+  };
+
+  return interception;
 };

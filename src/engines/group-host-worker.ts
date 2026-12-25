@@ -10,7 +10,7 @@ import * as v from "valibot";
 import type { WebSocket } from "ws";
 import { responseFromWorker, toWorker } from "../bridge";
 import { reporter, workerdLogs } from "../events";
-import { checked, readJson } from "../files";
+import { checked, makePrivate, PRIVATE_FILE, readJson } from "../files";
 import { newKey } from "../keys";
 import { outbound } from "../miniflare";
 import type { Terrarium } from "../terrarium";
@@ -80,6 +80,11 @@ const secretsFor = async (
     file === undefined
       ? {}
       : checked(file, secretsSchema, (await readJson(file)) ?? {});
+
+  if (file !== undefined) {
+    await makePrivate(file);
+  }
+
   const missing = names.filter((name) => kept[name] === undefined);
 
   for (const name of missing) {
@@ -89,7 +94,9 @@ const secretsFor = async (
 
   if (file !== undefined && missing.length > 0) {
     await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, JSON.stringify(kept, null, 2));
+    await writeFile(file, JSON.stringify(kept, null, 2), {
+      mode: PRIVATE_FILE
+    });
   }
 
   return Object.fromEntries(names.map((name) => [name, kept[name] ?? ""]));
@@ -147,6 +154,8 @@ export const startWorkerHost = async (
       ))
     },
     ...(dir !== undefined && { resourcePersistencePath: dir }),
+    // Miniflare's own fixed `request.cf`, rather than one it asks Cloudflare for.
+    cf: false,
     host: "127.0.0.1",
     ...(port !== undefined && { port }),
     // Everything it asks of anyone, from the sandbox, and nothing from anywhere else.

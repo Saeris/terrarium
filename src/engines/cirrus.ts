@@ -137,6 +137,8 @@ export const startCirrus = async ({
       )
     },
     ...(persist !== undefined && { resourcePersistencePath: persist }),
+    // Miniflare's own fixed `request.cf`, rather than one it asks Cloudflare for. Cirrus doesn't read it.
+    cf: false,
     ...(listen && { host: listen.host, port: listen.port }),
     ...(output && { handleStructuredLogs: output }),
     outboundService: async (request): Promise<WorkerResponse> =>

@@ -73,6 +73,13 @@ const unheld = await fetch("https://example.org/.well-known/atproto-did").then((
 console.log(JSON.stringify({ http, local, socket, held, unheld }));
 `;
 
+/** A test runner's setup file, asking for what the preload wasn't asked for: the built package's `intercept`, as a project imports it. */
+const REFUSING = `
+import { intercept } from ${JSON.stringify(new URL("../../dist/intercept.mjs", import.meta.url).href)};
+await intercept({ control: process.env.TERRARIUM_URL, unowned: "refuse" });
+console.log(await fetch("http://nobody.invalid/").then((response) => response.status, () => "let out"));
+`;
+
 /** An app looking handles up through Node's own DNS, as `@atproto/identity` does before it tries HTTPS, at the DNS server `DNS_SERVER` names. */
 const DNS = `
 import dns from "node:dns";
@@ -196,6 +203,7 @@ describe("terrarium in another process", () => {
     await writeFile(join(dir, "app.mjs"), APP);
     await writeFile(join(dir, "ws.mjs"), WS_APP);
     await writeFile(join(dir, "elsewhere.mjs"), ELSEWHERE);
+    await writeFile(join(dir, "refusing.mjs"), REFUSING);
     await writeFile(join(dir, "dns.mjs"), DNS);
     await writeFile(join(dir, "metadata.mjs"), METADATA);
   }, PROCESS_HOOK_MS);
@@ -323,6 +331,16 @@ describe("terrarium in another process", () => {
     expect(stderr).toContain(
       "Terrarium refused a request to https://example.org"
     );
+  }, 60_000);
+
+  // `terrarium run "vp test"` preloads the test runner without refusing anything, and the suite's setup file is what knows it mustn't leave the sandbox.
+  it("keeps the process off the internet when something in it asks, though the preload didn't", async () => {
+    const { stdout } = await run(join(dir, "refusing.mjs"), [], {
+      TERRARIUM_URL: server.url,
+      TERRARIUM_UNOWNED: "network"
+    });
+
+    expect(stdout.trim()).toBe("502");
   }, 60_000);
 
   // A resolver that asks DNS first takes a real domain's own `_atproto` record over the sandbox's answer by HTTPS, so a sandbox account at that domain would resolve to the real account's DID. And every lookup would leave the machine.

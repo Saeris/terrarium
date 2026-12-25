@@ -7,7 +7,7 @@ import {
   createServer as createTlsServer,
   TLSSocket
 } from "node:tls";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { intercept, type Interception } from "../intercept";
 import { serve } from "../serve";
 import { freePorts } from "./ports";
@@ -110,6 +110,141 @@ describe("a process pointed at a second sandbox", () => {
     using _second = await intercept({ control: two });
 
     await expect(answers()).resolves.toBe("two");
+  });
+});
+
+/** What a request the sandbox doesn't own comes to: refused, or let out to the network, where a `.invalid` name is nobody's. */
+const outside = async (): Promise<"refused" | "let out"> => {
+  try {
+    const { status } = await fetch("http://nobody.invalid/");
+
+    return status === 502 ? "refused" : "let out";
+  } catch {
+    return "let out";
+  }
+};
+
+/**
+ * A suite's setup file asks for `refuse` so a test that would leave the sandbox fails. `terrarium run "vp test"` has pointed the process at the sandbox before that, letting everything else out, so whether the suite is kept in can't depend on who asked first, or who lets go first.
+ */
+describe("a process whose callers ask for different things", () => {
+  let sandbox: Server;
+  let control: string;
+  /** Whether the sandbox keeps whoever asks after its health waiting, and so an interception going in, and what lets each go. */
+  let holding = false;
+  const waiting: (() => void)[] = [];
+
+  beforeAll(async () => {
+    sandbox = createServer((incoming, outgoing) => {
+      const answer = (): void => {
+        outgoing.end(
+          incoming.url === "/health" ? JSON.stringify(HEALTH) : "the sandbox"
+        );
+      };
+
+      if (holding) {
+        waiting.push(answer);
+      } else {
+        answer();
+      }
+    });
+    await new Promise<void>((resolve) => {
+      sandbox.listen(0, "127.0.0.1", resolve);
+    });
+    control = `http://127.0.0.1:${String((sandbox.address() as AddressInfo).port)}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve) => {
+      sandbox.close(resolve);
+    });
+  });
+
+  it("refuses what the sandbox doesn't own, for all of them, from when one asks until every one that did has let go", async () => {
+    // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+    using _network = await intercept({ control, unowned: "network" });
+
+    await expect(outside()).resolves.toBe("let out");
+
+    const one = await intercept({ control, unowned: "refuse" });
+    const two = await intercept({ control, unowned: "refuse" });
+
+    await expect(outside()).resolves.toBe("refused");
+
+    // Its TXT lookups too, which Mock Service Worker has no part in.
+    const said = vi.spyOn(console, "error").mockReturnValue(undefined);
+
+    try {
+      await expect(
+        dns.promises.resolveTxt("nobody.invalid")
+      ).rejects.toMatchObject({ code: "EREFUSED" });
+      expect(said).toHaveBeenCalledWith(
+        expect.stringContaining("refused a DNS lookup of nobody.invalid")
+      );
+    } finally {
+      said.mockRestore();
+    }
+
+    one.close();
+    // Letting go twice doesn't let go for another.
+    one.close();
+    await expect(outside()).resolves.toBe("refused");
+    two.close();
+    await expect(outside()).resolves.toBe("let out");
+    await expect(answers()).resolves.toBe("the sandbox");
+  });
+
+  it("goes on refusing when whoever asked first, for the network, lets go", async () => {
+    const first = await intercept({ control, unowned: "network" });
+
+    {
+      // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+      using _refusing = await intercept({ control, unowned: "refuse" });
+
+      first.close();
+      await expect(outside()).resolves.toBe("refused");
+      await expect(answers()).resolves.toBe("the sandbox");
+    }
+
+    await expect(outside()).resolves.toBe("let out");
+  });
+
+  it("refuses by the time a caller that asked for it is told it's in place, though another's is still going in", async () => {
+    holding = true;
+
+    const first = intercept({ control, unowned: "network" });
+    const second = intercept({ control, unowned: "refuse" });
+
+    await expect.poll(() => waiting.length).toBe(1);
+    // A second call that waits for nothing has come back by now.
+    await expect(
+      Promise.race([second, Promise.resolve("still going in")])
+    ).resolves.toBe("still going in");
+    holding = false;
+    waiting[0]?.();
+
+    // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+    using _first = await first;
+    // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+    using _second = await second;
+
+    await expect(outside()).resolves.toBe("refused");
+  });
+
+  // The preload `terrarium run` brings can be of another version than the project's own.
+  it("won't say it refuses when an older version of Terrarium holds the process, which can't be made to", async () => {
+    const active = Symbol.for("@saeris/terrarium/intercept");
+
+    Reflect.set(globalThis, active, new URL(control).href);
+
+    try {
+      await expect(intercept({ control, unowned: "refuse" })).rejects.toThrow(
+        "older version of Terrarium"
+      );
+      (await intercept({ control })).close();
+    } finally {
+      Reflect.deleteProperty(globalThis, active);
+    }
   });
 });
 

@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { styleText } from "node:util";
 import * as v from "valibot";
+import { PRIVATE_FILE } from "./files";
 import { inert } from "./inert";
 import {
   redactHeaders,
@@ -368,7 +369,8 @@ const reopen = (file: string): TerrariumEvent[] => {
 
   writeFileSync(
     file,
-    kept.map((event) => `${JSON.stringify(event)}\n`).join("")
+    kept.map((event) => `${JSON.stringify(event)}\n`).join(""),
+    { mode: PRIVATE_FILE }
   );
 
   return kept;
@@ -460,13 +462,15 @@ export const createEventLog = (file?: string): EventLog => {
     if (written + queued.length > RETAIN * 2) {
       writeFileSync(
         file,
-        events.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join("")
+        events.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join(""),
+        { mode: PRIVATE_FILE }
       );
       written = events.length;
     } else {
       appendFileSync(
         file,
-        queued.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join("")
+        queued.map((entry) => `${JSON.stringify(inFull(entry))}\n`).join(""),
+        { mode: PRIVATE_FILE }
       );
       written += queued.length;
     }
