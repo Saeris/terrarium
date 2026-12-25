@@ -14,7 +14,10 @@ import {
   ADDRESSES_EACH,
   ADDRESSES_MOST,
   share,
+  ADDRESSES_AHEAD,
   type Clock,
+  type Giver,
+  type Opening,
   type Share,
   type ShareEvent,
   type ShareOptions
@@ -272,6 +275,7 @@ const pds = (at: number): string => `pds${String(at)}.terrarium.test`;
 /** A dev server behind the door, as the app at web.internal, which answers with `app`, with a sandbox that answers with `sandbox`, a stand-in for tunnels in front of it, and a share open at the tunnels' addresses, `hosts` among them already. */
 const sharing = async ({
   hosts = ["alice.terrarium.test"],
+  give = (found) => found,
   app = (_, response) => {
     response.writeHead(200, { "content-type": "text/plain" }).end("the app");
   },
@@ -283,6 +287,8 @@ const sharing = async ({
   ...options
 }: {
   hosts?: readonly string[];
+  /** What gives the share its addresses, made of the tunnels it would have been given. */
+  give?: (found: Tunnels, opening: Opening) => Giver;
   app?: RequestListener;
   sandbox?: RequestListener;
 } & Partial<ShareOptions> = {}): Promise<Shared> => {
@@ -354,7 +360,7 @@ const sharing = async ({
     faces: async (opening) => {
       set = await tunnels(tunnel.port, board, hosts)(opening);
 
-      return set;
+      return give(set, opening);
     },
     clock,
     on: (event) => {
@@ -490,6 +496,49 @@ const waitFor = async (
   clock.advance(8000);
 
   return asking;
+};
+
+/** Everything told of the share's addresses, and nothing of its viewers. */
+const toldOf = ({ events }: Shared): ShareEvent[] =>
+  events.filter(({ type }) =>
+    ["slow", "preparing", "unprepared", "delayed", "unreachable"].includes(type)
+  );
+
+/** Before a share has said whom to tell what an address is waiting on. */
+const nobody: Opening["waiting"] = () => undefined;
+
+/** Addresses each of which takes until the test lets it through, or fails it, from the first: what's been asked for, in order, and what tells the share what each is waiting on. Given up on when the share closes, as cloudflared's are. */
+const held = () => {
+  const asked: string[] = [];
+  const holds = new Map<string, PromiseWithResolvers<undefined>>();
+  let tell = nobody;
+
+  return {
+    asked,
+    holds,
+    waiting: (...said: Parameters<Opening["waiting"]>) => {
+      tell(...said);
+    },
+    give: (found: Tunnels, { signal, waiting }: Opening): Giver => {
+      tell = waiting;
+
+      return {
+        ...found,
+        async open(host) {
+          const hold = Promise.withResolvers<undefined>();
+
+          asked.push(host);
+          holds.set(host, hold);
+          signal.addEventListener("abort", () => {
+            hold.reject(new Error("no longer wanted"));
+          });
+          await hold.promise;
+
+          return found.open(host);
+        }
+      };
+    }
+  };
 };
 
 /** What's the same of every refusal: what a browser is told. */
@@ -1767,6 +1816,414 @@ describe("a share", () => {
       await expect(more(await admitted(shared))).resolves.toBe(502);
       expect(shared.set.origin(free[0] ?? "")).toBeDefined();
       expect(shared.board.size).toBe(ADDRESSES_MOST);
+    });
+  });
+
+  // Cloudflare takes minutes over an address, and a sign-in's request is good for five: one that's asked for only once someone signs in is there too late for them.
+  describe("addresses opened ahead", () => {
+    it("are begun with the share, which opens, and invites, without waiting for any", async () => {
+      const { asked, give } = held();
+      await using shared = await sharing({
+        hosts: [],
+        give,
+        // Reference PDS accounts have one PDS between them.
+        ahead: () => [pds(0), pds(0), pds(1)]
+      });
+
+      expect(shared.share.state).toBe("open");
+      expect(shared.share.invite().url).toContain("/@terrarium/join?invite=");
+      await vi.waitFor(() => {
+        expect(asked).toEqual([pds(0), pds(1)]);
+      });
+      expect(shared.set.origin(pds(0))).toBeUndefined();
+    });
+
+    // Whoever gives the tunnels may refuse several asked for at once, and a share without the app's address is none.
+    it("are begun once the app has a tunnel, while its address is still to come, and not before", async () => {
+      const { asked, give } = held();
+      const app = Promise.withResolvers<string>();
+      let waiting = nobody;
+      const sharingNow = sharing({
+        hosts: [],
+        ahead: () => [pds(0)],
+        inside: () => undefined,
+        give: (found, given) => {
+          ({ waiting } = given);
+
+          return { ...give(found, given), app: app.promise };
+        }
+      });
+
+      await vi.waitFor(() => {
+        expect(waiting).not.toBe(nobody);
+      });
+      waiting(undefined, "connecting");
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+      expect(asked).toEqual([]);
+      waiting(undefined, "asking");
+      await vi.waitFor(() => {
+        expect(asked).toEqual([pds(0)]);
+      });
+      app.resolve("http://app.tunnel.example");
+      await (await sharingNow)[Symbol.asyncDispose]();
+    });
+
+    it("send a viewer nowhere until they work, keep one who comes sooner on the page that waits, on the opening there is, and are there for one who comes later", async () => {
+      const { asked, holds, give } = held();
+      await using shared = await sharing({
+        hosts: [],
+        give,
+        ahead: () => [pds(0)]
+      });
+      const viewer = await admitted(shared);
+
+      // More often than anyone may have an address opened, which this isn't.
+      for (let at = 0; at <= 2 * ADDRESSES_EACH; at += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        const waited = await waitFor(shared, viewer, pds(0));
+
+        expect(waited.status).toBe(503);
+        expect(waited.headers.location).toBeUndefined();
+      }
+
+      expect(asked).toEqual([pds(0)]);
+      expect(
+        toldOf(shared).filter(({ type }) => type === "delayed")
+      ).toMatchObject([{ host: pds(0), viewer: { id: viewer.id } }]);
+      holds.get(pds(0))?.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(shared.set.origin(pds(0))).toBeDefined();
+      });
+
+      const { status, location } = await goTo(shared, viewer, pds(0));
+
+      expect(status).toBe(302);
+      expect(new URL(location).host).toBe(shared.at(pds(0)));
+      expect(asked).toEqual([pds(0)]);
+      await expect(waitFor(shared, viewer, pds(1))).resolves.toMatchObject({
+        status: 503
+      });
+    });
+
+    // Every address is a process, and there are ten: one PDS each for twelve accounts would leave nothing for a group's host, or a PDS further down.
+    it("are only the first there's room for, and the rest are opened when they're needed", async () => {
+      await using shared = await sharing({
+        hosts: [],
+        ahead: () => Array.from({ length: 12 }, (_, at) => pds(at))
+      });
+      const first = Array.from({ length: ADDRESSES_AHEAD }, (_, at) => pds(at));
+
+      await vi.waitFor(() => {
+        expect(shared.board.size).toBe(ADDRESSES_AHEAD + 1);
+      });
+      expect(shared.set.opened).toEqual(first);
+
+      const viewer = await admitted(shared);
+
+      await expect(
+        goTo(shared, viewer, pds(ADDRESSES_AHEAD))
+      ).resolves.toMatchObject({ status: 302 });
+      expect(shared.set.opened).toEqual([...first, pds(ADDRESSES_AHEAD)]);
+    });
+
+    it("count against no viewer, and are given up for none, however many want one and however long nobody has used them", async () => {
+      const own = Array.from({ length: ADDRESSES_AHEAD }, (_, at) => pds(at));
+      await using shared = await sharing({ hosts: [], ahead: () => own });
+      const viewer = await admitted(shared);
+
+      await vi.waitFor(() => {
+        expect(shared.board.size).toBe(ADDRESSES_AHEAD + 1);
+      });
+
+      /** Those of the sandbox's hosts with no address opened ahead. */
+      const rest = served.filter(
+        (host) => host.startsWith("pds") && !own.includes(host)
+      );
+      const theirs = rest.slice(0, ADDRESSES_EACH);
+
+      // As many as anyone may have, beside them, all still there when they've been to every one of the share's own since.
+      for (const host of [...theirs, ...own]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await expect(goTo(shared, viewer, host)).resolves.toMatchObject({
+          status: 302
+        });
+      }
+
+      const other = await admitted(shared);
+
+      for (const host of rest.slice(ADDRESSES_EACH, ADDRESSES_EACH + 3)) {
+        // One more fills the share, and then the other has only their own to give up.
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await expect(goTo(shared, other, host)).resolves.toMatchObject({
+          status: 302
+        });
+      }
+
+      for (const host of [...own, ...theirs]) {
+        expect(shared.set.origin(host)).toBeDefined();
+      }
+
+      /** One of the sandbox's hosts that has no address now. */
+      const without = (): string =>
+        rest.find((host) => shared.set.origin(host) === undefined) ?? "";
+
+      // Nor are any of them among those opened for a viewer in a while, however often they go there: these are all of the other's eight.
+      for (const host of [...own, ...own]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await goTo(shared, other, host);
+      }
+
+      for (let at = 3; at < 2 * ADDRESSES_EACH; at += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await expect(goTo(shared, other, without())).resolves.toMatchObject({
+          status: 302
+        });
+      }
+
+      await expect(goTo(shared, other, without())).resolves.toMatchObject({
+        status: 502
+      });
+      expect(shared.board.size).toBe(ADDRESSES_MOST);
+      // Idle for longer than any viewer's is kept, and still nobody's to take.
+      shared.clock.advance(10 * MINUTE);
+
+      for (const newcomer of [await admitted(shared), await admitted(shared)]) {
+        for (let at = 0; at < 2 * ADDRESSES_EACH; at += 1) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- one after another, as many as they may have opened, none of the share's own among them.
+          await goTo(shared, newcomer, without());
+        }
+      }
+
+      for (const host of own) {
+        expect(shared.set.origin(host)).toBeDefined();
+      }
+    });
+
+    // Cloudflare refuses tunnels when several are asked for at once. The share is worth having without them.
+    it("that fail leave the share as it was, told of once, with the address opened when it's next needed, and not tried again until then", async () => {
+      const { asked, holds, give } = held();
+      await using shared = await sharing({
+        hosts: [],
+        give,
+        ahead: () => [pds(0), pds(1)]
+      });
+
+      await vi.waitFor(() => {
+        expect(asked).toHaveLength(2);
+      });
+
+      const viewer = await admitted(shared);
+
+      holds.get(pds(0))?.reject(new Error("429 Too Many Requests"));
+      await vi.waitFor(() => {
+        expect(toldOf(shared)).toMatchObject([
+          { type: "unprepared", failed: [{ host: pds(0) }] }
+        ]);
+      });
+      shared.clock.advance(HOUR);
+      expect(asked).toHaveLength(2);
+
+      await expect(waitFor(shared, viewer, pds(0))).resolves.toMatchObject({
+        status: 503
+      });
+      expect(asked).toEqual([pds(0), pds(1), pds(0)]);
+      holds.get(pds(0))?.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(shared.set.origin(pds(0))).toBeDefined();
+      });
+      await expect(goTo(shared, viewer, pds(0))).resolves.toMatchObject({
+        status: 302
+      });
+      expect(
+        toldOf(shared).filter(({ type }) =>
+          ["unprepared", "unreachable"].includes(type)
+        )
+      ).toHaveLength(1);
+    });
+
+    it("that fail while viewers wait for them are opened for whoever waited, once between them", async () => {
+      const { asked, holds, give } = held();
+      await using shared = await sharing({
+        hosts: [],
+        give,
+        ahead: () => [pds(0)]
+      });
+      const going = [await admitted(shared), await admitted(shared)].map(
+        async (viewer) => goTo(shared, viewer, pds(0))
+      );
+
+      // Long enough for both to be waiting on it.
+      await new Promise((resolve) => {
+        setTimeout(resolve, 100);
+      });
+      holds.get(pds(0))?.reject(new Error("cloudflared stopped"));
+      await vi.waitFor(() => {
+        expect(asked).toEqual([pds(0), pds(0)]);
+      });
+      holds.get(pds(0))?.resolve(undefined);
+      await expect(Promise.all(going)).resolves.toMatchObject([
+        { status: 302 },
+        { status: 302 }
+      ]);
+      expect(asked).toHaveLength(2);
+    });
+
+    it("are begun for hosts named since when it's told to prepare, and kept for the rest", async () => {
+      let hosts = [pds(0)];
+      await using shared = await sharing({ hosts: [], ahead: () => hosts });
+
+      await vi.waitFor(() => {
+        expect(shared.board.size).toBe(2);
+      });
+
+      const at = shared.at(pds(0));
+
+      hosts = [pds(1), pds(0)];
+      shared.share.prepare();
+      shared.share.prepare();
+      await vi.waitFor(() => {
+        expect(shared.board.size).toBe(3);
+      });
+      expect(shared.set.opened).toEqual([pds(0), pds(1)]);
+      expect(shared.at(pds(0))).toBe(at);
+    });
+
+    it("are let go of with the share, though they're still being opened", async () => {
+      const { asked, give } = held();
+      const shared = await sharing({
+        hosts: [],
+        give,
+        ahead: () => [pds(0), pds(1)]
+      });
+
+      await vi.waitFor(() => {
+        expect(asked).toHaveLength(2);
+      });
+      await shared.share.close();
+      shared.share.prepare();
+      expect(shared.share.state).toBe("closed");
+      expect(shared.board.size).toBe(0);
+      expect(asked).toHaveLength(2);
+      expect(toldOf(shared)).toEqual([]);
+      await shared[Symbol.asyncDispose]();
+    });
+  });
+
+  // Which step it's stuck on is the difference between waiting, and waiting for good.
+  describe("an address that's slow", () => {
+    it("is told of once for each step it's found on, when it's the app's, and no more once it's there", async () => {
+      const clock = turned();
+      const events: ShareEvent[] = [];
+      const app = Promise.withResolvers<string>();
+      let waiting: Opening["waiting"] | undefined;
+      await using slow = share({
+        inside: outside,
+        clock,
+        on: (event) => {
+          events.push(event);
+        },
+        faces: async (given) => {
+          ({ waiting } = given);
+
+          return { ...nowhere(), app: app.promise };
+        }
+      });
+      const opening = slow.open();
+
+      await vi.waitFor(() => {
+        expect(waiting).toBeDefined();
+      });
+      clock.advance(19_000);
+      expect(events).toEqual([]);
+
+      for (const what of [
+        "publishing",
+        "publishing",
+        "unheard",
+        "publishing",
+        "unheard",
+        "answering",
+        "untrusted"
+      ] as const) {
+        waiting?.(undefined, what);
+        clock.advance(20_000);
+        clock.advance(20_000);
+      }
+
+      expect(events).toEqual(
+        ["publishing", "unheard", "answering", "untrusted"].map((awaiting) => ({
+          type: "slow",
+          awaiting
+        }))
+      );
+      app.resolve("http://app.nowhere.example");
+      await opening;
+      waiting?.(undefined, "asking");
+      clock.advance(HOUR);
+      expect(events.slice(4)).toMatchObject([{ type: "opened" }]);
+    });
+
+    it("is told of once for all of those opened ahead together, and only once the share is open", async () => {
+      const { asked, holds, give, waiting } = held();
+      await using shared = await sharing({
+        hosts: [],
+        give,
+        ahead: () => [pds(0), pds(1), pds(2)]
+      });
+
+      await vi.waitFor(() => {
+        expect(asked).toHaveLength(3);
+      });
+      holds.get(pds(2))?.resolve(undefined);
+      await vi.waitFor(() => {
+        expect(shared.set.origin(pds(2))).toBeDefined();
+      });
+      waiting(pds(0), "publishing");
+      expect(toldOf(shared)).toEqual([]);
+
+      for (let at = 0; at < 4; at += 1) {
+        shared.clock.advance(20_000);
+      }
+
+      expect(toldOf(shared)).toEqual([
+        {
+          type: "preparing",
+          pending: [
+            { host: pds(0), awaiting: "publishing" },
+            { host: pds(1), awaiting: "connecting" }
+          ]
+        }
+      ]);
+    });
+
+    it("is told of again for a viewer who waits only once it's on another step", async () => {
+      const { give, waiting } = held();
+      await using shared = await sharing({
+        hosts: [],
+        give,
+        ahead: () => [pds(0)]
+      });
+      const viewer = await admitted(shared);
+
+      for (const what of [
+        "publishing",
+        "publishing",
+        "answering",
+        "publishing"
+      ] as const) {
+        waiting(pds(0), what);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one after another.
+        await waitFor(shared, viewer, pds(0));
+      }
+
+      expect(
+        toldOf(shared).filter(({ type }) => type === "delayed")
+      ).toMatchObject([
+        { host: pds(0), awaiting: "publishing" },
+        { host: pds(0), awaiting: "answering" }
+      ]);
     });
   });
 });

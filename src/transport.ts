@@ -1,10 +1,31 @@
-import type { Faces } from "./outside";
-import type { Opening } from "./share";
+import type { Giver, Opening } from "./share";
+
+/**
+ * What an address that's being set up is waiting on, from when it's asked for until it's been seen to work. It starts out `connecting`, and goes on in this order, but that a check which can't be made here says so in place of what it would have found, and goes back if it can be made after all:
+ *
+ * - `connecting`: whatever carries it, such as cloudflared, has yet to connect.
+ * - `asking`: whether its name is published is being asked, and nothing has said yet.
+ * - `publishing`: the name's own nameservers say there's no such name yet.
+ * - `unheard`: none of those nameservers can be asked: this network's doing, not theirs.
+ * - `answering`: the name is published, and what's at it doesn't answer through the tunnel yet, or hasn't often enough.
+ * - `untrusted`: something is reached there, and no secure connection can be made to it: this network's doing too.
+ */
+export type Awaiting =
+  | "connecting"
+  | "asking"
+  | "publishing"
+  | "unheard"
+  | "answering"
+  | "untrusted";
 
 /** A way to give what listens on this machine an address another device can reach, such as a tunnel. */
 export interface Transport {
-  /** An address that reaches `target`, a URL on this machine, until what this gives is disposed of: known before it can be used, which `ready` says. Given up on when `signal` is aborted. */
-  open(target: string, signal: AbortSignal): Promise<Opened>;
+  /** An address that reaches `target`, a URL on this machine, until what this gives is disposed of: known before it can be used, which `ready` says. Given up on when `signal` is aborted. Tells `on` each step it goes on to. */
+  open(
+    target: string,
+    signal: AbortSignal,
+    on: (what: Awaiting) => void
+  ): Promise<Opened>;
 }
 
 export interface Opened extends AsyncDisposable {
@@ -19,10 +40,10 @@ interface Given extends AsyncDisposable {
   readonly origin: string;
 }
 
-/** The faces `transport` gives a share: the app an address at once, and each other of the sandbox's hosts an address of its own the first time it's needed. None is told of until it's been seen to work, the app's included, so nobody is ever sent to one that doesn't. Each leads to an entrance the share opened for it, which is all that's ever at the end of one. All of them are let go of together. */
+/** What gives a share its faces through `transport`: the app an address at once, and each other of the sandbox's hosts an address of its own the first time it's asked for, which needn't wait for the app's. None is told of until it's been seen to work, the app's included, so nobody is ever sent to one that doesn't. Each leads to an entrance the share opened for it, which is all that's ever at the end of one. All of them are let go of together. */
 export const through =
   (transport: Transport) =>
-  async ({ listen, signal }: Opening): Promise<Faces & AsyncDisposable> => {
+  ({ listen, signal, waiting }: Opening): Giver => {
     /** A tunnel to an entrance of its own, let go of together, once it works. */
     const give = async (
       host: string | undefined,
@@ -36,7 +57,12 @@ export const through =
       };
 
       try {
-        opened = await transport.open(entrance.target, abandoned);
+        opened = await transport.open(entrance.target, abandoned, (what) => {
+          // One that's been given up on has nothing more to say, and another may have its place.
+          if (!abandoned.aborted) {
+            waiting(host, what);
+          }
+        });
         await opened.ready;
 
         return { origin: opened.origin, [Symbol.asyncDispose]: letGo };
@@ -45,7 +71,13 @@ export const through =
         throw error;
       }
     };
-    const app = await give(undefined, signal);
+    const over = new AbortController();
+    const app = give(undefined, AbortSignal.any([signal, over.signal]));
+    const appAt = (async (): Promise<string> => (await app).origin)();
+
+    // Whoever asked for it may have let go of it already, and then nobody hears that it failed.
+    void Promise.allSettled([appAt]);
+
     /** Each other host's, being opened or open, and what gives up on it. */
     const opening = new Map<
       string,
@@ -63,7 +95,7 @@ export const through =
     };
 
     return {
-      app: app.origin,
+      app: appAt,
       origin: (host) => origins.get(host),
       async open(host) {
         let lent = opening.get(host);
@@ -114,8 +146,11 @@ export const through =
         return undefined;
       },
       async [Symbol.asyncDispose]() {
+        over.abort();
         await Promise.allSettled([
-          app[Symbol.asyncDispose](),
+          (async (): Promise<void> => {
+            await (await app.catch(() => undefined))?.[Symbol.asyncDispose]();
+          })(),
           ...[...opening.keys()].map(close)
         ]);
       }

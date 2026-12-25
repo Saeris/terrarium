@@ -15,6 +15,7 @@ import {
   type Inside,
   type Open
 } from "./outside";
+import type { Awaiting } from "./transport";
 
 /**
  * Sharing the dev server with someone on another device, as a link to what's being worked on: the share has a set of outside addresses, such as tunnels', each reaching an entrance of its own (`entrance`), and in front of every one the same gate, which lets in only those the developer invited and, unless they say otherwise, admitted. Whoever gets in reaches the whole sandbox, every account in it, and through the dev server the project's source, so the gate stands in front of all of it.
@@ -52,6 +53,9 @@ export const ADDRESSES_MOST = 10;
 /** The most of them opened for one viewer: a sign-in goes to an account's PDS, or a group's host and its console, and one more is to spare. So it takes several viewers to fill them all, and one who goes on asking gives up their own. */
 export const ADDRESSES_EACH = 4;
 
+/** The most of them that are the share's own, opened before anyone is sent there (`ShareOptions.ahead`) and never given up: as many as leave room, beside the app's, for all that one viewer may have opened and one more, so nobody can hold every address there is for the other hosts by themselves. */
+export const ADDRESSES_AHEAD = ADDRESSES_MOST - 1 - (ADDRESSES_EACH + 1);
+
 /** How long an address is kept for whoever used it last: longer than anyone stays on a sign-in page without a request. */
 const IDLE = 5 * MINUTE;
 
@@ -63,6 +67,9 @@ const TOLD_EVERY = MINUTE;
 
 /** How long a viewer's request waits for an address that's being set up, before they're given a page that waits instead: most are there by then or won't be for a good while, and Cloudflare's edge gives up on a request after about 100 seconds. */
 const PATIENCE = 8 * SECOND;
+
+/** How long an address may take to work before it's told of, and how often what it's waiting on is looked at after that. */
+const SLOW = 20 * SECOND;
 
 /** How long a pass is good for: as long as a browser takes to follow a redirect, with room to spare. */
 const PASS_LASTS = MINUTE;
@@ -220,10 +227,33 @@ interface Held {
   timer?: Disposable;
 }
 
-/** What a share tells of itself as it happens: its opening, with the app's address, its closing, one of the sandbox's hosts it couldn't get an address for when a viewer was sent there, or whose address is taking long enough that a viewer is kept waiting for it, said once of each address, and every viewer's every step. */
+/** An address that isn't there yet, by the host it's for, and what it's waiting on. */
+export interface Pending {
+  readonly host: string;
+  readonly awaiting: Awaiting;
+}
+
+/** One of the hosts named by `ahead` that couldn't be given an address, and why. */
+export interface Unprepared {
+  readonly host: string;
+  readonly error: unknown;
+}
+
+/**
+ * What a share tells of itself as it happens: its opening, with the app's address, its closing, and every viewer's every step; and what goes wrong with its addresses, or only slowly:
+ *
+ * - `slow`: the app's address has taken a while, and what it's waiting on, told once of each step it's found on.
+ * - `preparing`: so have some of those opened ahead, told once of all of them together, and only once the app's works, since until then they keep nobody waiting.
+ * - `unprepared`: some of those couldn't be opened, so each is opened when a viewer is sent there instead, told once, and only once the app's works, since what stops them all stops that too.
+ * - `delayed`: a viewer is kept waiting for a host's address, and what that's waiting on, told once of each step it's found on.
+ * - `unreachable`: a host couldn't be given an address when a viewer was sent there.
+ */
 export type ShareEvent =
   | { readonly type: "opened"; readonly app: string }
   | { readonly type: "closed" }
+  | { readonly type: "slow"; readonly awaiting: Awaiting }
+  | { readonly type: "preparing"; readonly pending: readonly Pending[] }
+  | { readonly type: "unprepared"; readonly failed: readonly Unprepared[] }
   | {
       readonly type: "unreachable";
       readonly host: string;
@@ -232,6 +262,7 @@ export type ShareEvent =
   | {
       readonly type: "delayed";
       readonly host: string;
+      readonly awaiting: Awaiting;
       readonly viewer: Viewer;
     }
   | { readonly type: ViewerState; readonly viewer: Viewer };
@@ -242,13 +273,22 @@ export interface Opening {
   readonly listen: (host: string | undefined) => Promise<Entrance>;
   /** Aborted when the share closes, whatever is still being opened. */
   readonly signal: AbortSignal;
+  /** Told each step the address for `host`, or the app's when it's undefined, goes on to while it's being set up: `connecting` until it's told otherwise. */
+  readonly waiting: (host: string | undefined, what: Awaiting) => void;
+}
+
+/** What gives a share its addresses, from before there are any: `Faces`, but that the app's address is there only once it works. Any other host's can be asked for meanwhile. */
+export interface Giver extends Omit<Faces, "app">, AsyncDisposable {
+  readonly app: string | Promise<string>;
 }
 
 export interface ShareOptions {
   /** The dev server the share leads into, while there is one. */
   readonly inside: () => Inside | undefined;
   /** The share's addresses, each given to an entrance: asked for when it opens, and let go of when it closes. */
-  readonly faces: (opening: Opening) => Promise<Faces & AsyncDisposable>;
+  readonly faces: (opening: Opening) => Promise<Giver>;
+  /** The hosts of the sandbox's that viewers are likely to be sent to, such as its accounts' PDSes, the likeliest first: each is given an address before anyone is, as many as there's room for (`ADDRESSES_AHEAD`). Read when the share opens, and when it's told to `prepare`. */
+  readonly ahead?: () => readonly string[];
   /** Whether a viewer who redeems an invitation waits for the developer to admit them, as they do unless this is false. */
   readonly approval?: boolean;
   /** How long a viewer is let in for, in milliseconds: 8 hours unless said. */
@@ -282,6 +322,8 @@ export interface Share extends AsyncDisposable {
   open(): Promise<void>;
   /** Let every viewer go, closing whatever they have open, close the entrances, and let go of the share's addresses. */
   close(): Promise<void>;
+  /** Begin giving an address to each host `ahead` names that has none, where there's room: once it names others, since those it named at first are begun as the share opens. */
+  prepare(): void;
   invite(options?: InviteOptions): Invitation;
   /** Every invitation that can still be redeemed. */
   invitations(): Invitation[];
@@ -313,14 +355,16 @@ interface Invited {
   readonly invitation: Invitation;
 }
 
-/** An address one of the sandbox's other hosts has: whom it was opened for, and when anyone last used it. */
+/** An address one of the sandbox's other hosts has: the viewer it was opened for, or none for one of the share's own, opened ahead of anyone, and when anyone last used it. */
 interface Lent {
-  readonly viewer: Held;
+  readonly viewer: Held | undefined;
   used: number;
   /** Settled once it's open, which may take minutes, or never will be. */
   opened: Promise<string | undefined>;
-  /** Whether it's been told of that a viewer is kept waiting for it. */
-  told: boolean;
+  /** What it's waiting on, until it's open. */
+  awaiting: Awaiting;
+  /** Each step it's been told of that a viewer is kept waiting on. */
+  readonly told: Set<Awaiting>;
 }
 
 const REFUSED: Admission = { to: "refuse" };
@@ -512,6 +556,7 @@ const positive = (value: number, what: string, most = Infinity): number => {
 export const share = ({
   inside,
   faces: given,
+  ahead = () => [],
   approval = true,
   sessionExpiresIn = 8 * HOUR,
   clock = realTime,
@@ -520,7 +565,9 @@ export const share = ({
   positive(sessionExpiresIn, "sessionExpiresIn", LONGEST);
 
   let state: ShareState = "idle";
-  let faces: (Faces & AsyncDisposable) | undefined;
+  /** What gives the share its addresses, from when it's opening; and its faces, once the app's address works. */
+  let giver: Giver | undefined;
+  let faces: Faces | undefined;
   let opening: Promise<void> | undefined;
   const entrances = new Set<Entrance>();
   /** Entrances being opened, which count as much as those that are. */
@@ -532,6 +579,10 @@ export const share = ({
   const keys = new Set<Key>();
   /** The addresses given to the sandbox's other hosts, by host. */
   const addresses = new Map<string, Lent>();
+  /** What the app's address is waiting on. */
+  let awaiting: Awaiting = "connecting";
+  /** Those opened ahead that failed and haven't been told of. */
+  const failed: Unprepared[] = [];
   const passes = new Set<Pass>();
 
   const turn = (step: ShareStep): void => {
@@ -662,11 +713,11 @@ export const share = ({
     return key?.address === address ? key : undefined;
   };
 
-  /** Note that `viewer` uses the address `host` has, or is on their way to it. */
+  /** Note that `viewer` uses the address `host` has, or is on their way to it. One of the share's own is kept for everyone, so it's none of the few kept for them. */
   const use = (viewer: Held, host: string): void => {
     const lent = addresses.get(host);
 
-    if (lent === undefined) {
+    if (lent?.viewer === undefined) {
       return;
     }
 
@@ -689,7 +740,7 @@ export const share = ({
         clock.now() - (each.keeps.get(host) ?? -Infinity) < IDLE
     );
 
-  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't kept for anyone else where there are too many: one of their own where they've had their share, and otherwise anyone's. One that's being given already is waited for by whoever else asks, and counts once, for whoever asked first. */
+  /** Give `host` an address for `viewer` to be sent to, giving up one that isn't kept for anyone else where there are too many: one of their own where they've had their share, and otherwise anyone's. One that's being given already is waited for by whoever else asks, and counts once, for whoever asked first. One of the share's own is never given up, and counts for nobody: if it fails while someone waits for it, it's opened for them. */
   const give = async (
     viewer: Held,
     host: string
@@ -720,7 +771,9 @@ export const share = ({
 
       if (theirs.length >= ADDRESSES_EACH || crowded) {
         [spare] = (theirs.length >= ADDRESSES_EACH ? theirs : [...addresses])
-          .filter(([each]) => !isKept(each, viewer))
+          .filter(
+            ([each, lent]) => lent.viewer !== undefined && !isKept(each, viewer)
+          )
           .toSorted(([, one], [, other]) => one.used - other.used);
 
         if (spare === undefined) {
@@ -738,7 +791,8 @@ export const share = ({
         viewer,
         used: now,
         opened: Promise.resolve(undefined),
-        told: false
+        awaiting: "connecting",
+        told: new Set()
       };
       const open = async (): Promise<string | undefined> => {
         if (spare !== undefined) {
@@ -776,7 +830,146 @@ export const share = ({
 
     use(viewer, host);
 
-    return giving.opened;
+    if (giving.viewer !== undefined) {
+      return giving.opened;
+    }
+
+    try {
+      return await giving.opened;
+    } catch {
+      // Told of already, and gone from `addresses`: whoever waited for it first has it opened for them, once, and the rest wait for that.
+      return give(viewer, host);
+    }
+  };
+
+  /** Tell of those opened ahead that failed, once the app's address works. */
+  const tellFailed = (): void => {
+    if (state === "open" && failed.length > 0) {
+      on?.({ type: "unprepared", failed: failed.splice(0) });
+    }
+  };
+
+  /** Give `host` an address of the share's own. If that fails it has none, as before, and is given one when a viewer is sent there. */
+  const lay = (from: Giver, host: string): Lent => {
+    const lent: Lent = {
+      viewer: undefined,
+      used: clock.now(),
+      opened: Promise.resolve(undefined),
+      awaiting: "connecting",
+      told: new Set()
+    };
+
+    addresses.set(host, lent);
+    lent.opened = (async (): Promise<string | undefined> => {
+      let origin: string | undefined;
+
+      try {
+        origin = await from.open(host);
+
+        return origin;
+      } catch (error) {
+        failed.push({ host, error });
+        throw error;
+      } finally {
+        // Before anyone waiting for it hears.
+        if (origin === undefined && addresses.get(host) === lent) {
+          addresses.delete(host);
+        }
+
+        tellFailed();
+      }
+    })();
+    // There may be nobody waiting for it.
+    void Promise.allSettled([lent.opened]);
+
+    return lent;
+  };
+
+  /** Tell of those of `laid` that still aren't there a while after the share is open. */
+  const mention = async (
+    from: Giver,
+    laid: ReadonlyMap<string, Lent>
+  ): Promise<void> => {
+    try {
+      await opening;
+    } catch {
+      return;
+    }
+
+    clock.after(SLOW, () => {
+      const pending = [...laid]
+        .filter(
+          ([host, lent]) =>
+            addresses.get(host) === lent && from.origin(host) === undefined
+        )
+        .map(([host, lent]) => ({ host, awaiting: lent.awaiting }));
+
+      if (state === "open" && pending.length > 0) {
+        on?.({ type: "preparing", pending });
+      }
+    });
+  };
+
+  const prepare = (): void => {
+    // One that has yet to be given what gives it addresses does this once it has.
+    if (giver === undefined || (state !== "opening" && state !== "open")) {
+      return;
+    }
+
+    const laid = new Map<string, Lent>();
+    let own = [...addresses.values()].filter(
+      (lent) => lent.viewer === undefined
+    ).length;
+
+    for (const host of ahead()) {
+      // Nobody's address is given up for one: what there's no room for is opened when it's needed.
+      if (own >= ADDRESSES_AHEAD || addresses.size >= ADDRESSES_MOST - 1) {
+        break;
+      }
+
+      if (!addresses.has(host)) {
+        laid.set(host, lay(giver, host));
+        own += 1;
+      }
+    }
+
+    if (laid.size > 0) {
+      void mention(giver, laid);
+    }
+  };
+
+  /** Open those there are to open ahead while the app's address is waited for, but only once the app has a tunnel, a few seconds in: whoever gives the tunnels may refuse several asked for at once, and without the app's there's no share. */
+  const prepareAfter = async (tunnel: Promise<unknown>): Promise<void> => {
+    try {
+      await tunnel;
+    } catch {
+      // The share is closing, for want of the app's address.
+      return;
+    }
+
+    prepare();
+  };
+
+  /** Look every so often at what the app's address is waiting on, until what this returns is disposed of, and tell of each step it's found on once. */
+  const watch = (): Disposable => {
+    const told = new Set<Awaiting>();
+    let timer: Disposable;
+    const look = (): void => {
+      if (!told.has(awaiting)) {
+        told.add(awaiting);
+        on?.({ type: "slow", awaiting });
+      }
+
+      timer = clock.after(SLOW, look);
+    };
+
+    timer = clock.after(SLOW, look);
+
+    return {
+      [Symbol.dispose]: () => {
+        timer[Symbol.dispose]();
+      }
+    };
   };
 
   const entering = (viewer: Held): Entering => ({
@@ -804,9 +997,14 @@ export const share = ({
         const origin = await Promise.race([giving(), late.promise]);
         const lent = addresses.get(host);
 
-        if (origin === LATER && lent?.told === false) {
-          lent.told = true;
-          on?.({ type: "delayed", host, viewer: view(viewer) });
+        if (origin === LATER && lent?.told.has(lent.awaiting) === false) {
+          lent.told.add(lent.awaiting);
+          on?.({
+            type: "delayed",
+            host,
+            awaiting: lent.awaiting,
+            viewer: view(viewer)
+          });
         }
 
         return origin;
@@ -1147,7 +1345,7 @@ export const share = ({
       await Promise.all(
         [...entrances].map(async (each) => each[Symbol.asyncDispose]())
       );
-      await faces?.[Symbol.asyncDispose]();
+      await giver?.[Symbol.asyncDispose]();
     } finally {
       turn("closed");
       on?.({ type: "closed" });
@@ -1160,26 +1358,50 @@ export const share = ({
     },
     async open() {
       turn("open");
-      opening = (async (): Promise<void> => {
-        const found = await given({ listen, signal: closing.signal });
 
-        faces = {
-          app: found.app,
-          origin: (host): string | undefined => found.origin(host),
-          host: (authority): string | undefined => found.host(authority),
-          open: async (host): Promise<string | undefined> => found.open(host),
-          close: async (host): Promise<void> => found.close(host),
-          [Symbol.asyncDispose]: async (): Promise<void> =>
-            found[Symbol.asyncDispose]()
-        };
+      const watching = watch();
+      /** Settled once the app's tunnel is connected. */
+      const connected = Promise.withResolvers<undefined>();
+
+      opening = (async (): Promise<void> => {
+        const found = await given({
+          listen,
+          signal: closing.signal,
+          waiting: (host, next) => {
+            const lent = host === undefined ? undefined : addresses.get(host);
+
+            if (host === undefined) {
+              awaiting = next;
+
+              if (next !== "connecting") {
+                connected.resolve(undefined);
+              }
+            } else if (lent !== undefined) {
+              lent.awaiting = next;
+            }
+          }
+        });
+
+        giver = found;
+        void prepareAfter(Promise.race([connected.promise, found.app]));
+
+        const app = await found.app;
 
         // Closed while it was opening.
         if (state !== "opening") {
           return;
         }
 
+        faces = {
+          app,
+          origin: (host): string | undefined => found.origin(host),
+          host: (authority): string | undefined => found.host(authority),
+          open: async (host): Promise<string | undefined> => found.open(host),
+          close: async (host): Promise<void> => found.close(host)
+        };
         turn("opened");
-        on?.({ type: "opened", app: faces.app });
+        on?.({ type: "opened", app });
+        tellFailed();
       })();
 
       try {
@@ -1187,9 +1409,12 @@ export const share = ({
       } catch (error) {
         await close();
         throw error;
+      } finally {
+        watching[Symbol.dispose]();
       }
     },
     close,
+    prepare,
     // With approval, a link anyone may pass on, as a preview's is: nobody gets in by it without the developer. Without, it's all that keeps anyone out, so it's good once, briefly.
     invite({
       expiresIn = approval ? Infinity : 10 * MINUTE,

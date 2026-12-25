@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
-import type { Opened, Transport } from "./transport";
+import type { Opened, Awaiting, Transport } from "./transport";
 
 /**
  * Addresses from Cloudflare's quick tunnels: `cloudflared tunnel --url <target>`, which needs no Cloudflare account and gives each tunnel a random name under `trycloudflare.com`. Cloudflare's edge ends TLS for every tunnel, so Cloudflare can read all that passes through it. A quick tunnel takes up to 200 requests in flight, and is meant for trying things out, with no uptime promised. A response that streams, Server-Sent Events or any other, is held back until it ends, so one that never does delivers nothing; a WebSocket passes in 8 to 17 ms a message, and is closed once nothing has been said on it for about 125 seconds.
  *
- * cloudflared says where a tunnel is well before it works: Cloudflare has been measured taking from 39 seconds to about 16 minutes to publish the name on one day, and 11 to 21 seconds on others, and answering with errors of its own for 9 to 30 seconds after that. So an address is ready only once cloudflared has said it's connected, the name resolves, and the edge answers through the tunnel (`./resolving`), and never by a time limit.
+ * cloudflared says where a tunnel is well before it works: Cloudflare has been measured taking from 39 seconds to about 16 minutes to publish the name on one day, and 11 to 21 seconds on others, and answering with errors of its own for 9 to 30 seconds after that. So an address is ready only once cloudflared has said it's connected, the name resolves, and the edge answers through the tunnel (`./resolving`), and never by a time limit. Which of those it's waiting on is told as it goes (`Awaiting`).
  *
  * Terrarium runs the `cloudflared` it's given or finds on `PATH`, and never downloads one, and what it runs is trusted with every request.
  *
@@ -29,13 +29,15 @@ export interface CloudflaredOptions {
   /** The addresses a tunnel's name has, once it can be looked up (`./resolving`). */
   readonly resolves: (
     hostname: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    on: (what: Awaiting) => void
   ) => Promise<readonly string[]>;
   /** Settled once the tunnel answers at those addresses (`./resolving`). */
   readonly answers: (
     hostname: string,
     addresses: readonly string[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    on: (what: Awaiting) => void
   ) => Promise<void>;
   /** How long a tunnel may take to say where it is, in milliseconds: 30 seconds unless said. */
   readonly timeout?: number;
@@ -96,7 +98,7 @@ export const cloudflared = ({
   answers,
   timeout = 30_000
 }: CloudflaredOptions): Transport => ({
-  async open(target, abandoned) {
+  async open(target, abandoned, on) {
     const [file, ...leading] =
       typeof command === "string" ? [command] : (command ?? [find()]);
     const child = spawn(
@@ -222,14 +224,13 @@ export const cloudflared = ({
 
       const works = async (): Promise<void> => {
         await connected.promise;
+        on("asking");
 
         const { hostname } = new URL(origin);
+        const addresses = await resolves(hostname, over.signal, on);
 
-        await answers(
-          hostname,
-          await resolves(hostname, over.signal),
-          over.signal
-        );
+        on("answering");
+        await answers(hostname, addresses, over.signal, on);
       };
       const ready = (async (): Promise<void> => {
         try {

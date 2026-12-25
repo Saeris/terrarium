@@ -49,6 +49,9 @@ const unending = async (signal: AbortSignal): Promise<never> =>
 
 const never = new AbortController().signal;
 
+/** For tests that aren't about what an address is waiting on. */
+const ignored = (): void => undefined;
+
 let dir: string;
 let log: string;
 
@@ -84,7 +87,8 @@ describe("cloudflared", () => {
   it("gives the address a quick tunnel says it's at, and stops the tunnel when it's let go of", async () => {
     const opened = await cloudflared({ ...works, command: [...COMMAND] }).open(
       "http://127.0.0.1:5173",
-      never
+      never,
+      ignored
     );
     const [{ args, pid } = { args: [], pid: 0 }] = started();
 
@@ -112,7 +116,8 @@ describe("cloudflared", () => {
     await expect(
       cloudflared({ ...works, command: [...COMMAND], timeout: 1000 }).open(
         "http://127.0.0.1:5173",
-        never
+        never,
+        ignored
       )
     ).rejects.toThrow(
       /cloudflared gave no address for http:\/\/127\.0\.0\.1:5173 within 1 seconds\.\n[\s\S]*Requesting new quick Tunnel/u
@@ -131,6 +136,7 @@ describe("cloudflared", () => {
       (hostname: string, addresses: readonly string[]) => Promise<void>
     >(async () => answered.promise);
     const settled = vi.fn<() => void>();
+    const steps: string[] = [];
 
     // Longer than it may take to say where it is, which is all that has a limit.
     await using opened = await cloudflared({
@@ -138,7 +144,9 @@ describe("cloudflared", () => {
       answers,
       command: [...COMMAND],
       timeout: 1000
-    }).open("http://127.0.0.1:5173", never);
+    }).open("http://127.0.0.1:5173", never, (what) => {
+      steps.push(what);
+    });
     const { hostname } = new URL(opened.origin);
     const waiting = (async (): Promise<void> => {
       await opened.ready;
@@ -150,6 +158,7 @@ describe("cloudflared", () => {
     });
     await delay(1200);
     expect(answers).not.toHaveBeenCalled();
+    expect(steps).toEqual(["asking"]);
     named.resolve(["192.0.2.7"]);
     await vi.waitFor(() => {
       expect(answers.mock.calls[0]?.slice(0, 2)).toEqual([
@@ -158,23 +167,29 @@ describe("cloudflared", () => {
       ]);
     });
     expect(settled).not.toHaveBeenCalled();
+    // Which of the three it's stuck on is what whoever waits is told.
+    expect(steps).toEqual(["asking", "answering"]);
     answered.resolve(undefined);
     await waiting;
 
     vi.stubEnv("FAKE_CLOUDFLARED", "unconnected");
     resolves.mockClear();
+    steps.length = 0;
 
     await using unconnected = await cloudflared({
       ...works,
       resolves,
       command: [...COMMAND],
       timeout: 1000
-    }).open("http://127.0.0.1:5173", never);
+    }).open("http://127.0.0.1:5173", never, (what) => {
+      steps.push(what);
+    });
 
     await expect(
       Promise.race([unconnected.ready, delay(1200, "still waiting")])
     ).resolves.toBe("still waiting");
     expect(resolves).not.toHaveBeenCalled();
+    expect(steps).toEqual([]);
   });
 
   // Nothing else ends the wait, so these have to.
@@ -191,10 +206,15 @@ describe("cloudflared", () => {
       command: [...COMMAND]
     });
 
-    await using killed = await transport.open("http://127.0.0.1:5173", never);
+    await using killed = await transport.open(
+      "http://127.0.0.1:5173",
+      never,
+      ignored
+    );
     await using dropped = await transport.open(
       "http://127.0.0.1:5173",
-      unwanted.signal
+      unwanted.signal,
+      ignored
     );
 
     await vi.waitFor(() => {
@@ -217,7 +237,8 @@ describe("cloudflared", () => {
     const unwanted = new AbortController();
     const opening = cloudflared({ ...works, command: [...COMMAND] }).open(
       "http://127.0.0.1:5173",
-      unwanted.signal
+      unwanted.signal,
+      ignored
     );
 
     await vi.waitFor(() => {
@@ -234,7 +255,8 @@ describe("cloudflared", () => {
 
     const failed = cloudflared({ ...works, command: [...COMMAND] }).open(
       "http://127.0.0.1:5173",
-      never
+      never,
+      ignored
     );
 
     await expect(failed).rejects.toThrow(
@@ -246,7 +268,7 @@ describe("cloudflared", () => {
     vi.stubEnv("PATH", dir);
 
     await expect(
-      cloudflared({ ...works }).open("http://127.0.0.1:5173", never)
+      cloudflared({ ...works }).open("http://127.0.0.1:5173", never, ignored)
     ).rejects.toThrow(
       /needs cloudflared, which isn't on your PATH\. Install it .*brew install cloudflared.*developers\.cloudflare\.com.*doesn't download it/u
     );
@@ -269,7 +291,7 @@ describe("cloudflared", () => {
     }
 
     await expect(
-      cloudflared({ ...works }).open("http://127.0.0.1:5173", never)
+      cloudflared({ ...works }).open("http://127.0.0.1:5173", never, ignored)
     ).rejects.toThrow(`terrarium: ${found} stopped`);
   });
 
@@ -278,8 +300,8 @@ describe("cloudflared", () => {
     const script = [
       `import { readFileSync } from "node:fs";`,
       `import { cloudflared } from ${JSON.stringify(pathToFileURL(fileURLToPath(new URL("../cloudflared.ts", import.meta.url))).href)};`,
-      `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => [], answers: async () => {} }).open("http://127.0.0.1:5173", new AbortController().signal);`,
-      `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => [], answers: async () => {} }).open("http://127.0.0.1:5173", new AbortController().signal);`,
+      `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => [], answers: async () => {} }).open("http://127.0.0.1:5173", new AbortController().signal, () => {});`,
+      `await cloudflared({ command: ${JSON.stringify(COMMAND)}, resolves: async () => [], answers: async () => {} }).open("http://127.0.0.1:5173", new AbortController().signal, () => {});`,
       `const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };`,
       `if (process.platform === "win32") process.on("exit", () => {`,
       `  const pids = readFileSync(${JSON.stringify(log)}, "utf8").trim().split("\\n").map((line) => JSON.parse(line).pid);`,
@@ -359,6 +381,7 @@ const opening = (): Opening & { entrances: Set<string> } => {
   return {
     entrances,
     signal: never,
+    waiting: ignored,
     async listen(host) {
       count += 1;
 
@@ -379,9 +402,9 @@ const opening = (): Opening & { entrances: Set<string> } => {
 describe("faces through a transport", () => {
   it("give the app an address at once, and each other host one of its own the first time it's needed, once however often it's asked, each to an entrance of its own", async () => {
     const transport = counting();
-    const faces = await through(transport)(opening());
+    const faces = through(transport)(opening());
 
-    expect(faces.app).toBe("https://t0.trycloudflare.com");
+    await expect(faces.app).resolves.toBe("https://t0.trycloudflare.com");
     expect(faces.origin("alice.terrarium.test")).toBeUndefined();
 
     const [one, two] = await Promise.all([
@@ -417,9 +440,9 @@ describe("faces through a transport", () => {
 
     transport.works = async () => there.promise;
 
-    const giving = through(transport)(opening());
+    const faces = through(transport)(opening());
     const app = (async (): Promise<void> => {
-      settled(await giving);
+      settled(await faces.app);
     })();
 
     await vi.waitFor(() => {
@@ -429,8 +452,6 @@ describe("faces through a transport", () => {
     expect(settled).not.toHaveBeenCalled();
     there.resolve(undefined);
     await app;
-
-    const faces = await giving;
 
     there = Promise.withResolvers();
 
@@ -452,7 +473,7 @@ describe("faces through a transport", () => {
   it("give up at once on an address that's taken back, or let go of, before it works", async () => {
     const transport = counting();
     const given = opening();
-    const faces = await through(transport)(given);
+    const faces = through(transport)(given);
 
     transport.works = unending;
 
@@ -476,7 +497,10 @@ describe("faces through a transport", () => {
   it("take a host's address back, with its tunnel and its entrance, even one still opening, and give it another when it's next needed", async () => {
     const transport = counting();
     const given = opening();
-    const faces = await through(transport)(given);
+    const faces = through(transport)(given);
+
+    await faces.app;
+
     const unused = faces.open("alice.terrarium.test");
 
     await faces.close("alice.terrarium.test");
@@ -489,11 +513,36 @@ describe("faces through a transport", () => {
     );
   });
 
+  // The app's may take a quarter of an hour, and so may theirs: one after the other would be twice that.
+  it("give other hosts theirs while the app's is still to come, and let go of them all if it never does", async () => {
+    const transport = counting();
+    const given = opening();
+    const app = Promise.withResolvers<undefined>();
+
+    transport.works = async () =>
+      transport.opened.length === 1 ? app.promise : undefined;
+
+    const faces = through(transport)(given);
+
+    await expect(faces.open("alice.terrarium.test")).resolves.toBe(
+      "https://t1.trycloudflare.com"
+    );
+    app.reject(new Error("cloudflared stopped"));
+    await expect(faces.app).rejects.toThrow("cloudflared stopped");
+    await faces[Symbol.asyncDispose]();
+    expect(transport.closed.toSorted()).toEqual([
+      "https://t0.trycloudflare.com",
+      "https://t1.trycloudflare.com"
+    ]);
+    expect(given.entrances.size).toBe(0);
+  });
+
   it("try a host's address again after it failed to open, leaving no entrance behind", async () => {
     const transport = counting();
     const given = opening();
-    const faces = await through(transport)(given);
+    const faces = through(transport)(given);
 
+    await faces.app;
     transport.fail = true;
     // Everyone who asked for it hears so.
     await expect(

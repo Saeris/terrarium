@@ -1,6 +1,6 @@
-// A process that stands where `cloudflared tunnel --url <target>` would, for tests on a machine with no cloudflared: it says on stderr what a quick tunnel says, the address it was given boxed among the rest, and stays until it's stopped. The address is a name of its own under trycloudflare.com, which the tests' browser takes to their stand-in for tunnels, which carries what reaches it to the dev server, as Cloudflare's edge and the tunnel would. It writes a line to `FAKE_CLOUDFLARED_LOG`, if that's set, with what it was asked, which process it is, the name it was given, and which of cloudflared's settings its environment has. `FAKE_CLOUDFLARED=silent` never gives an address, `FAKE_CLOUDFLARED=unconnected` gives one that never connects, and `FAKE_CLOUDFLARED=fail` stops first, as cloudflared does when Cloudflare's API can't be reached.
+// A process that stands where `cloudflared tunnel --url <target>` would, for tests on a machine with no cloudflared: it says on stderr what a quick tunnel says, the address it was given boxed among the rest, and stays until it's stopped. The address is a name of its own under trycloudflare.com, which the tests' browser takes to their stand-in for tunnels, which carries what reaches it to the dev server, as Cloudflare's edge and the tunnel would. It writes a line to `FAKE_CLOUDFLARED_LOG`, if that's set, with what it was asked, which process it is, the name it was given, and which of cloudflared's settings its environment has. `FAKE_CLOUDFLARED=silent` never gives an address, `FAKE_CLOUDFLARED=unconnected` gives one that never connects, `FAKE_CLOUDFLARED=fail` stops first, as cloudflared does when Cloudflare's API can't be reached, and `FAKE_CLOUDFLARED=first` does so for every one but the first in the log, as when Cloudflare refuses several tunnels asked for at once.
 import { randomBytes } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import process from "node:process";
 import { setInterval } from "node:timers";
 
@@ -41,6 +41,14 @@ if (mode === "fail") {
     "ERR",
     'failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp: lookup api.trycloudflare.com: no such host'
   );
+  process.exit(1);
+}
+
+if (
+  mode === "first" &&
+  JSON.parse(readFileSync(log, "utf8").split("\n")[0]).pid !== process.pid
+) {
+  say("ERR", 'Error unmarshaling QuickTunnel response: status_code="429"');
   process.exit(1);
 }
 

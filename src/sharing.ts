@@ -3,7 +3,8 @@ import type { CLIShortcut, ViteDevServer } from "vite";
 import type { ShareConfig } from "./config";
 import { inert } from "./inert";
 import type { Inside } from "./outside";
-import type { Invitation, Share, ShareEvent, Viewer } from "./share";
+import type { Invitation, Pending, Share, ShareEvent, Viewer } from "./share";
+import type { Awaiting } from "./transport";
 
 /**
  * The share of a dev server as its developer has it: opened and closed by the Vite plugin's option, its `api` and the terminal's shortcuts, and told of in the terminal.
@@ -18,6 +19,8 @@ export interface Host {
   readonly server: ViteDevServer;
   /** What a share of it leads into, if it has an address to lead into. */
   readonly inside: Inside | undefined;
+  /** The PDSes of its config's accounts, in the config's order, where viewers go to sign in: the first of them are given addresses as a share of it starts. */
+  readonly pdses: readonly string[];
   /** How it's shared, or undefined when its options don't ask for it to be. */
   readonly wanted: ShareConfig | undefined;
 }
@@ -57,12 +60,38 @@ everywhere[STATE] = state;
 /** How soon after the terminal asks about someone an answer can't yet be about them: it was typed for whoever was asked about before. */
 const TOO_SOON = 300;
 
-/** How long the share's address may take to work before the terminal says it's still to come. */
-const SLOW = 20_000;
-
 /** How long Cloudflare takes to give an address, as it's been seen to, for whoever is waiting on one. */
 const HOW_LONG =
   "which has taken anywhere from under a minute to over ten minutes";
+
+/** What a network does that keeps Terrarium from seeing an address work, for as long as it does it. */
+const BLOCKED =
+  "It may work all the same, but nobody is given an address Terrarium hasn't seen work, so on this network it would wait for good.";
+
+/** Why an address doesn't work yet, by what it's waiting on, and what there is to do about it, if there's anything. */
+const WHY: { readonly [What in Awaiting]: string } = {
+  connecting:
+    "cloudflared hasn't connected to Cloudflare. If it never does, something on this network keeps it from connecting out, which it does on port 7844.",
+  asking:
+    "the nameservers that would know its name haven't said yet whether it's published.",
+  publishing: `Cloudflare hasn't finished publishing its name, ${HOW_LONG}.`,
+  unheard: `this network seems to block the checks Terrarium makes: it can't ask Cloudflare's nameservers whether the name is published. ${BLOCKED} Try another network, or turn off a VPN or firewall that lets only its own server be asked for names.`,
+  answering:
+    "its name is published, but Cloudflare's edge doesn't answer there steadily yet, which has taken up to half a minute. If it goes on much longer, something on this network may be in the way.",
+  untrusted: `this network seems to block the checks Terrarium makes: its name is published, but no secure connection can be made to it, as where a proxy, a VPN or an antivirus reads https on its way. ${BLOCKED} Try another network, or, if you trust what's in between, give Node its certificate in NODE_EXTRA_CA_CERTS.`
+};
+
+/** Each of `pending`, with why: those waiting on the same thing together. */
+const whys = (pending: readonly Pending[]): string =>
+  [...new Set(pending.map(({ awaiting }) => awaiting))]
+    .map(
+      (what) =>
+        `${pending
+          .filter((each) => each.awaiting === what)
+          .map(({ host }) => host)
+          .join(", ")}: ${WHY[what]}`
+    )
+    .join(" ");
 
 /** What's thrown at whoever was opening a share that was stopped meanwhile, which is no failure. */
 const STOPPED = new Error(
@@ -171,6 +200,27 @@ const tell = (event: ShareEvent): void => {
 
       return;
     }
+    case "slow": {
+      say(
+        `the share's address doesn't work yet: ${WHY[event.awaiting]} The invitation is printed here once it works.`
+      );
+
+      return;
+    }
+    case "preparing": {
+      say(
+        `not every account's PDS has an address that works yet, so whoever signs in at one of these before it does waits on a page that goes on to it by itself. ${whys(event.pending)}`
+      );
+
+      return;
+    }
+    case "unprepared": {
+      say(
+        `no address could be opened ahead of time for ${event.failed.map(({ host }) => host).join(", ")}, so one is opened when a viewer is first sent there, who then waits for it: ${messageOf(event.failed[0]?.error)}`
+      );
+
+      return;
+    }
     case "unreachable": {
       // One given up on since the share is closing has nothing wrong with it.
       if (state.share?.state !== "open") {
@@ -185,7 +235,7 @@ const tell = (event: ShareEvent): void => {
     }
     case "delayed": {
       say(
-        `${who(event.viewer)} was sent to ${event.host}, whose address Cloudflare hasn't finished publishing, ${HOW_LONG}. They're on a page that goes on to it by itself once it works.`
+        `${who(event.viewer)} was sent to ${event.host}, whose address doesn't work yet: ${WHY[event.awaiting]} They're on a page that goes on to it by itself once it works.`
       );
 
       return;
@@ -275,6 +325,7 @@ export const startSharing = async (
 
   const opening = share({
     inside: () => state.host?.inside,
+    ahead: () => state.host?.pdses ?? [],
     faces: async (given) => {
       const [{ through }, { cloudflared }, { answers, resolves }] =
         await Promise.all([
@@ -299,12 +350,6 @@ export const startSharing = async (
     "opening a tunnel to share the dev server: an invitation is printed here once its address works…"
   );
 
-  const slow = setTimeout(() => {
-    say(
-      `Cloudflare hasn't finished publishing the share's address yet, ${HOW_LONG}. The invitation will be printed here once it works.`
-    );
-  }, SLOW);
-
   try {
     await opening.open();
 
@@ -323,8 +368,6 @@ export const startSharing = async (
     state.share = undefined;
     await opening.close();
     throw error;
-  } finally {
-    clearTimeout(slow);
   }
 };
 
@@ -444,6 +487,8 @@ export const closeWith = async (
   if (isRestart && state.heir !== undefined) {
     state.host = state.heir;
     state.heir = undefined;
+    // For whoever the edited config added: the rest have theirs.
+    state.share?.prepare();
 
     return;
   }
