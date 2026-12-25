@@ -8,6 +8,13 @@ import { terrarium } from "../../../vite";
 
 const port = Number(process.env["FIXTURE_PORT"]);
 
+// As a plugin or framework that talks to whatever started it does, before the dev server is ready.
+if (process.env["FIXTURE_SPEAKS"] !== undefined) {
+  process.send?.({ type: "a plugin's own message" });
+}
+
+let asked = 0;
+
 /** alice's note, and what the dev server's environment says. */
 const note = async (): Promise<string> => {
   const did = await (
@@ -25,6 +32,11 @@ const note = async (): Promise<string> => {
     said: process.env["FIXTURE_SAID"] ?? null
   });
 };
+
+// What a dependency or a remote answer has a dev server print.
+if (process.env["FIXTURE_PRINTS"] !== undefined) {
+  process.stdout.write(process.env["FIXTURE_PRINTS"]);
+}
 
 export default defineConfig({
   // A run's own, so two at once don't share it.
@@ -66,6 +78,14 @@ export default defineConfig({
         middlewares.use("/note", (_request, response) => {
           void (async (): Promise<void> => {
             response.end(await note());
+            asked += 1;
+
+            // Once the tests have begun: `ready` asks once before they do.
+            if (process.env["FIXTURE_FAILS"] === "running" && asked === 2) {
+              setTimeout(() => {
+                throw new Error("the app fell over");
+              });
+            }
           })();
         });
       }

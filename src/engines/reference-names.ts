@@ -17,6 +17,9 @@ export const referencePdsNames = (name: string): ReferencePdsNames => ({
   handleDomain: `${name}.test`
 });
 
+/** The exit code a reference PDS's process ends with when something else has the port it was told: Linux's number for that error, which nothing else it does ends with. */
+export const EXIT_PORT_IN_USE = 98;
+
 /** Where every account on the default reference PDS lives. */
 export const REFERENCE_HOST = referencePdsNames(DEFAULT_REFERENCE_PDS).host;
 

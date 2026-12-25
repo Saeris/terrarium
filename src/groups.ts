@@ -1,6 +1,7 @@
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import * as v from "valibot";
 import { b64, prover, type Prover } from "./dpop";
+import { inert } from "./inert";
 
 /**
  * Making and filling groups on a group host, as a member's own app does: over the network alone, with service auth from each person's own PDS and a group token from the host, never by reaching into the host's database. So the same calls drive any host that implements Atmosphere Groups' methods.
@@ -53,7 +54,9 @@ const requestsSchema = v.object({
 });
 
 const refused = async (what: string, response: Response): Promise<Error> =>
-  new Error(`${what}: ${String(response.status)} ${await response.text()}`);
+  new Error(
+    `${what}: ${String(response.status)} ${inert(await response.text())}`
+  );
 
 /** `person`'s session at their own PDS, signed in with their password. */
 const session = async (

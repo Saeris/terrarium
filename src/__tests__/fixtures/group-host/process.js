@@ -1,4 +1,4 @@
-// A process that stands where a group host that's a command would, or its console, and says what it was given: the address it was asked at, and its settings, and which process it is. Its firehose opens, and is quiet. It stops when its input closes, as `terrarium-group-host` stops the reference host; with `--ignore-input` it doesn't, as the reference console, a SvelteKit Node server, never reads its input; and with `--ignore-signals` it won't stop when signalled either, where a signal can be ignored.
+// A process that stands where a group host that's a command would, or its console, and says what it was given: the address it was asked at, and its settings, and which process it is; or at `/environment`, everything in its environment. Its firehose opens, and is quiet. It stops when its input closes, as `terrarium-group-host` stops the reference host; with `--ignore-input` it doesn't, as the reference console, a SvelteKit Node server, never reads its input; and with `--ignore-signals` it won't stop when signalled either, where a signal can be ignored.
 import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -9,6 +9,13 @@ import { WebSocketServer } from "ws";
 const flags = new Set(process.argv.slice(2));
 const server = createServer((request, response) => {
   response.setHeader("content-type", "application/json");
+
+  if (request.url.endsWith("/environment")) {
+    response.end(JSON.stringify(process.env));
+
+    return;
+  }
+
   response.end(
     JSON.stringify({
       host: request.headers["x-forwarded-host"] ?? request.headers.host,

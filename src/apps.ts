@@ -1,9 +1,8 @@
-import { readFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { Readable, type Duplex } from "node:stream";
 import * as v from "valibot";
-import { replaceFile } from "./files";
+import { checked, readJson, replaceFile } from "./files";
 import { isSandboxHost } from "./hosts";
 import type { Terrarium } from "./terrarium";
 
@@ -90,7 +89,8 @@ export const forwardTo =
       request.method === "GET" || request.method === "HEAD"
         ? undefined
         : Buffer.from(await request.arrayBuffer());
-    const to = new URL(`${url.pathname}${url.search}`, origin);
+    // Joined, not resolved: a path may start with two slashes, which resolving would take for another address.
+    const to = new URL(`${origin}${url.pathname}${url.search}`);
 
     return new Promise((resolve) => {
       const asking = (to.protocol === "https:" ? httpsRequest : httpRequest)(
@@ -116,8 +116,22 @@ export const forwardTo =
           }
 
           const status = incoming.statusCode ?? 502;
+
+          // Which no `Response` can have.
+          if (status < 200 || status > 599) {
+            incoming.resume();
+            resolve(
+              new Response(
+                `${url.host} is at ${origin}, which answered with ${String(status)}, not an HTTP status.`,
+                { status: 502 }
+              )
+            );
+
+            return;
+          }
+
           const empty =
-            status === 204 || status === 304 || request.method === "HEAD";
+            [204, 205, 304].includes(status) || request.method === "HEAD";
 
           if (empty) {
             incoming.resume();
@@ -167,7 +181,7 @@ const upgradeTo = (
   socket: Duplex,
   early: Buffer
 ): void => {
-  const to = new URL(`${url.pathname}${url.search}`, origin);
+  const to = new URL(`${origin}${url.pathname}${url.search}`);
   const asking = (to.protocol === "https:" ? httpsRequest : httpRequest)(to, {
     method: incoming.method,
     headers: {
@@ -232,11 +246,11 @@ export const createApps = async (
   };
 
   if (file !== undefined) {
-    const saved = await readFile(file, "utf8").catch(() => undefined);
-
-    for (const app of saved === undefined
-      ? []
-      : v.parse(v.array(appSchema), JSON.parse(saved))) {
+    for (const app of checked(
+      file,
+      v.array(appSchema),
+      (await readJson(file)) ?? []
+    )) {
       put(app);
     }
   }

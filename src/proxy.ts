@@ -56,6 +56,8 @@ export interface Proxy extends AsyncDisposable {
   readonly spki: readonly string[];
   /** The authority's certificate, PEM, for anyone who'd rather install it than use `terrarium browser`. */
   readonly ca: string;
+  /** What it does with a request for anywhere the sandbox doesn't own. */
+  readonly unowned: Unowned;
   close(): Promise<void>;
 }
 
@@ -74,11 +76,15 @@ const newKeyPair = (): { privateKey: string; publicKey: string } =>
     privateKeyEncoding: { type: "pkcs8", format: "pem" }
   });
 
-/** A positive serial number, as certificates need. */
-const serial = (): string =>
-  randomBytes(16)
-    .toString("hex")
-    .replace(/^[89a-f]/u, "7");
+/** A positive serial number, as certificates need, whose first byte is never zero. DER wants an integer in its shortest form, node-forge drops only one needless zero byte from the front of the hex it's given, and OpenSSL refuses a certificate whose serial still has one (`illegal padding`): sixteen random bytes begin with two once in 65,536, which took down whichever connection that certificate was made for. */
+const serial = (): string => {
+  const bytes = randomBytes(16);
+
+  // 0x40 to 0x7f: the top bit clear, so it's positive, and the next set, so it's never zero.
+  bytes[0] = ((bytes[0] ?? 0) & 0x7f) | 0x40;
+
+  return bytes.toString("hex");
+};
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -406,7 +412,15 @@ export const startProxy = async (
 
   inner.on("upgrade", (incoming, socket, head) => {
     const target = targets.get(incoming.socket) ?? "";
-    const url = new URL(`wss://${target}${incoming.url ?? "/"}`);
+    const address = `wss://${target}${incoming.url ?? "/"}`;
+
+    if (!URL.canParse(address)) {
+      answering(incoming, socket).writeHead(400).end();
+
+      return;
+    }
+
+    const url = new URL(address);
 
     if (JETSTREAM_HOSTS.has(url.hostname)) {
       // Over HTTP, before any socket opens, as Bluesky's refuses.
@@ -427,6 +441,8 @@ export const startProxy = async (
       }
 
       sockets.handleUpgrade(incoming, socket, head, (ws) => {
+        // A frame that isn't one, say, which the socket closes itself for.
+        ws.on("error", () => undefined);
         upgrade(url, ws);
       });
 
@@ -465,10 +481,6 @@ export const startProxy = async (
   outer.keepAliveTimeout = 0;
 
   outer.on("connect", (incoming: IncomingMessage, socket: Socket, head) => {
-    const { hostname, port: targetPort } = new URL(
-      `https://${incoming.url ?? ""}`
-    );
-
     tunnels.add(socket);
     socket.once("close", () => {
       tunnels.delete(socket);
@@ -476,6 +488,16 @@ export const startProxy = async (
     socket.on("error", () => {
       socket.destroy();
     });
+
+    const address = `https://${incoming.url ?? ""}`;
+
+    if (!URL.canParse(address)) {
+      socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+
+      return;
+    }
+
+    const { hostname, port: targetPort } = new URL(address);
 
     if (!intercepts(hostname) && unowned === "refuse") {
       refuse(`https://${incoming.url ?? ""}`);
@@ -545,6 +567,7 @@ export const startProxy = async (
     url: `http://${host}:${String(typeof address === "object" && address !== null ? address.port : port)}`,
     spki: [spkiHash(authority.caCert), spkiHash(authority.hostKey)],
     ca: authority.caCert,
+    unowned,
     close,
     [Symbol.asyncDispose]: close
   };

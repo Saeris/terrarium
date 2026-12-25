@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import * as CBOR from "@atcute/cbor";
 import * as CID from "@atcute/cid";
 import { parseDidKey } from "@atcute/crypto";
@@ -17,7 +16,7 @@ import {
 } from "@atcute/did-plc";
 import * as v from "valibot";
 import type { NewEvent } from "./events";
-import { replaceFile } from "./files";
+import { checked, readJson, replaceFile } from "./files";
 
 /**
  * A PLC directory: the same API as `plc.directory`, checking operations the way it does (signatures, the chain of `prev`, the DID derived from the genesis operation, which rotation keys may sign and recover, its limits on an operation's size and fields, `If-Match`), and answering in its words, so an identity made here behaves like a real one. Only on this machine, so tests can mint as many as they like without leaving DIDs on the public directory.
@@ -283,10 +282,7 @@ export const createPlc = async ({
   const logs = new Map<string, Log>(
     file
       ? Object.entries(
-          v.parse(
-            storedSchema,
-            JSON.parse(await readFile(file, "utf8").catch(() => "{}"))
-          )
+          checked(file, storedSchema, (await readJson(file)) ?? {})
         )
       : []
   );
@@ -400,17 +396,18 @@ export const createPlc = async ({
 
     const { ops, nullified } = result;
 
-    // `ops` is the whole canonical history; what it displaced stays in the audit log, marked nullified, as on plc.directory.
-    logs.set(
-      did,
-      [
-        ...ops,
-        ...(before ?? []).filter((entry) => entry.nullified),
-        ...nullified.map((entry) => ({ ...entry, nullified: true }))
-      ].toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
-    );
-    // The one just taken, last in its history.
-    accepted.push(...ops.slice(-1));
+    // The one just taken, last in the canonical history.
+    const taken = ops.slice(-1);
+    const displaced = new Set(nullified.map(({ cid }) => cid));
+
+    // In the order they were taken, whatever the clock said, since a test may set it back and the last is what the identity is now. What this one displaced stays in the audit log, marked nullified, as on plc.directory.
+    logs.set(did, [
+      ...(before ?? []).map((entry) =>
+        displaced.has(entry.cid) ? { ...entry, nullified: true } : entry
+      ),
+      ...taken
+    ]);
+    accepted.push(...taken);
     await save();
     record?.({ kind: "plc", to: "plc", data: { did, op: operation.type } });
 

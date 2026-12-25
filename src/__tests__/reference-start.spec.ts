@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { startReference } from "../engines/reference";
 import type { Reporter } from "../events";
+import { createTerrarium } from "../terrarium";
 
 /**
  * The reference PDS runs in a process of its own, which the sandbox starts and waits on until it says it's ready. Whatever that process does on the way, the process holding the sandbox has to carry on: a line it prints mustn't crash it, a start that never finishes mustn't hang it, and one that fails mustn't leave its data behind. A stand-in child says what each case needs, in place of `@atproto/pds`.
@@ -69,6 +70,33 @@ describe("the reference PDS's process, starting", () => {
     });
   });
 
+  // Its process loads some 3,800 modules, from packages any of which could read what it's handed: a CI job's tokens, which a pull request from anyone can reach by changing one of them.
+  it("is handed nothing of this process's environment but what it needs to run", async () => {
+    vi.stubEnv("NPM_TOKEN", "a job's secret");
+    vi.stubEnv("PDS_EMAIL_SMTP_URL", "smtps://somebody:secret@mail.example");
+    // GitHub's runner stops what a job leaves running by finding this in it.
+    vi.stubEnv("RUNNER_TRACKING_ID", "github_1");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const said: Parameters<Reporter>[0][] = [];
+    const engine = await start("environment", said);
+
+    await engine.dispose();
+
+    const names = said
+      .flatMap((event) => (event.kind === "output" ? [event.data.line] : []))
+      .join(" ")
+      .split(" ");
+
+    expect(names).toEqual(
+      expect.arrayContaining(["PDS_PORT", "RUNNER_TRACKING_ID"])
+    );
+    expect(names).not.toContain("NPM_TOKEN");
+    expect(names).not.toContain("PDS_EMAIL_SMTP_URL");
+  });
+
   // A temporary directory is made for its data each time, so one left by every failed start adds up, and nothing else will ever remove it.
   it("removes its temporary directory when it stops before it's ready", async () => {
     const failed = await start("exits").then(
@@ -88,7 +116,7 @@ describe("the reference PDS's process, starting", () => {
 
   // A start that hangs, loading or waiting on something that never comes, would hold the sandbox's start, and the test waiting on it, forever: it has to give up, say what the process said meanwhile, and stop it.
   it("gives up on a process that never says it's ready, saying what it printed, and stops it", async () => {
-    const failed = await start("slow", [], 1000).then(
+    const failed = await start("slow", [], 5000).then(
       () => undefined,
       (error: unknown) => error
     );
@@ -100,8 +128,46 @@ describe("the reference PDS's process, starting", () => {
       /as process (?<pid>\d+)/u.exec(message)?.groups?.["pid"]
     );
 
-    expect(message).toMatch(/wasn't ready after 1 second/u);
+    expect(message).toMatch(/wasn't ready after 5 seconds/u);
     expect(pid).toBeGreaterThan(0);
     expect(() => process.kill(pid, 0)).toThrow();
   }, 20_000);
+
+  // A test that fails or is cancelled while the reference PDS loads, which has taken over a minute, goes on to its `afterAll`: waiting there for the start to finish runs past the hook's limit, and Vitest leaves the process running.
+  it("is stopped at once when the sandbox is disposed, rather than waited for", async () => {
+    child.mode = "loading";
+
+    const terrarium = await createTerrarium();
+    const starting = Promise.allSettled([terrarium.startReferencePds()]);
+    let line: string | undefined;
+
+    await vi.waitFor(
+      async () => {
+        const [said] = await terrarium.events.list({ kinds: ["output"] });
+
+        line = said?.kind === "output" ? said.data.line : undefined;
+        expect(line).toBeDefined();
+      },
+      { timeout: 15_000 }
+    );
+
+    const asked = performance.now();
+
+    await terrarium.dispose();
+
+    // Well short of the five seconds it's given to stop on its own once it's ready, when it may have something to write.
+    expect(performance.now() - asked).toBeLessThan(4000);
+    await expect(starting).resolves.toMatchObject([
+      {
+        reason: { message: expect.stringMatching(/pds:reference.*disposed/su) }
+      }
+    ]);
+
+    const pid = Number(
+      /as process (?<pid>\d+)/u.exec(line ?? "")?.groups?.["pid"]
+    );
+
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  }, 30_000);
 });

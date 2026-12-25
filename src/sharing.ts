@@ -1,6 +1,7 @@
 import { styleText } from "node:util";
 import type { CLIShortcut, ViteDevServer } from "vite";
 import type { ShareConfig } from "./config";
+import { inert } from "./inert";
 import type { Inside } from "./outside";
 import type { Invitation, Pending, Share, ShareEvent, Viewer } from "./share";
 import type { Awaiting } from "./transport";
@@ -98,7 +99,7 @@ const STOPPED = new Error(
 );
 
 const say = (message: string): void => {
-  state.latest?.server.config.logger.info(`terrarium: ${message}`, {
+  state.latest?.server.config.logger.info(inert(`terrarium: ${message}`), {
     timestamp: true
   });
 };
@@ -112,7 +113,7 @@ const report = (
   error: unknown
 ): void => {
   if (error !== STOPPED) {
-    logger.error(messageOf(error), { timestamp: true });
+    logger.error(inert(messageOf(error)), { timestamp: true });
   }
 };
 

@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   convertV4MiniflareOptions,
@@ -10,9 +10,12 @@ import * as v from "valibot";
 import type { WebSocket } from "ws";
 import { responseFromWorker, toWorker } from "../bridge";
 import { reporter, workerdLogs } from "../events";
+import { checked, readJson } from "../files";
 import { newKey } from "../keys";
 import { outbound } from "../miniflare";
 import type { Terrarium } from "../terrarium";
+import { miniflareReady, seconds } from "./ready";
+import { keptIn, temporaryDirectory } from "../temporary";
 
 /**
  * A group host that is a Cloudflare Worker, run under Miniflare on the real `workerd`, as each Cirrus account is: from its built bundle and the bindings it declares, with its Durable Objects (SQLite-backed) and R2 buckets kept in the sandbox's state directory, secrets Terrarium makes for it once and keeps beside them, and the sandbox as its whole network.
@@ -46,6 +49,10 @@ export interface WorkerHostOptions {
   readonly dir?: string | undefined;
   /** What the sandbox's event log calls it: `host:groups`. */
   readonly component: string;
+  /** What an error calls it. */
+  readonly what: string;
+  /** How long it has to be ready before its start is given up on. */
+  readonly readyMs: number;
 }
 
 /** The host as the sandbox runs it. */
@@ -53,7 +60,12 @@ export interface StartedHost {
   /** Where it answers on this machine, for its console. */
   readonly origin: string;
   fetch(request: Request): Promise<Response>;
-  upgrade(url: string): Promise<WebSocket | WorkerWebSocket>;
+  upgrade(
+    url: string,
+    hear?: (socket: WebSocket | WorkerWebSocket) => void
+  ): Promise<WebSocket | WorkerWebSocket>;
+  /** Settled if its process ends on its own, with how. */
+  readonly died?: Promise<string> | undefined;
   dispose(): Promise<void>;
 }
 
@@ -65,9 +77,9 @@ const secretsFor = async (
   file: string | undefined
 ): Promise<Record<string, string>> => {
   const kept =
-    file !== undefined && existsSync(file)
-      ? v.parse(secretsSchema, JSON.parse(await readFile(file, "utf8")))
-      : {};
+    file === undefined
+      ? {}
+      : checked(file, secretsSchema, (await readJson(file)) ?? {});
   const missing = names.filter((name) => kept[name] === undefined);
 
   for (const name of missing) {
@@ -98,7 +110,9 @@ export const startWorkerHost = async (
     vars,
     port,
     dir,
-    component
+    component,
+    what,
+    readyMs
   }: WorkerHostOptions
 ): Promise<StartedHost> => {
   const entry = resolve(script);
@@ -110,72 +124,80 @@ export const startWorkerHost = async (
   }
 
   // Written in Miniflare 4's shape, which Miniflare 5 still converts, as Cirrus's are.
-  const miniflare = new Miniflare(
-    convertV4MiniflareOptions({
-      modules: true,
-      scriptPath: entry,
-      // Module names are relative to this: left to the working directory, a bundle outside it gets a `../` name that workerd refuses.
-      modulesRoot: dirname(entry),
-      compatibilityDate,
-      compatibilityFlags: [...compatibilityFlags],
-      durableObjects: Object.fromEntries(
-        Object.entries(durableObjects).map(([binding, className]) => [
-          binding,
-          { className, useSQLite: true }
-        ])
-      ),
-      r2Buckets: [...r2Buckets],
-      bindings: {
-        ...vars,
-        ...own,
-        ...(await secretsFor(
-          secrets,
-          dir === undefined ? undefined : join(dir, "secrets.json")
-        ))
-      },
-      ...(dir !== undefined && { resourcePersistencePath: dir }),
-      host: "127.0.0.1",
-      ...(port !== undefined && { port }),
-      // Everything it asks of anyone, from the sandbox, and nothing from anywhere else.
-      outboundService: outbound(terrarium, {
-        unowned: "refuse",
-        from: component
-      }),
-      handleStructuredLogs: workerdLogs(reporter(terrarium.events, component))
-    })
+  const options = convertV4MiniflareOptions({
+    modules: true,
+    scriptPath: entry,
+    // Module names are relative to this: left to the working directory, a bundle outside it gets a `../` name that workerd refuses.
+    modulesRoot: dirname(entry),
+    compatibilityDate,
+    compatibilityFlags: [...compatibilityFlags],
+    durableObjects: Object.fromEntries(
+      Object.entries(durableObjects).map(([binding, className]) => [
+        binding,
+        { className, useSQLite: true }
+      ])
+    ),
+    r2Buckets: [...r2Buckets],
+    bindings: {
+      ...vars,
+      ...own,
+      ...(await secretsFor(
+        secrets,
+        dir === undefined ? undefined : join(dir, "secrets.json")
+      ))
+    },
+    ...(dir !== undefined && { resourcePersistencePath: dir }),
+    host: "127.0.0.1",
+    ...(port !== undefined && { port }),
+    // Everything it asks of anyone, from the sandbox, and nothing from anywhere else.
+    outboundService: outbound(terrarium, {
+      unowned: "refuse",
+      from: component
+    }),
+    handleStructuredLogs: workerdLogs(reporter(terrarium.events, component))
+  });
+  // Miniflare's own directory, removed if it isn't ready in the end.
+  await using starting = new AsyncDisposableStack();
+  const { path } = starting.use(await temporaryDirectory());
+  const miniflare = keptIn(path, () => new Miniflare(options));
+
+  const { origin } = await miniflareReady(
+    miniflare,
+    readyMs,
+    () =>
+      `${what}, the Worker ${entry}, wasn't ready after ${seconds(readyMs)}. What it printed is in the sandbox's event log.`
   );
 
-  try {
-    const { origin } = await miniflare.ready;
+  // Ready: what's left to let go of is this host's now.
+  const kept = starting.move();
 
-    return {
-      origin,
-      async fetch(request) {
-        return responseFromWorker(
-          await miniflare.dispatchFetch(await toWorker(request))
+  return {
+    origin,
+    async fetch(request) {
+      return responseFromWorker(
+        await miniflare.dispatchFetch(await toWorker(request))
+      );
+    },
+    async upgrade(url, hear) {
+      const response = await miniflare.dispatchFetch(url, {
+        headers: { upgrade: "websocket" }
+      });
+
+      if (!response.webSocket) {
+        throw new Error(
+          `${url} answered ${String(response.status)}, not a WebSocket.`
         );
-      },
-      async upgrade(url) {
-        const response = await miniflare.dispatchFetch(url, {
-          headers: { upgrade: "websocket" }
-        });
-
-        if (!response.webSocket) {
-          throw new Error(
-            `${url} answered ${String(response.status)}, not a WebSocket.`
-          );
-        }
-
-        response.webSocket.accept();
-
-        return response.webSocket;
-      },
-      async dispose() {
-        await miniflare.dispose();
       }
-    };
-  } catch (error) {
-    await miniflare.dispose();
-    throw error;
-  }
+
+      // What the host said before now is delivered as it's accepted.
+      hear?.(response.webSocket);
+      response.webSocket.accept();
+
+      return response.webSocket;
+    },
+    async dispose() {
+      await miniflare.dispose();
+      await kept.disposeAsync();
+    }
+  };
 };
