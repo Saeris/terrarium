@@ -308,11 +308,19 @@ export const terrarium = (options: TerrariumConfig = {}): TerrariumPlugin => {
       }
 
       if (wanted !== undefined) {
-        const own = hosting;
+        // A job has nobody at it to admit anyone, and a config that shares for its developer is run there as it is: a public address is the last thing it should open unasked.
+        if ((process.env["CI"] ?? "") === "") {
+          const own = hosting;
 
-        httpServer.once("listening", () => {
-          void shareOnce(own, sharing);
-        });
+          httpServer.once("listening", () => {
+            void shareOnce(own, sharing);
+          });
+        } else {
+          server.config.logger.warn(
+            "terrarium: not sharing the dev server, since `CI` is set: a job has nobody to admit anyone, and shouldn't open a public address because a config written for a developer says to. Call the plugin's `api.share.start()` to share it all the same.",
+            { timestamp: true }
+          );
+        }
       }
 
       if (app === undefined) {

@@ -100,9 +100,10 @@ const ask = async (
       .end();
   });
 
-/** As `vite dev` runs, which the plugin tells from Vitest by its environment. */
+/** As `vite dev` runs at a developer's machine, which the plugin tells from Vitest, and from a CI job, by its environment. */
 const outsideVitest = async <T>(work: () => Promise<T>): Promise<T> => {
   vi.stubEnv("VITEST", undefined);
+  vi.stubEnv("CI", undefined);
 
   try {
     return await work();
@@ -1013,6 +1014,34 @@ describe("sharing a dev server", () => {
     });
     await expect(apiOf(server).start()).rejects.toThrow("server.https");
     expect(started()).toEqual([]);
+  }, 60_000);
+
+  // A config that shares for its developer is committed, and run as it is by the project's CI: a public address to the dev server, and through it the sandbox's every account, opened by a job nobody is watching.
+  it("opens no share from the option in a CI job, says why, and has it from the api all the same", async () => {
+    const { server } = await develop(
+      options({ cloudflared: [...FAKE] }),
+      {},
+      (config) => {
+        vi.stubEnv("CI", "true");
+
+        return terrarium(config);
+      }
+    );
+
+    await vi.waitFor(() => {
+      expect(said()).toContain("not sharing the dev server, since `CI` is set");
+    });
+    await expect(pluginOf(server).entered()).resolves.toBeUndefined();
+    expect(apiOf(server).current).toBeUndefined();
+    expect(started()).toEqual([]);
+    expect(invitations()).toEqual([]);
+
+    const shared = await apiOf(server).start({ cloudflared: [...FAKE] });
+
+    expect(shared.state).toBe("open");
+    expect(invitations()).toHaveLength(1);
+    await apiOf(server).stop();
+    expect(started().filter(alive)).toEqual([]);
   }, 60_000);
 
   it("shows nothing of sharing in the terminal without the option, and has it from the api all the same", async () => {

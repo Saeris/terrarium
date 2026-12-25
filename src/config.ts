@@ -67,7 +67,7 @@ export interface TerrariumConfig extends ServerOptions {
    */
   readonly app?: string;
   /**
-   * Share the dev server with someone on another device as soon as it's listening, through a cloudflared quick tunnel for each of its addresses, behind an invitation link and your approval: `true`, or how. Whoever you let in reaches the whole sandbox, every account in it, and the project's source through the dev server. The plugin only: `terrarium start` ignores it, and so does the dev server a Vitest global setup starts (`@saeris/terrarium/vitest/setup`).
+   * Share the dev server with someone on another device as soon as it's listening, through a cloudflared quick tunnel for each of its addresses, behind an invitation link and your approval: `true`, or how. Whoever you let in reaches the whole sandbox, every account in it, and the project's source through the dev server. The plugin only: `terrarium start` ignores it, and so does the dev server a Vitest global setup starts (`@saeris/terrarium/vitest/setup`). Where `CI` is set it shares nothing either, and says so: `api.share.start()` does there.
    */
   readonly share?: boolean | ShareConfig;
 }
