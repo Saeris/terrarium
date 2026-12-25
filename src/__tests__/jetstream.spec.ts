@@ -1,7 +1,15 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi
+} from "vite-plus/test";
 import type { JetstreamEvent } from "../jetstream";
 import {
   createTerrarium,
@@ -174,6 +182,101 @@ describe("the sandbox's Jetstream", () => {
     await settle();
 
     expect(feed.events).toHaveLength(1);
+  });
+});
+
+// A test listens with a function of its own, in the sandbox's own process, and one mistake in it, or an `expect` that fails, was an exception thrown into Jetstream: the listeners after it heard nothing, the rest of the commit was never kept for replaying, and what failed was the whole process rather than that test.
+describe("a Jetstream listener that throws", () => {
+  it(
+    "is reported, and costs nobody else an event",
+    async () => {
+      const said = vi.spyOn(console, "error").mockReturnValue(undefined);
+
+      onTestFinished(() => {
+        said.mockRestore();
+      });
+
+      await using terrarium = await createTerrarium();
+      const filter = { wantedDids: [], wantedCollections: [NOTE] };
+      const keyOf = (event: JetstreamEvent): string | undefined =>
+        event.kind === "commit" ? event.commit.rkey : undefined;
+      const heard: (string | undefined)[] = [];
+      let asked = 0;
+
+      await terrarium.createAccount({ name: "alice" });
+      terrarium.jetstream.subscribe(filter, () => {
+        asked += 1;
+        throw new Error("the listener's own mistake");
+      });
+      terrarium.jetstream.subscribe(filter, (event) => {
+        heard.push(keyOf(event));
+      });
+
+      // One commit, with three operations.
+      await terrarium.seed(
+        "alice",
+        ["one", "two", "three"].map((rkey) => ({
+          collection: NOTE,
+          rkey,
+          record: { text: rkey }
+        }))
+      );
+      await vi.waitFor(() => {
+        expect(heard).toEqual(["one", "two", "three"]);
+      });
+
+      const replayed: (string | undefined)[] = [];
+
+      terrarium.jetstream.subscribe({ ...filter, cursor: 0 }, (event) => {
+        replayed.push(keyOf(event));
+      });
+
+      expect(replayed).toEqual(["one", "two", "three"]);
+      // It goes on being sent events, as it would if it hadn't thrown.
+      expect(asked).toBe(3);
+      // Said where whoever runs the tests looks, and in the log beside what it was sent.
+      expect(said).toHaveBeenCalledWith(
+        expect.stringContaining("the listener's own mistake")
+      );
+      await expect(
+        terrarium.events.list({ kinds: ["output"], component: "jetstream" })
+      ).resolves.toContainEqual(
+        expect.objectContaining({
+          failed: true,
+          data: {
+            stream: "stderr",
+            line: expect.stringContaining("the listener's own mistake")
+          }
+        })
+      );
+    },
+    PROCESS_HOOK_MS
+  );
+
+  // One is told as Jetstream closes, too, before the sandbox stops its PDSes: thrown there, the PDSes ran on.
+  it("doesn't keep the sandbox from being disposed when it's as it's told Jetstream has closed", async () => {
+    const said = vi.spyOn(console, "error").mockReturnValue(undefined);
+
+    onTestFinished(() => {
+      said.mockRestore();
+    });
+
+    const terrarium = await createTerrarium();
+    const filter = { wantedDids: [], wantedCollections: [] };
+    let told = false;
+
+    terrarium.jetstream.subscribe(filter, vi.fn<() => void>(), () => {
+      throw new Error("a mistake at the end");
+    });
+    terrarium.jetstream.subscribe(filter, vi.fn<() => void>(), () => {
+      told = true;
+    });
+
+    await terrarium.dispose();
+    expect(told).toBe(true);
+    expect(said).toHaveBeenCalledWith(
+      expect.stringContaining("a mistake at the end")
+    );
   });
 });
 

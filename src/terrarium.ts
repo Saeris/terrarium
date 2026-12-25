@@ -1,7 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
+// Not the globals, which a test's fake timers take the place of in this process.
+import { setTimeout } from "node:timers";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   defs,
   deriveDidFromGenesisOp,
@@ -20,10 +24,11 @@ import {
   workerdLogs,
   type EventLog,
   type NewEvent,
+  type Reporter,
   type TerrariumEvent,
   type Trace
 } from "./events";
-import { openStateDirectory, replaceFile } from "./files";
+import { checked, openStateDirectory, readJson, replaceFile } from "./files";
 import atgrpLexicons from "./engines/atgrp-lexicons.json" with { type: "json" };
 import type { GroupHostEngine } from "./engines/group-host";
 import {
@@ -43,6 +48,8 @@ import {
   type GroupRole,
   type JoinPolicy
 } from "./groups";
+import { become, type Living } from "./engines/life";
+import { RETRY_MS, seconds, START_MS, within } from "./engines/ready";
 import { inert } from "./inert";
 import type { startReference } from "./engines/reference";
 import {
@@ -50,7 +57,7 @@ import {
   REFERENCE_HOST,
   referencePdsNames
 } from "./engines/reference-names";
-import { freePort } from "./free-port";
+import { onNamedPort, onOwnPort } from "./free-port";
 import {
   APPVIEW_HOSTS,
   CDN_HOST,
@@ -70,13 +77,14 @@ import { appview, type Profile } from "./appview";
 import { cdn } from "./cdn";
 import { slingshot } from "./slingshot";
 import { accountIn } from "./account";
-import { createJetstream, type Jetstream } from "./jetstream";
+import { createJetstream, seqOf, type Jetstream } from "./jetstream";
 import {
   accept,
   SUBSCRIBE,
   type JetstreamConnection
 } from "./jetstream-socket";
 import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
+import { lockDirectory } from "./lock";
 import { kemKeyFrom, keyFrom, newKemKey, newKey } from "./keys";
 import { once, undoing } from "./lifetime";
 import { createPlc, type PlcIdentity } from "./plc";
@@ -197,6 +205,11 @@ const stateSchema = v.object({
   groups: v.optional(v.array(storedGroupSchema))
 });
 
+/** A state file from an earlier version. */
+const olderSchema = v.object({
+  version: v.pipe(v.number(), v.ltValue(VERSION))
+});
+
 /** The collection a lexicon is published in, one record per lexicon with its NSID as the rkey. */
 const LEXICON_COLLECTION = "com.atproto.lexicon.schema";
 
@@ -221,15 +234,25 @@ type CirrusAccount = v.InferOutput<typeof cirrusAccountSchema>;
 interface Engine {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
-  /** Open its firehose. */
-  upgrade(url: string): Promise<FirehoseSocket>;
+  /** Open its firehose, which `hear` listens to from before it opens. */
+  upgrade(
+    url: string,
+    hear: (socket: FirehoseSocket) => void
+  ): Promise<unknown>;
   /** The `authorization` header that writes to an account's repo, for seeding. */
   authorization(account: StoredAccount): Promise<string>;
   /** Where it really runs: Terrarium's own traffic, which an interceptor in this process must let through. */
   readonly runtime: string;
   /** What the event log calls it: `pds:alice`, `pds:reference`, `host:groups`. */
   readonly component: string;
+  /** Settled when its process ends, with how, for one that nothing starts again. */
+  readonly died?: Promise<string> | undefined;
   dispose(): Promise<void>;
+}
+
+/** An engine at its host, and where it is in its life. */
+interface Hosted extends Living {
+  readonly engine: Engine;
 }
 
 /** A firehose, as both workerd's WebSockets and `ws`'s deliver it. */
@@ -289,6 +312,7 @@ export interface TerrariumOptions {
   readonly ports?: {
     readonly plc: number;
     readonly jetstream: number;
+    /** The first PDS's, and each other's the next one up; or 0 for any free one each, found again every time the sandbox starts. */
     readonly pds: number;
   };
   /** Have each PDS answer on its own port too, for clients outside this process that nothing intercepts. */
@@ -303,6 +327,8 @@ interface GroupHostBase {
   readonly name?: string | undefined;
   /** The command that starts its console (`["node", "<group-host>/web/build"]`), where a member approves an app's sign-in as a group, at `https://groups.internal` (`https://<name>.internal`). Without it, apps can't sign in as a group. */
   readonly console?: readonly string[] | undefined;
+  /** Variables for `command` and `console`, such as a database's address or a secret of the host's: `{ DATABASE_URL: process.env.DATABASE_URL }`. Neither is handed this process's environment, where a CI job's secrets are, beyond what any program needs to run. They can change the settings Terrarium chooses, such as `INVITE_REQUIRED`, but not where the host is or what it reaches. A Worker has `vars` of its own. */
+  readonly env?: Readonly<Record<string, string>> | undefined;
   /** Path prefixes of the host's own, such as `["/experimental/"]`, that its deployment's proxy sends it beside the reference host's `/xrpc/`, `/oauth/`, `/.well-known/` and `/img/`. With a console running, a request at the host's address for any other path is sent to the console, as a deployment's proxy sends it; with none, the host gets every path anyway. Each is an absolute path, matched by whole segments: `/experimental` takes `/experimental/inboxes`, not `/experimentally`. */
   readonly paths?: readonly string[] | undefined;
   /** The port the host listens on, at `127.0.0.1`. A free one when left out. */
@@ -467,7 +493,7 @@ export interface Terrarium extends AsyncDisposable {
   ): (pathname: string, init?: RequestInit) => Promise<Response>;
   /** A WebSocket to Jetstream without a socket, for clients that take a `connect` function. */
   connect(url: string): SocketLike;
-  /** The sandbox's reference PDSes, in the order they were first started, whether or not any account is on them. */
+  /** The sandbox's reference PDSes, in the order they were first started, whether or not any account is on them. One whose process has died isn't among them. */
   referencePdses(): readonly ReferencePds[];
   /** Start a reference PDS, `reference` unless it's given another name, with no accounts on it yet, as an app's sign-up flow finds a hosting provider's: or answer the one running. Its name is lowercase letters, digits and dashes, and not an account's or a group host's, since its host and handle domain are made from it as theirs are. With a state directory, it starts again with the sandbox. */
   startReferencePds(name?: string): Promise<ReferencePds>;
@@ -640,27 +666,25 @@ const keyedCollections = (records: readonly SeedRecord[]): Set<string> =>
   );
 
 const readState = async (file: string): Promise<State> => {
-  const text = await readFile(file, "utf8").catch(() => undefined);
+  const json = await readJson(file);
 
-  if (text === undefined) {
+  if (json === undefined) {
     return { version: VERSION, accounts: [] };
   }
 
-  const state: unknown = JSON.parse(text);
-  const parsed = v.safeParse(stateSchema, state);
-
-  if (!parsed.success) {
+  if (v.is(olderSchema, json)) {
     throw new Error(
       `${file} was made by an older Terrarium, whose accounts name other addresses. Delete its directory and start again.`
     );
   }
 
-  const { reference, ...read } = parsed.output;
+  const state = checked(file, stateSchema, json);
+  const { reference, ...read } = state;
 
   // A Terrarium with a single reference PDS kept it as `reference`, and started it with the sandbox only for an account on it. One with accounts is that PDS, by the name it has always had; one without is left as it was, unstarted, and its secrets are taken up when it's next started.
   return reference === undefined ||
     !read.accounts.some(({ engine }) => engine === "reference")
-    ? parsed.output
+    ? state
     : {
         ...read,
         references: { [DEFAULT_REFERENCE_PDS]: reference, ...read.references }
@@ -747,12 +771,24 @@ export const createTerrarium = async ({
   groupHost
 }: TerrariumOptions = {}): Promise<Terrarium> => {
   const stateFile = dir && join(dir, "terrarium.json");
+  /** The state directory, until `dispose` gives it up, or this does because the sandbox couldn't be made. */
+  const directory = new DisposableStack();
+  using unmade = new DisposableStack();
+
+  unmade.use(directory);
 
   if (dir) {
     await openStateDirectory(dir);
+    directory.use(await lockDirectory(dir));
   }
 
   const events = createEventLog(dir && join(dir, "events.jsonl"));
+
+  // What it has yet to write is written before the directory may be another sandbox's.
+  directory.defer(() => {
+    events.flush();
+  });
+
   /** Record an event in the sandbox's log. */
   const note = (event: NewEvent): TerrariumEvent => events.record(event);
   /** A component that didn't start, said in the event log and in the error, which names it: started beside others, it isn't simply the last to have said it was starting. */
@@ -789,7 +825,7 @@ export const createTerrarium = async ({
   /** The group hosts, by name, in the order they were given, once they've started. */
   const groupHosts = new Map<string, GroupHostRunning>();
   /** Each account's PDS, by the host its DID document names. The reference PDS is one, at one host, for every account on it. */
-  const engines = new Map<string, Engine>();
+  const engines = new Map<string, Hosted>();
   /** Each reference PDS, by name, once something needs it, and the private control API its interception forwards the sandbox's addresses to. */
   const references = new Map<
     string,
@@ -797,7 +833,7 @@ export const createTerrarium = async ({
   >();
   /** Apps put inside the sandbox, by host. */
   const mounted = new Map<string, (request: Request) => Promise<Response>>();
-  /** Ports given to PDSes still starting, which nothing asked for meanwhile may be given too. */
+  /** Ports given to PDSes still starting, which nothing asked for meanwhile may be given too, and those something else turned out to have. */
   const reserved = new Set<number>();
   /** Accounts still being made, whose names and handles nothing asked for meanwhile may take too, and the reference PDS each is being made on. */
   const making: Array<{
@@ -805,6 +841,11 @@ export const createTerrarium = async ({
     readonly handle: string;
     readonly pds?: string | undefined;
   }> = [];
+  /** The names of groups still being made, which nothing asked for meanwhile may take too, on another host either. */
+  const makingGroups = new Set<string>();
+  /** Where a Cirrus account's data is kept, with a state directory. */
+  const storageOf = (name: string): string | undefined =>
+    dir === undefined ? undefined : resolve(dir, "pds", name);
   /** When each account and group was asked for. */
   const turns = new WeakMap<object, number>();
   let asked = 0;
@@ -858,6 +899,8 @@ export const createTerrarium = async ({
       );
     }
   };
+  /** Aborted by `dispose`, for a start that would otherwise hold it up. */
+  const stopping = new AbortController();
   /** Starts under way, which `dispose` waits for: each then finds the sandbox disposing, and stops what it started rather than leave it running. */
   const underway = new Set<Promise<unknown>>();
   const track = async <T>(starting: Promise<T>): Promise<T> => {
@@ -870,15 +913,45 @@ export const createTerrarium = async ({
     }
   };
 
-  const localOf = (account: StoredAccount): string | undefined =>
-    listen ? `http://${host}:${String(account.port)}` : undefined;
+  /** What to say of an engine whose process has died, by its host: nothing for one that hasn't. */
+  const crashOf = (at: string): string | undefined => {
+    const hosted = engines.get(at);
+
+    return hosted?.life.state === "crashed"
+      ? `${hosted.component} stopped on its own: ${hosted.life.why}`
+      : undefined;
+  };
+  /** The engine at a host, if there is one: refused, saying how it ended, once its process has died, rather than asked at a port nothing listens on. */
+  const engineAt = (at: string): Engine | undefined => {
+    const crash = crashOf(at);
+
+    if (crash !== undefined) {
+      throw new Error(crash);
+    }
+
+    return engines.get(at)?.engine;
+  };
 
   /** The name of the reference PDS an account on one is on: the first label of the host its `endpoint` names. */
   const pdsOf = (account: StoredAccount): string =>
     new URL(account.endpoint).hostname.slice(0, -`.${PDS_DOMAIN}`.length);
 
+  const localOf = (account: StoredAccount): string | undefined => {
+    // A reference PDS's port is its own, wherever it was when the account was made.
+    const { port } =
+      (account.engine === "reference"
+        ? storedReferences.get(pdsOf(account))
+        : undefined) ?? account;
+
+    return listen ? `http://${host}:${String(port)}` : undefined;
+  };
+
   const dataOf = (account: StoredAccount): Account => {
-    const alias = localOf(account);
+    // Where nothing answers any more isn't an address to give.
+    const alias =
+      crashOf(new URL(account.endpoint).host) === undefined
+        ? localOf(account)
+        : undefined;
 
     return {
       name: account.name,
@@ -897,51 +970,144 @@ export const createTerrarium = async ({
     // oxlint-disable-next-line eslint/no-use-before-define -- an account signs in through the sandbox, which exists by the time anyone asks for one.
     accountIn(terrarium, dataOf(account));
 
-  /** Feed a PDS's firehose to Jetstream, and pick it up again if it drops, for as long as the sandbox runs. */
-  const follow = async (engine: Engine, endpoint: string): Promise<void> => {
-    const socket = await engine.upgrade(
-      `${endpoint}/xrpc/com.atproto.sync.subscribeRepos`
+  /** Feed a PDS's firehose to Jetstream, from `cursor` if it's given one, and pick it up again if it drops, for as long as the sandbox runs. */
+  const follow = async (
+    hosted: Hosted,
+    endpoint: string,
+    tries = 0,
+    cursor?: number
+  ): Promise<void> => {
+    const { engine, component } = hosted;
+    /** The last frame it sent, which says where to go on from: read only if the firehose drops. */
+    let last: Uint8Array | undefined;
+    let closed = false as boolean;
+
+    await within(
+      START_MS,
+      engine.upgrade(
+        `${endpoint}/xrpc/com.atproto.sync.subscribeRepos${cursor === undefined ? "" : `?cursor=${String(cursor)}`}`,
+        (socket) => {
+          socket.addEventListener("message", ({ data }) => {
+            // An ArrayBuffer from workerd, a Buffer from `ws`.
+            if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
+              last = new Uint8Array(data);
+              jetstream.ingest(last, component, new URL(endpoint).host);
+            }
+          });
+          socket.addEventListener("close", () => {
+            closed = true;
+
+            if (hosted.life.state === "running") {
+              const since = last && seqOf(last);
+
+              become(hosted, {
+                state: "reconnecting",
+                tries: last === undefined ? tries : 0
+              });
+              // oxlint-disable-next-line eslint/no-use-before-define -- follow and refollow call each other, so one has to come first; this runs once the firehose drops, long after both exist.
+              void refollow(hosted, endpoint, since ?? cursor);
+            }
+          });
+        }
+      ),
+      () => `${component}'s firehose didn't open in ${seconds(START_MS)}.`
     );
 
-    socket.addEventListener("message", ({ data }) => {
-      // An ArrayBuffer from workerd, a Buffer from `ws`.
-      if (data instanceof ArrayBuffer || data instanceof Uint8Array) {
-        jetstream.ingest(
-          new Uint8Array(data),
-          engine.component,
-          new URL(endpoint).host
-        );
-      }
-    });
-    socket.addEventListener("close", () => {
-      if (!over() && engines.get(new URL(endpoint).host) === engine) {
-        // oxlint-disable-next-line eslint/no-use-before-define -- follow and refollow call each other, so one has to come first; this runs once the firehose drops, long after both exist.
-        void refollow(engine, endpoint);
-      }
-    });
+    if (closed) {
+      throw new Error("its firehose closed as it opened");
+    }
+
+    // Its process may have died, or the sandbox be stopping it, while it opened.
+    if (
+      hosted.life.state === "starting" ||
+      hosted.life.state === "reconnecting"
+    ) {
+      become(hosted, { state: "running", tries });
+    }
   };
 
-  /** Follow a PDS's firehose again after it drops. A PDS whose process has stopped can't be followed any more: that mustn't take the process holding the sandbox with it, and nothing else would say so. */
-  const refollow = async (engine: Engine, endpoint: string): Promise<void> => {
-    try {
-      await follow(engine, endpoint);
-    } catch (error) {
-      if (!over()) {
+  /** How often a host's firehose has been asked for again, while it's still wanted: not once its process has died, or it's being stopped. */
+  const triesOf = ({ life }: Hosted): number | undefined =>
+    life.state === "reconnecting" ? life.tries : undefined;
+
+  /** Follow a PDS's firehose again after it drops, from the last event it sent, waiting longer before each try. A PDS can stop being there to follow, which mustn't take the process holding the sandbox with it, and nothing else would say so. */
+  const refollow = async (
+    hosted: Hosted,
+    endpoint: string,
+    cursor: number | undefined
+  ): Promise<void> => {
+    let error: unknown = new Error("it closes every connection");
+
+    for (;;) {
+      const wait = RETRY_MS[triesOf(hosted) ?? 0];
+
+      if (wait === undefined) {
         const message = `Terrarium lost ${endpoint}'s firehose and couldn't reconnect (${error instanceof Error ? error.message : String(error)}), so Jetstream no longer carries its accounts' events.`;
 
+        become(hosted, { state: "lost" });
         note({
           kind: "lifecycle",
-          from: engine.component,
+          from: hosted.component,
           failed: true,
           data: { state: "lost", message }
         });
         console.error(inert(message));
+
+        return;
+      }
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each try waits for the one before it to have failed.
+      await sleep(wait, undefined, { ref: false });
+
+      const tries = triesOf(hosted);
+
+      if (tries === undefined) {
+        return;
+      }
+
+      become(hosted, { state: "reconnecting", tries: tries + 1 });
+
+      try {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- see above.
+        await follow(hosted, endpoint, tries + 1, cursor);
+        note({
+          kind: "lifecycle",
+          from: hosted.component,
+          data: {
+            state: "ready",
+            message: `Its firehose dropped, and Jetstream follows it again${cursor === undefined ? "" : `, from ${String(cursor)}`}.`
+          }
+        });
+
+        return;
+      } catch (failed) {
+        error = failed;
+      }
+
+      if (triesOf(hosted) === undefined) {
+        return;
       }
     }
   };
 
+  /** Notice an engine's process ending on its own, so nothing takes it for one that's running. */
+  const watch = async (hosted: Hosted): Promise<void> => {
+    const why = await hosted.engine.died;
+
+    if (
+      why !== undefined &&
+      hosted.life.state !== "stopping" &&
+      hosted.life.state !== "stopped"
+    ) {
+      become(hosted, { state: "crashed", why });
+      console.error(
+        `Terrarium's ${hosted.component} stopped on its own: ${why}`
+      );
+    }
+  };
+
   /** Put a PDS or group host at its host, once: a second for a host that has one is refused, rather than put in the first's place, where the first would run on with nothing left to stop it. Refused too once the sandbox is disposing, which would never stop it. Whoever started it stops it then. */
-  const register = (at: string, engine: Engine): void => {
+  const register = (at: string, engine: Engine): Hosted => {
     alive(`start ${engine.component}`);
 
     const there = engines.get(at);
@@ -952,32 +1118,46 @@ export const createTerrarium = async ({
       );
     }
 
-    engines.set(at, engine);
+    const hosted: Hosted = {
+      engine,
+      component: engine.component,
+      life: { state: "starting" }
+    };
+
+    engines.set(at, hosted);
+    void watch(hosted);
+
+    return hosted;
   };
   /** Take a PDS or group host away from its host, if it's still the one there. */
-  const unregister = (at: string, engine: Engine): void => {
-    if (engines.get(at) === engine) {
+  const unregister = (at: string, hosted: Hosted): void => {
+    become(hosted, { state: "stopping" });
+
+    if (engines.get(at) === hosted) {
       engines.delete(at);
     }
   };
 
   const save = async (): Promise<void> => {
-    if (!stateFile) {
+    // Once it's disposed, the directory may be another sandbox's.
+    if (!stateFile || lifecycle === "disposed") {
       return;
     }
 
-    await replaceFile(stateFile, () =>
-      JSON.stringify(
-        {
-          ...state,
-          // Left out when there's none, as a Terrarium before them left it out.
-          references:
-            storedReferences.size > 0
-              ? Object.fromEntries(storedReferences)
-              : undefined
-        },
-        null,
-        2
+    await track(
+      replaceFile(stateFile, () =>
+        JSON.stringify(
+          {
+            ...state,
+            // Left out when there's none, as a Terrarium before them left it out.
+            references:
+              storedReferences.size > 0
+                ? Object.fromEntries(storedReferences)
+                : undefined
+          },
+          null,
+          2
+        )
       )
     );
   };
@@ -1015,7 +1195,7 @@ export const createTerrarium = async ({
       .map((each) => referencePdsNames(each))
       .find(({ handleDomain }) => lower.endsWith(`.${handleDomain}`));
 
-    return vouching && engines.get(vouching.host);
+    return vouching && engineAt(vouching.host);
   };
 
   /**
@@ -1070,7 +1250,7 @@ export const createTerrarium = async ({
   const profileOf = async (
     account: StoredAccount
   ): Promise<Profile | undefined> => {
-    const engine = engines.get(new URL(account.endpoint).host);
+    const engine = engineAt(new URL(account.endpoint).host);
     const response = await engine?.fetch(
       new Request(
         `${account.endpoint}/xrpc/com.atproto.repo.getRecord?repo=${account.did}&collection=app.bsky.actor.profile&rkey=self`
@@ -1105,7 +1285,7 @@ export const createTerrarium = async ({
   // From the PDS the DID document names, as the real CDN finds it: wherever the account or group is now, and whoever made it.
   const images = cdn(async (did, cid) => {
     const pds = identityOf(did)?.host;
-    const engine = pds === undefined ? undefined : engines.get(pds);
+    const engine = pds === undefined ? undefined : engineAt(pds);
 
     if (pds === undefined || !engine) {
       return undefined;
@@ -1162,7 +1342,7 @@ export const createTerrarium = async ({
       return images(request);
     }
 
-    const engine = engines.get(url.host);
+    const engine = engineAt(url.host);
 
     if (engine) {
       trace.to = engine.component;
@@ -1326,18 +1506,72 @@ export const createTerrarium = async ({
     return port;
   };
 
+  /** The port a new PDS is given: the next of the PDS ports, or 0 when they're to be free ones, until it has one. */
+  const newPdsPort = (): number => (ports.pds === 0 ? 0 : nextPdsPort());
+
+  /**
+   * Start a PDS on the port it was given, `kept.port`, when the sandbox answers on its ports, and otherwise on whichever is free as it binds one.
+   *
+   * With `ports.pds` at 0 that's how it gets the one it answers on too, each time it starts. Otherwise a new PDS's port is Terrarium's choice, so if something else has it, it's given the next. Not the first of them, which is `ports.pds` itself, nor one the state file keeps, where clients of an earlier run look for it.
+   */
+  const onPdsPort = async <T extends { readonly runtime: string }>(
+    kept: { port: number },
+    fresh: boolean,
+    report: Reporter,
+    startOn: (port: number) => Promise<T>
+  ): Promise<T> => {
+    const free = ports.pds === 0 || kept.port === 0;
+
+    if (free || !listen) {
+      const engine = await startOn(0);
+
+      if (free) {
+        kept.port = Number(new URL(engine.runtime).port);
+      }
+
+      return engine;
+    }
+
+    if (!fresh || kept.port === ports.pds) {
+      return onNamedPort(
+        kept.port,
+        fresh ? "`ports.pds`" : `an earlier run, in ${String(stateFile)}`,
+        startOn
+      );
+    }
+
+    let given = false;
+
+    return onOwnPort({
+      report,
+      start: startOn,
+      choose() {
+        // What it was given is something else's, and what it's given next is its own: neither is anyone else's from here on.
+        if (given) {
+          reserved.add(kept.port);
+          kept.port = nextPdsPort();
+          reserved.add(kept.port);
+        }
+
+        given = true;
+
+        return kept.port;
+      }
+    });
+  };
+
   /** A reference PDS as callers see it. */
   const referenceView = (name: string): ReferencePds => {
     const { host: at, handleDomain } = referencePdsNames(name);
-    const port = storedReferences.get(name)?.port;
+    /** 0 until it has one. */
+    const port = storedReferences.get(name)?.port ?? 0;
 
     return {
       name,
       endpoint: `https://${at}`,
       did: `did:web:${at}`,
       handleDomain,
-      ...(listen &&
-        port !== undefined && { local: `http://${host}:${String(port)}` })
+      ...(listen && port !== 0 && { local: `http://${host}:${String(port)}` })
     };
   };
 
@@ -1389,12 +1623,10 @@ export const createTerrarium = async ({
         kept = legacy;
         delete state.reference;
       } else {
-        // Among the PDS ports, as a Cirrus account's is, when the sandbox answers on its ports, and taken before anything here waits, so an account asked for meanwhile is given the next; otherwise on any, as Miniflare picks a Cirrus's.
-        const port = listen ? nextPdsPort() : await freePort();
+        // Among the PDS ports, as a Cirrus account's is, and taken before anything here waits, so an account asked for meanwhile is given the next.
+        const port = newPdsPort();
 
-        if (listen) {
-          reserved.add(port);
-        }
+        reserved.add(port);
 
         try {
           kept = {
@@ -1435,39 +1667,52 @@ export const createTerrarium = async ({
         // oxlint-disable-next-line eslint/no-use-before-define -- the sandbox's own API is built from these functions, and starts a reference PDS only once it exists.
         await serve(control(terrarium, { from: component }), {
           host: "127.0.0.1",
-          port: await freePort()
+          port: 0
         })
       );
 
       report({ kind: "lifecycle", data: { state: "starting" } });
 
-      const engine = await referenceEngine(component, {
-        secrets,
-        names,
-        // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
-        host: listen ? host : DEFAULT_HOST,
-        port,
-        control: api.url,
-        // The default one's where a sandbox with one reference PDS has always kept it.
-        dir:
-          dir === undefined
-            ? undefined
-            : name === DEFAULT_REFERENCE_PDS
-              ? resolve(dir, "reference")
-              : resolve(dir, "reference-pdses", name),
-        report
-      });
+      const engine = await onPdsPort(
+        kept,
+        fresh && legacy === undefined,
+        report,
+        async (at) =>
+          referenceEngine(component, {
+            secrets,
+            names,
+            // Where the sandbox's other local ports are, as its Cirrus accounts' are: nowhere but this machine unless it's serving a LAN.
+            host: listen ? host : DEFAULT_HOST,
+            port: at,
+            control: api.url,
+            // The default one's where a sandbox with one reference PDS has always kept it.
+            dir:
+              dir === undefined
+                ? undefined
+                : name === DEFAULT_REFERENCE_PDS
+                  ? resolve(dir, "reference")
+                  : resolve(dir, "reference-pdses", name),
+            report,
+            signal: stopping.signal
+          })
+      );
 
       starting.defer(async () => engine.dispose());
+
+      if (kept.port !== port) {
+        await save();
+      }
+
       report({
         kind: "lifecycle",
         data: { state: "ready", url: engine.runtime }
       });
-      register(names.host, engine);
+      const hosted = register(names.host, engine);
+
       starting.defer(() => {
-        unregister(names.host, engine);
+        unregister(names.host, hosted);
       });
-      await follow(engine, `https://${names.host}`);
+      await follow(hosted, `https://${names.host}`);
       // Followed: the sandbox stops it, and closes its control API, when it's disposed.
       starting.move();
 
@@ -1511,7 +1756,7 @@ export const createTerrarium = async ({
     }
 
     try {
-      return (await starting).engine;
+      await starting;
     } catch (error) {
       // Not left broken: the next account to need it tries again.
       if (references.get(name) === starting) {
@@ -1520,9 +1765,22 @@ export const createTerrarium = async ({
 
       throw error;
     }
+
+    // Refused if its process has died since, rather than started again: without a state directory its accounts went with it, and one that's there again says nothing of what stopped it, which is for whoever runs the test to know.
+    const engine = engineAt(referencePdsNames(name).host);
+
+    if (engine === undefined) {
+      throw new Error(`The reference PDS ${name} has been stopped.`);
+    }
+
+    return engine;
   };
 
-  const start = async (account: StoredAccount): Promise<void> => {
+  /** Start the PDS an account is on. A `fresh` account's port may still change. */
+  const start = async (
+    account: StoredAccount,
+    fresh = false
+  ): Promise<void> => {
     if (account.engine === "reference") {
       await referencePds(pdsOf(account));
 
@@ -1539,6 +1797,7 @@ export const createTerrarium = async ({
     const component = `pds:${account.name}`;
     const report = reporter(events, component);
     const { kemKey } = account;
+    const storage = storageOf(account.name);
 
     try {
       // Let go, last first, if it isn't followed in the end: put at its host, then its `workerd`.
@@ -1549,20 +1808,22 @@ export const createTerrarium = async ({
           alive(`start ${component}`);
           report({ kind: "lifecycle", data: { state: "starting" } });
 
-          return startCirrus({
-            account: {
-              did: account.did,
-              handle: account.handle,
-              hostname: endpoint.host,
-              password: account.password,
-              signingKey: account.signingKey,
-              kemKey
-            },
-            ...(dir && { persist: resolve(dir, "pds", account.name) }),
-            outbound: async (request) => route(request, component),
-            output: workerdLogs(report),
-            ...(listen && { listen: { host, port: account.port } })
-          });
+          return onPdsPort(account, fresh, report, async (at) =>
+            startCirrus({
+              account: {
+                did: account.did,
+                handle: account.handle,
+                hostname: endpoint.host,
+                password: account.password,
+                signingKey: account.signingKey,
+                kemKey
+              },
+              ...(storage !== undefined && { persist: storage }),
+              outbound: async (request) => route(request, component),
+              output: workerdLogs(report),
+              ...(listen && { listen: { host, port: at } })
+            })
+          );
         })
       );
 
@@ -1579,15 +1840,31 @@ export const createTerrarium = async ({
         authorization: async () => Promise.resolve(`Bearer ${cirrus.authToken}`)
       };
 
-      register(endpoint.host, engine);
+      const hosted = register(endpoint.host, engine);
+
       starting.defer(() => {
-        unregister(endpoint.host, engine);
+        unregister(endpoint.host, hosted);
       });
-      await follow(engine, endpoint.origin);
+      await follow(hosted, endpoint.origin);
       // Followed: the sandbox stops it when it's disposed.
       starting.move();
     } catch (error) {
       throw notStarted(component, error);
+    }
+  };
+
+  /** Start the PDS of an account being made, and if it doesn't start, remove whatever it had written, so the account can be asked for again. */
+  const startNew = async (account: StoredAccount): Promise<void> => {
+    try {
+      await start(account, true);
+    } catch (error) {
+      const storage = storageOf(account.name);
+
+      if (storage !== undefined) {
+        await rm(storage, { recursive: true, force: true, maxRetries: 5 });
+      }
+
+      throw error;
     }
   };
 
@@ -1795,16 +2072,18 @@ export const createTerrarium = async ({
         runtime: started.runtimes[0] ?? "",
         component,
         fetch: async (request) => started.fetch(request),
-        upgrade: async (url) => started.upgrade(url),
+        upgrade: async (url, hear) => started.upgrade(url, hear),
+        died: started.died,
         dispose: async () => started.dispose(),
         authorization() {
           throw new Error("A group is written as by its members, not seeded.");
         }
       };
 
-      register(names.host, engine);
+      const hosted = register(names.host, engine);
+
       starting.defer(() => {
-        unregister(names.host, engine);
+        unregister(names.host, hosted);
       });
       groupHosts.set(name, {
         name,
@@ -1831,7 +2110,7 @@ export const createTerrarium = async ({
         });
       }
 
-      await follow(engine, `https://${names.host}`);
+      await follow(hosted, `https://${names.host}`);
       // Followed: the sandbox stops it when it's disposed.
       starting.move();
     } catch (error) {
@@ -1860,18 +2139,44 @@ export const createTerrarium = async ({
     });
     // Its subscribers are told first, as a server's clients are when it goes.
     jetstream.close();
+    // Given up on rather than waited out: a reference PDS may be a minute from ready.
+    stopping.abort(new Error("the sandbox was disposed before it was ready."));
     await Promise.allSettled(underway);
+
+    /** What wouldn't stop, and why. Everything else is let go of first: one that won't mustn't leave the rest running, or a port listening that keeps the process from ever exiting. */
+    const failures: Error[] = [];
+
     await Promise.all(
-      [...engines.values()].map(async (engine) => {
-        await engine.dispose();
-        note({
-          kind: "lifecycle",
-          from: engine.component,
-          data: { state: "stopped" }
-        });
+      [...engines.values()].map(async (hosted) => {
+        const { engine } = hosted;
+
+        become(hosted, { state: "stopping" });
+
+        try {
+          await engine.dispose();
+          become(hosted, { state: "stopped" });
+          note({
+            kind: "lifecycle",
+            from: engine.component,
+            data: { state: "stopped" }
+          });
+        } catch (error) {
+          const message = `${engine.component} didn't stop cleanly: ${error instanceof Error ? error.message : String(error)}`;
+
+          failures.push(new Error(message, { cause: error }));
+          note({
+            kind: "lifecycle",
+            from: engine.component,
+            failed: true,
+            data: { state: "stopped", message }
+          });
+        }
       })
     );
     engines.clear();
+    // Saves of what was made as it was disposed.
+    await Promise.allSettled(underway);
+    // Closing a listener never fails.
     await Promise.all(
       [...references.values()].map(async (starting) =>
         (await starting.catch(() => undefined))?.api.close()
@@ -1883,7 +2188,14 @@ export const createTerrarium = async ({
       from: "terrarium",
       data: { state: "stopped" }
     });
-    events.flush();
+    directory.dispose();
+
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures,
+        `The sandbox was disposed, but ${failures.map(({ message }) => message).join("; ")}`
+      );
+    }
   });
 
   const terrarium: Terrarium = {
@@ -1897,7 +2209,9 @@ export const createTerrarium = async ({
     internal(url) {
       const { origin } = new URL(url);
 
-      for (const { runtime } of engines.values()) {
+      for (const {
+        engine: { runtime }
+      } of engines.values()) {
         if (runtime === origin) {
           return true;
         }
@@ -1911,7 +2225,12 @@ export const createTerrarium = async ({
 
       return false;
     },
-    hosts: () => [...new Set([...engines.keys(), ...mounted.keys()])],
+    hosts: () => [
+      ...new Set([
+        ...[...engines.keys()].filter((at) => crashOf(at) === undefined),
+        ...mounted.keys()
+      ])
+    ],
     mount(appHost, handler) {
       alive(`mount ${appHost}`);
 
@@ -1955,7 +2274,10 @@ export const createTerrarium = async ({
 
       return found && publicView(found);
     },
-    referencePdses: () => [...storedReferences.keys()].map(referenceView),
+    referencePdses: () =>
+      [...storedReferences.keys()]
+        .filter((name) => crashOf(referencePdsNames(name).host) === undefined)
+        .map(referenceView),
     async startReferencePds(name = DEFAULT_REFERENCE_PDS) {
       alive(`start the reference PDS ${name}`);
       await referencePds(name);
@@ -2064,8 +2386,13 @@ export const createTerrarium = async ({
           );
 
           if (!created.ok) {
+            const why = await created.text();
+
+            // Nothing in the sandbox has the handle, or it would have been refused above.
             throw new Error(
-              `The reference PDS ${onPds} refused ${name}: ${inert(await created.text())}`
+              dir !== undefined && why.includes("Handle already taken")
+                ? `The reference PDS ${onPds} already has an account at ${accountHandle} that isn't in ${String(stateFile)}: someone signed up there through an app, or a sandbox was stopped while it was making it. Give this one another name or handle, or delete ${dir} to start the whole sandbox afresh.`
+                : `The reference PDS ${onPds} refused ${name}: ${inert(why)}`
             );
           }
 
@@ -2085,6 +2412,15 @@ export const createTerrarium = async ({
           return publicView(account);
         }
 
+        const storage = storageOf(name);
+
+        // An account is on its PDS before it's in the state file, so a kill in between leaves the one without the other.
+        if (storage !== undefined && existsSync(storage)) {
+          throw new Error(
+            `${storage} has data of an account called ${name} that isn't in ${String(stateFile)}: a sandbox was stopped while it was making it, or that file was deleted or put back from before it. Its keys are gone, so it can't be used, and another can't be made over it: delete that directory to make ${name} afresh.`
+          );
+        }
+
         if (groupHosts.has(name)) {
           throw new Error(
             `${name} is a group host's name, at https://${name}.${PDS_DOMAIN}, where the account's PDS would be.`
@@ -2092,7 +2428,7 @@ export const createTerrarium = async ({
         }
 
         // Taken before anything here waits, so an account asked for meanwhile is given the next.
-        port = nextPdsPort();
+        port = newPdsPort();
         reserved.add(port);
 
         const endpoint = `https://${name}.${PDS_DOMAIN}`;
@@ -2146,7 +2482,7 @@ export const createTerrarium = async ({
           kemKey
         };
 
-        await track(start(account));
+        await track(startNew(account));
         inTurn(stored, account, turn);
         await save();
 
@@ -2163,7 +2499,7 @@ export const createTerrarium = async ({
       alive(`seed ${name}'s repo`);
 
       const account = stored.find((candidate) => candidate.name === name);
-      const engine = account && engines.get(new URL(account.endpoint).host);
+      const engine = account && engineAt(new URL(account.endpoint).host);
 
       if (!account || !engine) {
         throw new Error(`There's no account called ${name}.`);
@@ -2330,26 +2666,43 @@ export const createTerrarium = async ({
       const on = groupHostOf(hostName);
       v.parse(nameSchema, name);
 
-      if (storedGroups.some((group) => group.name === name)) {
+      if (
+        makingGroups.has(name) ||
+        storedGroups.some((group) => group.name === name)
+      ) {
         throw new Error(`There's already a group called ${name}.`);
       }
 
-      const handle = `${name}.${on.names.handleDomain}`;
-      const { did } = await createOnHost(on.client, person(founder), {
-        handle,
-        displayName,
-        description,
-        joinPolicy,
-        roles
-      });
-      const group = { name, did, handle, founder, host: on.name };
+      // Everyone it names, before the host is asked for anything: it can't be unmade there.
+      for (const each of [founder, ...Object.keys(members)]) {
+        person(each);
+      }
 
-      // Kept as soon as the host has it, so the sandbox's state never lacks a group its PLC directory and host know.
-      inTurn(storedGroups, group, turn);
+      const handle = `${name}.${on.names.handleDomain}`;
+      let group: v.InferOutput<typeof storedGroupSchema>;
+
+      makingGroups.add(name);
+
+      try {
+        const { did } = await createOnHost(on.client, person(founder), {
+          handle,
+          displayName,
+          description,
+          joinPolicy,
+          roles
+        });
+
+        group = { name, did, handle, founder, host: on.name };
+        // Kept as soon as the host has it, so the sandbox's state never lacks a group its PLC directory and host know.
+        inTurn(storedGroups, group, turn);
+      } finally {
+        makingGroups.delete(name);
+      }
+
       await save();
 
       // The founder's side of their membership, as the app they made it with writes it.
-      await confirm(on.client, person(founder), did);
+      await confirm(on.client, person(founder), group.did);
 
       for (const [member, memberRoles] of Object.entries(members)) {
         if (member === founder) {
@@ -2360,13 +2713,13 @@ export const createTerrarium = async ({
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
           const invited = await terrarium.invite(name, member);
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
-          await requestJoin(on.client, person(member), did, invited);
+          await requestJoin(on.client, person(member), group.did, invited);
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
           await terrarium.admit(name, member, memberRoles);
         } else {
           // Only their request, which the group's write admits: their own side is their app's to write, once they're in.
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
-          await requestJoin(on.client, person(member), did);
+          await requestJoin(on.client, person(member), group.did);
           // oxlint-disable-next-line eslint/no-await-in-loop -- likewise.
           await terrarium.admit(name, member, memberRoles);
         }
@@ -2472,6 +2825,7 @@ export const createTerrarium = async ({
 
     // Started: disposing of it is the caller's now.
     startup.move();
+    unmade.move();
   }
 
   lifecycle = "ready";

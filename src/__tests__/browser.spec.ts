@@ -28,7 +28,9 @@ describe("the browser `terrarium browser` starts", () => {
     // Only the control API's answer about its proxy matters here.
     sandbox = createServer((_, outgoing) => {
       outgoing.writeHead(200, { "content-type": "application/json" });
-      outgoing.end(JSON.stringify({ port: 2586, spki: ["key"] }));
+      outgoing.end(
+        JSON.stringify({ port: 2586, spki: ["key"], ca: "certificate" })
+      );
     });
     await new Promise<void>((resolve) => {
       sandbox.listen(0, "127.0.0.1", resolve);

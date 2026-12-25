@@ -17,6 +17,8 @@ import {
 } from "../bridge";
 import { kemKeyFrom, keyFrom } from "../keys";
 import { once } from "../lifetime";
+import { miniflareReady, seconds, START_MS } from "./ready";
+import { keptIn, temporaryDirectory } from "../temporary";
 
 /** Cirrus bundled into one module by `yarn build:engines`, with its Durable Objects. Found from the source (`src/engines/`) and from the built package (`dist/`) alike. */
 const BUNDLE =
@@ -52,8 +54,11 @@ export interface CirrusOptions {
 export interface CirrusEngine extends AsyncDisposable {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
-  /** Open a WebSocket on the PDS (its firehose), accepted and ready to listen to. */
-  upgrade(url: string): Promise<WorkerWebSocket>;
+  /** Open a WebSocket on the PDS (its firehose), accepted and ready to listen to. What the PDS says as it opens, such as the events since a `cursor`, is delivered as it's accepted, which only a listener `hear` adds is in time for. */
+  upgrade(
+    url: string,
+    hear?: (socket: WorkerWebSocket) => void
+  ): Promise<WorkerWebSocket>;
   /** The bearer token Cirrus accepts for writes outside OAuth, for seeding. */
   readonly authToken: string;
   /** Where Miniflare reaches its `workerd` process: Terrarium's own traffic, which an interceptor must let through. */
@@ -70,6 +75,17 @@ const jwtSecret = (signingKey: string): string =>
   createHmac("sha256", signingKey)
     .update("terrarium/cirrus/jwt-secret")
     .digest("base64");
+
+/** Each password's hash, for as long as this process runs. Making one holds up everything else in the process for 60 ms or more, and most accounts have the same password. */
+const hashes = new Map<string, Promise<string>>();
+
+const hashOf = async (password: string): Promise<string> => {
+  const made = hashes.get(password) ?? hash(password, 10);
+
+  hashes.set(password, made);
+
+  return made;
+};
 
 /** Start one Cirrus PDS under Miniflare, on the real `workerd` runtime, for one account. */
 export const startCirrus = async ({
@@ -89,57 +105,63 @@ export const startCirrus = async ({
   const kemKey = await kemKeyFrom(account.kemKey);
   const authToken = secret();
   // Written in Miniflare 4’s shape, which Miniflare 5 still converts: the shape Wrangler’s own options come in.
-  const miniflare = new Miniflare(
-    convertV4MiniflareOptions({
-      modules: true,
-      scriptPath: BUNDLE,
-      // Module names are relative to this; left to the default (the working directory), a bundle outside it gets a `../` name that workerd refuses.
-      modulesRoot: dirname(BUNDLE),
-      compatibilityDate: "2025-12-02",
-      compatibilityFlags: ["nodejs_compat"],
-      durableObjects: {
-        ACCOUNT: { className: "AccountDurableObject", useSQLite: true },
-        SPACES: { className: "SpaceDurableObject", useSQLite: true },
-        SPACES_INDEX: { className: "SpaceIndexDurableObject", useSQLite: true }
-      },
-      r2Buckets: ["BLOBS"],
-      bindings: {
-        DID: account.did,
-        HANDLE: account.handle,
-        PDS_HOSTNAME: account.hostname,
-        AUTH_TOKEN: authToken,
-        SIGNING_KEY: account.signingKey,
-        SIGNING_KEY_PUBLIC: (await signingKey.exportPublicKey("did")).slice(
-          "did:key:".length
-        ),
-        JWT_SECRET: jwtSecret(account.signingKey),
-        PASSWORD_HASH: await hash(account.password, 10),
-        // Atproto spaces, which the account's DID document already names this key for.
-        SPACES_ENABLED: "true",
-        SPACES_KEM_KEY: account.kemKey,
-        SPACES_KEM_KEY_PUBLIC: (await kemKey.exportPublicKey("did")).slice(
-          "did:key:".length
-        )
-      },
-      ...(persist !== undefined && { resourcePersistencePath: persist }),
-      // Miniflare's own fixed `request.cf`, rather than one it asks Cloudflare for. Cirrus doesn't read it.
-      cf: false,
-      ...(listen && { host: listen.host, port: listen.port }),
-      ...(output && { handleStructuredLogs: output }),
-      outboundService: async (request): Promise<WorkerResponse> =>
-        responseToWorker(await outbound(await fromWorker(request)))
-    })
+  const options = convertV4MiniflareOptions({
+    modules: true,
+    scriptPath: BUNDLE,
+    // Module names are relative to this; left to the default (the working directory), a bundle outside it gets a `../` name that workerd refuses.
+    modulesRoot: dirname(BUNDLE),
+    compatibilityDate: "2025-12-02",
+    compatibilityFlags: ["nodejs_compat"],
+    durableObjects: {
+      ACCOUNT: { className: "AccountDurableObject", useSQLite: true },
+      SPACES: { className: "SpaceDurableObject", useSQLite: true },
+      SPACES_INDEX: { className: "SpaceIndexDurableObject", useSQLite: true }
+    },
+    r2Buckets: ["BLOBS"],
+    bindings: {
+      DID: account.did,
+      HANDLE: account.handle,
+      PDS_HOSTNAME: account.hostname,
+      AUTH_TOKEN: authToken,
+      SIGNING_KEY: account.signingKey,
+      SIGNING_KEY_PUBLIC: (await signingKey.exportPublicKey("did")).slice(
+        "did:key:".length
+      ),
+      JWT_SECRET: jwtSecret(account.signingKey),
+      PASSWORD_HASH: await hashOf(account.password),
+      // Atproto spaces, which the account's DID document already names this key for.
+      SPACES_ENABLED: "true",
+      SPACES_KEM_KEY: account.kemKey,
+      SPACES_KEM_KEY_PUBLIC: (await kemKey.exportPublicKey("did")).slice(
+        "did:key:".length
+      )
+    },
+    ...(persist !== undefined && { resourcePersistencePath: persist }),
+    // Miniflare's own fixed `request.cf`, rather than one it asks Cloudflare for. Cirrus doesn't read it.
+    cf: false,
+    ...(listen && { host: listen.host, port: listen.port }),
+    ...(output && { handleStructuredLogs: output }),
+    outboundService: async (request): Promise<WorkerResponse> =>
+      responseToWorker(await outbound(await fromWorker(request)))
+  });
+  // Miniflare's own directory, removed if it isn't ready in the end.
+  await using starting = new AsyncDisposableStack();
+  const { path } = starting.use(await temporaryDirectory());
+  const miniflare = keptIn(path, () => new Miniflare(options));
+
+  const { origin: runtime } = await miniflareReady(
+    miniflare,
+    START_MS,
+    () =>
+      `Cirrus wasn't ready after ${seconds(START_MS)}: its workerd never said it was listening.`
   );
 
-  // A workerd that never became ready is stopped, rather than left running beside whatever started with it.
-  const { origin: runtime } = await miniflare.ready.catch(
-    async (error: unknown) => {
-      await miniflare.dispose();
-      throw error;
-    }
-  );
-
-  const dispose = once(async () => miniflare.dispose());
+  // Ready: what's left to let go of is this engine's now.
+  const kept = starting.move();
+  const dispose = once(async () => {
+    await miniflare.dispose();
+    await kept.disposeAsync();
+  });
 
   return {
     authToken,
@@ -149,7 +171,7 @@ export const startCirrus = async ({
         await miniflare.dispatchFetch(await toWorker(request))
       );
     },
-    async upgrade(url) {
+    async upgrade(url, hear) {
       const response = await miniflare.dispatchFetch(url, {
         headers: { upgrade: "websocket" }
       });
@@ -160,6 +182,7 @@ export const startCirrus = async ({
         );
       }
 
+      hear?.(response.webSocket);
       response.webSocket.accept();
 
       return response.webSocket;

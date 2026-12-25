@@ -16,6 +16,13 @@ import { freePorts } from "./ports";
  * A dev server on a laptop reaches a sandbox on another machine, which can stop, restart or drop a connection while the dev server runs. When a forwarded request can't get there, the process has to be told where it was going and why it failed: "fetch failed" says neither. A PDS in the sandbox making the request, such as the reference PDS writing to the PLC directory, passes an XRPC error's message on, so the answer is one.
  */
 
+/** What a sandbox that isn't listening on any port but its control API's says of itself. */
+const HEALTH = {
+  plc: "https://plc.directory",
+  jetstream: "wss://jetstream2.us-east.bsky.network/subscribe",
+  accounts: 0
+};
+
 describe("a request the sandbox never answers", () => {
   let sandbox: Server;
   let control: string;
@@ -26,7 +33,7 @@ describe("a request the sandbox never answers", () => {
     sandbox = createServer((incoming, outgoing) => {
       if (incoming.url === "/health") {
         outgoing.writeHead(200, { "content-type": "application/json" });
-        outgoing.end("{}");
+        outgoing.end(JSON.stringify(HEALTH));
 
         return;
       }
@@ -80,7 +87,7 @@ describe("a process pointed at a second sandbox", () => {
         await serve(
           async (request) =>
             new URL(request.url).pathname === "/health"
-              ? Response.json({})
+              ? Response.json(HEALTH)
               : new Response(name),
           { host: "127.0.0.1", port: await freePorts() }
         )
@@ -130,7 +137,9 @@ describe("a process whose callers ask for different things", () => {
   beforeAll(async () => {
     sandbox = createServer((incoming, outgoing) => {
       const answer = (): void => {
-        outgoing.end(incoming.url === "/health" ? "{}" : "the sandbox");
+        outgoing.end(
+          incoming.url === "/health" ? JSON.stringify(HEALTH) : "the sandbox"
+        );
       };
 
       if (holding) {
@@ -247,7 +256,7 @@ describe("an interception closed twice", () => {
       outgoing.writeHead(200, { "content-type": "application/json" });
       outgoing.end(
         incoming.url === "/health"
-          ? "{}"
+          ? JSON.stringify(HEALTH)
           : JSON.stringify({ Answer: [{ data: '"did=did:plc:alice"' }] })
       );
     });
@@ -367,7 +376,7 @@ describe("a process whose fetch goes to the sandbox", () => {
     sandbox = createServer((_, outgoing) => {
       const answer = (): void => {
         outgoing.writeHead(200, { "content-type": "application/json" });
-        outgoing.end("{}");
+        outgoing.end(JSON.stringify(HEALTH));
       };
 
       if (holding) {

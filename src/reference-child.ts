@@ -5,6 +5,7 @@
  */
 
 import { registerHooks } from "node:module";
+import { EXIT_PORT_IN_USE } from "./engines/reference-names";
 
 // What it writes is its accounts' keys, sessions and password hashes: this user's alone to read. Windows has no such modes, and ignores it.
 process.umask(0o077);
@@ -110,8 +111,26 @@ Object.assign(pds.app, {
     listen(port, process.env["TERRARIUM_REFERENCE_HOST"] ?? "127.0.0.1")
 });
 
-await pds.start();
-console.log(JSON.stringify({ ready: true }));
+const server = await pds.start().catch((error: unknown) => {
+  // Said by how it ends, which Terrarium can tell from anything the PDS prints.
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "EADDRINUSE"
+  ) {
+    process.exit(EXIT_PORT_IN_USE);
+  }
+
+  throw error;
+});
+const address = server.address();
+
+console.log(
+  JSON.stringify({
+    ready: true,
+    port: typeof address === "object" ? address?.port : undefined
+  })
+);
 
 const stop = async (): Promise<void> => {
   await pds.destroy();

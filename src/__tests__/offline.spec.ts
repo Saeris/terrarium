@@ -103,7 +103,9 @@ describe("what Terrarium runs under Miniflare", () => {
           compatibilityDate: "2026-09-01"
         },
         vars: {},
-        component: "host:groups"
+        what: "The group host",
+        component: "host:groups",
+        readyMs: PROCESS_HOOK_MS
       });
 
       try {

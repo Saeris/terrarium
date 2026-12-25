@@ -1,6 +1,7 @@
-import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import * as v from "valibot";
 
 /** The mode of a file only this user may read, as one that holds keys, passwords or what was signed in with has to be. Windows has no such modes, and takes this for an ordinary file: who may read it there is its directory's access list's to say. */
 export const PRIVATE_FILE = 0o600;
@@ -58,6 +59,10 @@ const latest = new Map<string, Promise<void>>();
 /** What Windows says of a rename while another process has one of its files open, as a virus scanner or the search indexer does for a moment after a file is written. */
 const HELD = new Set(["EPERM", "EACCES", "EBUSY"]);
 
+/** What went wrong, as the system names it: `ENOENT`. */
+export const codeOf = (error: unknown): unknown =>
+  error instanceof Error && "code" in error ? error.code : undefined;
+
 /**
  * Rename a file over another, trying again for a little over a second while Windows says one of them is held. Saves of one file never overlap, so nothing in Terrarium holds them: this is for whatever outside it opens a file just written, which `graceful-fs` retries Windows renames for too. It's not a way to let saves overlap; anything else, or a hold that lasts, still fails.
  */
@@ -69,12 +74,9 @@ const renameOver = async (from: string, to: string): Promise<void> => {
 
       return;
     } catch (error) {
-      const code =
-        error instanceof Error && "code" in error ? error.code : undefined;
-
       if (
         process.platform !== "win32" ||
-        !HELD.has(String(code)) ||
+        !HELD.has(String(codeOf(error))) ||
         wait > 640
       ) {
         throw error;
@@ -133,4 +135,50 @@ export const replaceFile = async (
   latest.set(file, turn.saved);
 
   return turn.saved;
+};
+
+/**
+ * The JSON a state file holds, or nothing when there's no such file, which is the only thing that means there's no state. One that's there and can't be read, held by a virus scanner or written by another user, or that isn't JSON, is an error naming it: taken for none, the sandbox would start empty, and its next save would write over whatever is there.
+ */
+export const readJson = async (file: string): Promise<unknown> => {
+  let text: string;
+
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (codeOf(error) === "ENOENT") {
+      return undefined;
+    }
+
+    throw new Error(
+      `Terrarium can't read ${file}, which has what it kept: ${String(error)}. It won't start without it, since it would write over it.`,
+      { cause: error }
+    );
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(
+      `${file} isn't whole, so Terrarium can't read what it kept there: ${String(error)}. Put back a good copy, or delete its directory to start again.`,
+      { cause: error }
+    );
+  }
+};
+
+/** What `readJson` read from `file`, as `schema` has it, or an error naming the file and what's wrong in it. */
+export const checked = <T>(
+  file: string,
+  schema: v.GenericSchema<unknown, T>,
+  json: unknown
+): T => {
+  const parsed = v.safeParse(schema, json);
+
+  if (!parsed.success) {
+    throw new Error(
+      `${file} isn't as Terrarium writes it. Put back a good copy, or delete its directory to start again:\n${v.summarize(parsed.issues)}`
+    );
+  }
+
+  return parsed.output;
 };

@@ -1,19 +1,25 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+// Not the globals, which a test's fake timers take the place of in this process.
+import { clearTimeout, setTimeout } from "node:timers";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as v from "valibot";
 import { WebSocket } from "ws";
 import { echo, outputLines, type Reporter } from "../events";
+import { PortInUseError } from "../free-port";
 import { inert } from "../inert";
 import { once } from "../lifetime";
+import { temporaryDirectory } from "../temporary";
+import { helperEnv } from "./helper-env";
+import { lastPrinted } from "./ready";
 import {
   DEFAULT_REFERENCE_PDS,
+  EXIT_PORT_IN_USE,
   referencePdsNames,
   type ReferencePdsNames
 } from "./reference-names";
@@ -55,7 +61,7 @@ export interface ReferenceOptions {
   readonly names?: ReferencePdsNames | undefined;
   /** The host it listens on: this machine's loopback, unless the sandbox is serving a LAN. */
   readonly host: string;
-  /** The port it listens on. It also answers there for clients nothing intercepts. */
+  /** The port it listens on, or 0 for whichever is free as it binds one. It also answers there for clients nothing intercepts. */
   readonly port: number;
   /** A control API its interception forwards the sandbox's addresses to. */
   readonly control: string;
@@ -65,13 +71,17 @@ export interface ReferenceOptions {
   readonly report?: Reporter | undefined;
   /** How long it has to say it's ready before its start is given up on. `READY_MS` when left out. */
   readonly readyMs?: number | undefined;
+  /** Aborted to give up on its start, which fails with the reason. Once it's ready, `dispose` stops it. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface ReferenceEngine {
   /** Send a request to the PDS, as if it arrived at its hostname. */
   fetch(request: Request): Promise<Response>;
-  /** Open its firehose. */
-  upgrade(url: string): Promise<WebSocket>;
+  /** Open its firehose, which `hear` listens to from before it opens, so nothing it says first is missed. */
+  upgrade(url: string, hear?: (socket: WebSocket) => void): Promise<WebSocket>;
+  /** Settled when its process ends, with how, and the last of what it printed. */
+  readonly died: Promise<string>;
   /** Where it really listens: Terrarium's own traffic, which an interceptor must let through. */
   readonly runtime: string;
   /** Stop its process, and remove its temporary directory if it has one. Disposing again waits on the first. */
@@ -159,14 +169,18 @@ export const forward = async (
   });
 };
 
-const readySchema = v.object({ ready: v.literal(true) });
+const readySchema = v.object({
+  ready: v.literal(true),
+  /** The port it listens on. */
+  port: v.number()
+});
 
-/** Whether a line on its stdout is the one that says it's ready. Any other, JSON or not, such as a `console.log({ a: 1 })` somewhere in its process, is something it printed. */
-const saysReady = (line: string): boolean => {
+/** The port it says it listens on, if a line on its stdout is the one that says it's ready. Any other, JSON or not, such as a `console.log({ a: 1 })` somewhere in its process, is something it printed. */
+const readyAt = (line: string): number | undefined => {
   try {
-    return v.is(readySchema, JSON.parse(line));
+    return v.parse(readySchema, JSON.parse(line)).port;
   } catch {
-    return false;
+    return undefined;
   }
 };
 
@@ -192,7 +206,8 @@ export const startReference = async ({
   control,
   dir,
   report,
-  readyMs = READY_MS
+  readyMs = READY_MS,
+  signal
 }: ReferenceOptions): Promise<ReferenceEngine> => {
   if (!hasMsw()) {
     throw new Error(
@@ -202,15 +217,9 @@ export const startReference = async ({
 
   // What's started is let go, last first, if it never gets as far as ready: its process, then its temporary directory.
   await using starting = new AsyncDisposableStack();
-  const data = dir ?? (await mkdtemp(join(tmpdir(), "terrarium-reference-")));
+  const data = dir ?? starting.use(await temporaryDirectory()).path;
 
-  if (dir === undefined) {
-    starting.defer(async () =>
-      rm(data, { recursive: true, force: true, maxRetries: 5 })
-    );
-  }
-
-  /** Where this process reaches it: on every address, the loopback is one. */
+  /** Where this process reaches it: on every address, the loopback is one. Its port once it says which. */
   const at = { host: host === "0.0.0.0" ? "127.0.0.1" : host, port };
 
   await mkdir(join(data, "blobs"), { recursive: true });
@@ -224,8 +233,11 @@ export const startReference = async ({
     ],
     {
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
+      env: helperEnv({
+        // How this process was told to find its modules, as Yarn's Plug'n'Play tells it: the PDS is found the same way. A group host isn't given it, being a program of its own.
+        ...(process.env["NODE_OPTIONS"] !== undefined && {
+          NODE_OPTIONS: process.env["NODE_OPTIONS"]
+        }),
         TERRARIUM_URL: control,
         // Nothing it does leaves the sandbox: a request to anywhere else is refused, and says so on stderr.
         TERRARIUM_UNOWNED: "refuse",
@@ -249,20 +261,17 @@ export const startReference = async ({
         // Its logs, at the level `TERRARIUM_REFERENCE_LOG` names, on this process's stderr; none without it.
         LOG_ENABLED: String(LOG_LEVEL !== undefined),
         ...(LOG_LEVEL !== undefined && { LOG_LEVEL })
-      }
+      })
     }
   );
-  /** What it printed before it was ready, on stdout and stderr, for saying why it never was. */
-  const printed: string[] = [];
+  /** The last of what it printed, on stdout and stderr, for saying why it was never ready, or why it stopped. */
+  const printed = lastPrinted();
   const errors = report && outputLines(report, "stderr");
   let stopping = false;
   let ready = false;
 
   child.stderr?.on("data", (chunk: Buffer) => {
-    if (!ready) {
-      printed.push(chunk.toString("utf8"));
-    }
-
+    printed.add(chunk.toString("utf8"));
     errors?.(chunk);
   });
 
@@ -287,23 +296,25 @@ export const startReference = async ({
     }
   });
 
-  // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung.
+  // Asked to stop by closing its input, which works on every platform, unlike a signal on Windows; asked again by a signal if it hasn't in five seconds, when it takes a second or two at most; and killed if that doesn't, since it answers a signal by the same shutdown, which is what hung. One that never got as far as ready is signalled at once: until it has loaded it doesn't hear its input close, and it has nothing to finish.
   starting.defer(async () => {
     stopping = true;
     child.stdin?.end();
 
+    const grace = ready ? 5000 : 0;
     const timeout = setTimeout(() => {
       child.kill();
-    }, 5000);
+    }, grace);
     const kill = setTimeout(() => {
       child.kill("SIGKILL");
-    }, 6000);
+    }, grace + 1000);
 
     await exited;
     clearTimeout(timeout);
     clearTimeout(kill);
   });
 
+  signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     // Read to the end, not just to the ready line: a pipe nobody reads fills up and stops the PDS mid-write.
     const lines = createInterface({ input: child.stdout ?? process.stdin });
@@ -311,24 +322,33 @@ export const startReference = async ({
     const timer = setTimeout(() => {
       reject(
         new Error(
-          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped. It printed:\n${inert(printed.join(""))}`
+          `The reference PDS wasn't ready after ${String(seconds)} second${seconds === 1 ? "" : "s"}, and was stopped.${printed.said()}`
         )
       );
     }, readyMs);
 
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error(String(signal.reason))
+      );
+    });
+
     lines.on("line", (line) => {
-      if (!ready && saysReady(line)) {
+      const listening = ready ? undefined : readyAt(line);
+
+      if (listening !== undefined) {
         ready = true;
+        at.port = listening;
         clearTimeout(timer);
         resolve();
 
         return;
       }
 
-      if (!ready) {
-        printed.push(`${line}\n`);
-      }
-
+      printed.add(`${line}\n`);
       report?.({ kind: "output", data: { stream: "stdout", line } });
 
       if (LOG_LEVEL !== undefined) {
@@ -339,8 +359,8 @@ export const startReference = async ({
       if (!ready) {
         clearTimeout(timer);
         reject(
-          new Error(
-            `The reference PDS stopped before it was ready (exit ${String(code)}):\n${inert(printed.join(""))}`
+          new (code === EXIT_PORT_IN_USE ? PortInUseError : Error)(
+            `The reference PDS stopped before it was ready (exit ${String(code)}).${printed.said()}`
           )
         );
       }
@@ -350,15 +370,22 @@ export const startReference = async ({
   // Ready: stopping it is the engine's to do now.
   const stop = starting.move();
   const dispose = once(async () => stop.disposeAsync());
+  const died = async (): Promise<string> => {
+    const code = await exited;
+
+    return `${child.signalCode ?? `exit ${String(code)}`}.${printed.said()}`;
+  };
 
   return {
-    runtime: `http://${at.host}:${String(port)}`,
+    runtime: `http://${at.host}:${String(at.port)}`,
     fetch: async (request) => forward(request, at),
-    async upgrade(url) {
+    async upgrade(url, hear) {
       const { pathname, search } = new URL(url);
       const socket = new WebSocket(
-        `ws://${at.host}:${String(port)}${pathname}${search}`
+        `ws://${at.host}:${String(at.port)}${pathname}${search}`
       );
+
+      hear?.(socket);
 
       await new Promise<void>((resolve, reject) => {
         socket.once("open", () => {
@@ -369,6 +396,7 @@ export const startReference = async ({
 
       return socket;
     },
+    died: died(),
     dispose
   };
 };

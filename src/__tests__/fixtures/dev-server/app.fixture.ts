@@ -1,7 +1,8 @@
 import "@atcute/atproto";
 import { Client, ok } from "@atcute/client";
 import { isDid, type Nsid } from "@atcute/lexicons/syntax";
-import { describe, expect, inject, it } from "vitest";
+import { setTimeout as delay } from "node:timers/promises";
+import { afterAll, describe, expect, inject, it } from "vitest";
 import { sandboxAt } from "../../../atcute";
 import { intercept } from "../../../intercept";
 
@@ -12,7 +13,30 @@ import { intercept } from "../../../intercept";
 const NOTE: Nsid = "dev.terrarium.test.note";
 const { url, control, app } = inject("terrarium");
 
+const answers = async (): Promise<boolean> => {
+  try {
+    await fetch(url);
+
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 describe("the project's tests", () => {
+  // A dev server that falls over under them is theirs to see out: a run that ended meanwhile would tell it to stop.
+  afterAll(async () => {
+    if (process.env["FIXTURE_FAILS"] === "running") {
+      while (await answers()) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- each look waits for the one before it to have found it still there.
+        await delay(50);
+      }
+
+      // And for the process running them to hear of it.
+      await delay(500);
+    }
+  });
+
   // `VITEST` in the dev server's environment would keep the plugin out, and have a framework take itself to be under test.
   it("find the app at its own address, its server code in the sandbox", async () => {
     await expect((await fetch(`${url}/note`)).json()).resolves.toEqual({

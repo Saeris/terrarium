@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -14,6 +13,7 @@ import {
 import type * as Wrangler from "wrangler";
 import { once } from "./lifetime";
 import { mount, outbound, type OutboundOptions } from "./miniflare";
+import { temporaryDirectory } from "./temporary";
 import type { Terrarium } from "./terrarium";
 
 /**
@@ -56,7 +56,8 @@ export const startWranglerApp = async (
   const wrangler: typeof Wrangler = await import(
     pathToFileURL(appRequire.resolve("wrangler")).href
   );
-  const outdir = await mkdtemp(join(tmpdir(), "terrarium-app-"));
+  const bundle = await temporaryDirectory();
+  const outdir = bundle.path;
 
   await run(
     process.execPath,
@@ -121,7 +122,7 @@ export const startWranglerApp = async (
   const dispose = once(async () => {
     unmount();
     await miniflare.dispose();
-    await rm(outdir, { recursive: true, force: true });
+    await bundle[Symbol.asyncDispose]();
   });
 
   return {
