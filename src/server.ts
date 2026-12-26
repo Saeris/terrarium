@@ -4,7 +4,7 @@ import { createApps, type Apps } from "./apps";
 import { control, healthOf } from "./control";
 import { accept, SUBSCRIBE } from "./jetstream-socket";
 import { refusal, SUBSCRIBE_EVENTS } from "./jetstream-v2";
-import { onNamedPort } from "./free-port";
+import { onNamedPort, reachable } from "./free-port";
 import type { Unowned } from "./hosts";
 import { once } from "./lifetime";
 import type { Proxy } from "./proxy";
@@ -147,6 +147,9 @@ export const startServer = async ({
     given?.[which] === undefined
       ? `\`port\` (\`--port\`) plus ${String(OFFSETS[which])}`
       : `\`ports.${which}\``;
+
+  // Nothing listens on the first PDS port until there's an account, so one nothing could reach it on is refused here, not when the first is made. The other ports are refused as each is started on.
+  reachable(ports.pds, from("pds"));
   // Everything started is let go, last first, if what comes after it can't start: a port something else holds, say.
   await using starting = new AsyncDisposableStack();
   /** The sandbox, once it's made. */

@@ -68,12 +68,36 @@ const isInUse = (error: unknown): error is Error =>
 const saidBy = (error: Error): string =>
   error instanceof PortInUseError ? ` ${error.message}` : "";
 
-/** Start something on a port somebody named, or one kept from an earlier run, which others may count on: it's never moved. If something else has it, the error says which port and where it comes from, `source`. */
+/** The ports `fetch` asks nothing of, whatever listens there: the "bad ports" of the Fetch standard, which browsers refuse as well. Copied from it, and held to what this Node's `fetch` refuses by `free-port.spec.ts`. */
+const REFUSED: ReadonlySet<number> = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532,
+  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723,
+  2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+  6679, 6697, 10080
+]);
+
+/** Whether `port` is one `fetch` and browsers refuse to connect to. A part of a sandbox there would start and never be reached: `terrarium run` couldn't ask its own sandbox whether it's up. */
+export const isRefusedPort = (port: number): boolean => REFUSED.has(port);
+
+/** Fail for a port somebody named that nothing could reach what listens on (`isRefusedPort`), saying which port and where it comes from, `source`. */
+export const reachable = (port: number, source: string): void => {
+  if (isRefusedPort(port)) {
+    throw new Error(
+      `Port ${String(port)}, which comes from ${source}, is one that \`fetch\` and browsers refuse to connect to (a "bad port" in the Fetch standard), so nothing could reach what listens there. Change it there.`
+    );
+  }
+};
+
+/** Start something on a port somebody named, or one kept from an earlier run, which others may count on: it's never moved. If something else has it, the error says which port and where it comes from, `source`; so does the one for a port nothing could reach it on (`reachable`), before anything is started. */
 export const onNamedPort = async <T>(
   port: number,
   source: string,
   start: (port: number) => Promise<T>
 ): Promise<T> => {
+  reachable(port, source);
+
   try {
     return await start(port);
   } catch (error) {

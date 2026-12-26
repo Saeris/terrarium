@@ -57,7 +57,7 @@ import {
   REFERENCE_HOST,
   referencePdsNames
 } from "./engines/reference-names";
-import { onNamedPort, onOwnPort } from "./free-port";
+import { isRefusedPort, onNamedPort, onOwnPort } from "./free-port";
 import {
   APPVIEW_HOSTS,
   CDN_HOST,
@@ -1490,7 +1490,7 @@ export const createTerrarium = async ({
     return kemKey;
   };
 
-  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, or the last given to one still starting, past the reference PDSes'. */
+  /** The next port from `ports.pds` that no PDS has: one more than the last Cirrus account's, or the last given to one still starting, past the reference PDSes' and any that `fetch` refuses. */
   const nextPdsPort = (): number => {
     const referencePorts = new Set(
       [...storedReferences.values()].map((kept) => kept.port)
@@ -1504,7 +1504,8 @@ export const createTerrarium = async ({
         ...reserved
       ) + 1;
 
-    while (referencePorts.has(port)) {
+    // Past one nothing could reach it on, too.
+    while (referencePorts.has(port) || isRefusedPort(port)) {
       port += 1;
     }
 
