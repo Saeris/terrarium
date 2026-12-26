@@ -165,14 +165,18 @@ describe("a port something else takes first", () => {
   describe("a group host", () => {
     let terrarium: Terrarium;
 
-    /** The starts the event log says were made again. */
-    const again = async (): Promise<(string | undefined)[]> =>
+    /** The starts the event log says were made again, and why. There may be more than the test made happen: the port one moves to is only found free, so another test file's process may take that as well. */
+    const again = async (): Promise<string[]> =>
       (await terrarium.events.list({ kinds: ["lifecycle"] })).flatMap((event) =>
         event.kind === "lifecycle" &&
         event.data.message?.includes("started again on another") === true
-          ? [event.from]
+          ? [`${event.from ?? ""}: ${event.data.message}`]
           : []
       );
+
+    /** That `component` was started again because of the port the test held. */
+    const movedFrom = (component: string, port: number): string =>
+      `${component}: Something else took port ${String(port)} first, so it's started again on another.`;
 
     beforeEach(async () => {
       terrarium = await createTerrarium();
@@ -203,7 +207,9 @@ describe("a port something else takes first", () => {
           });
           expect(running()).toHaveLength(2);
           await expect(directories()).resolves.toHaveLength(1);
-          await expect(again()).resolves.toEqual(["host:groups"]);
+          await expect(again()).resolves.toContain(
+            movedFrom("host:groups", held)
+          );
         } finally {
           await engine.dispose();
         }
@@ -221,7 +227,8 @@ describe("a port something else takes first", () => {
 
         const engine = await startGroupHost(terrarium, {
           command: PROCESS,
-          console: PROCESS
+          // Late, so that the other program's answer always comes first.
+          console: [...PROCESS, "--late"]
         });
 
         try {
@@ -230,7 +237,9 @@ describe("a port something else takes first", () => {
           });
           expect(engine.runtimes.map(portOf)).not.toContain(held);
           expect(running()).toHaveLength(2);
-          await expect(again()).resolves.toEqual(["console:groups"]);
+          await expect(again()).resolves.toContain(
+            movedFrom("console:groups", held)
+          );
         } finally {
           await engine.dispose();
         }

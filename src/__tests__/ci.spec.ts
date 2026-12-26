@@ -126,6 +126,13 @@ describe("terrarium run, as a CI job runs it", () => {
     };
   };
 
+  /** That a run ends with `code`; when it doesn't, the failure says what it printed, which is all there is to say why. */
+  const expectExit = async (run: Run, code: number): Promise<void> => {
+    const ended = await run.code;
+
+    expect(ended, `terrarium run printed:\n${run.printed()}`).toBe(code);
+  };
+
   /** What the command wrote to `file`, once it has. */
   const written = async <T>(file: string, run: Run): Promise<T> => {
     await expect
@@ -197,7 +204,7 @@ process.exit(answered ? 0 : 1);
         ]);
         const tree = await written<Tree>(out, run);
 
-        await expect(run.code).resolves.toBe(124);
+        await expectExit(run, 124);
         expect(run.printed()).toContain(
           "the command was still running at the time limit of 12 seconds"
         );
@@ -221,7 +228,7 @@ process.exit(answered ? 0 : 1);
 
         run.signal(signal);
 
-        await expect(run.code).resolves.toBe(code);
+        await expectExit(run, code);
         // GitHub kills the job ten seconds after its first signal, and then nobody closes anything.
         expect(performance.now() - told).toBeLessThan(10_000);
         await nothingLeft(tree);
@@ -235,7 +242,7 @@ process.exit(answered ? 0 : 1);
         const run = start([`node "${TREE}" "${out}"`], { FIXTURE_THROWS: out });
         const tree = await written<Tree>(out, run);
 
-        await expect(run.code).resolves.toBe(1);
+        await expectExit(run, 1);
         expect(run.printed()).toContain("something in the sandbox fell over");
         await nothingLeft(tree);
       },
@@ -261,7 +268,7 @@ writeFileSync(process.argv[2], "{}");`
         await written(out, run);
         run.signal("SIGTERM");
 
-        await expect(run.code).resolves.toBe(143);
+        await expectExit(run, 143);
         expect(existsSync(`${out}.tidied`)).toBe(true);
       },
       RUN_MS
@@ -271,7 +278,7 @@ writeFileSync(process.argv[2], "{}");`
     it(
       "exits with 128 and the signal for a command a signal ended",
       async () => {
-        await expect(start(["kill -9 $$"]).code).resolves.toBe(137);
+        await expectExit(start(["kill -9 $$"]), 137);
       },
       RUN_MS
     );
@@ -284,7 +291,7 @@ writeFileSync(process.argv[2], "{}");`
           `node "${TREE}" "${out}" & while [ ! -f "${out}" ]; do sleep 0.1; done; exit 3`
         ]);
 
-        await expect(run.code).resolves.toBe(3);
+        await expectExit(run, 3);
         await nothingLeft(JSON.parse(await readFile(out, "utf8")) as Tree);
       },
       RUN_MS
@@ -299,7 +306,7 @@ writeFileSync(process.argv[2], "{}");`
           FIXTURE_LINGERS: "1"
         });
 
-        await expect(run.code).resolves.toBe(3);
+        await expectExit(run, 3);
       },
       RUN_MS
     );
@@ -311,7 +318,7 @@ writeFileSync(process.argv[2], "{}");`
           FIXTURE_NEVER_CLOSES: "1"
         });
 
-        await expect(run.code).resolves.toBe(3);
+        await expectExit(run, 3);
         expect(run.printed()).toContain("the sandbox hadn't closed after");
       },
       RUN_MS
@@ -348,7 +355,7 @@ writeFileSync(process.argv[2], "{}");`
         ...env
       });
 
-      await expect(run.code).resolves.toBe(0);
+      await expectExit(run, 0);
 
       return JSON.parse(await readFile(out, "utf8")) as Seen;
     };
@@ -426,7 +433,7 @@ writeFileSync(process.argv[2], "{}");`
         await other.close();
         await writeFile(gone, "");
 
-        await expect(run.code).resolves.toBe(1);
+        await expectExit(run, 1);
         expect(run.printed()).toContain(
           `the sandbox at ${other.url}, which this run didn't start, stopped while the command was running`
         );
@@ -444,7 +451,7 @@ writeFileSync(process.argv[2], "{}");`
         TERRARIUM_URL: nowhere
       });
 
-      await expect(run.code).resolves.toBe(1);
+      await expectExit(run, 1);
       expect(run.printed()).toContain(
         `No Terrarium sandbox answers at ${nowhere}`
       );
@@ -460,19 +467,20 @@ writeFileSync(process.argv[2], "{}");`
   ])(
     "runs beside another started with it, %s, each to its own end",
     async (_, ports) => {
-      const codes = ports().map(
-        async (at, which) =>
-          start(
-            [
-              `node -e "setTimeout(() => process.exit(${String(which + 3)}), 3000)"`,
-              "--port",
-              at
-            ],
-            { FIXTURE_UNPLACED: "1", FIXTURE_ACCOUNT: "alice" }
-          ).code
+      const pair = ports().map((at, which) =>
+        start(
+          [
+            `node -e "setTimeout(() => process.exit(${String(which + 3)}), 3000)"`,
+            "--port",
+            at
+          ],
+          { FIXTURE_UNPLACED: "1", FIXTURE_ACCOUNT: "alice" }
+        )
       );
 
-      await expect(Promise.all(codes)).resolves.toEqual([3, 4]);
+      await Promise.all(
+        pair.map(async (run, which) => expectExit(run, which + 3))
+      );
     },
     RUN_MS
   );
@@ -495,9 +503,9 @@ writeFileSync(process.argv[2], "{}");`
         control
       );
       await writeFile(end, "");
-      await expect(one.code).resolves.toBe(0);
+      await expectExit(one, 0);
       await writeFile(ended, "");
-      await expect(two.code).resolves.toBe(0);
+      await expectExit(two, 0);
     },
     RUN_MS
   );
