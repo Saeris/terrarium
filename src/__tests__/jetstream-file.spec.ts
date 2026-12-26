@@ -4,6 +4,7 @@ import { join } from "node:path";
 import * as CBOR from "@atcute/cbor";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import { createJetstream, type JetstreamEvent } from "../jetstream";
+import { createTerrarium } from "../terrarium";
 
 /**
  * Jetstream's file is how a client's cursor still means something after a restart, and it's written for every event. Trimmed only as it was opened, one runaway test could fill the disk of a machine that's used again. So it has to stay bounded as the sandbox runs, and what trimming it keeps has to be what a client could have replayed.
@@ -104,4 +105,26 @@ describe("jetstream's file", () => {
     expect(replayed).toHaveLength(RETAIN);
     expect(replayed).toEqual(seen.slice(-RETAIN));
   }, 60_000);
+
+  // A host that wouldn't stop goes on sending, and by then the directory may have been removed, or be another sandbox's.
+  it("is written as the sandbox stops, and never once it's disposed", async () => {
+    const terrarium = await createTerrarium({ dir });
+    const { jetstream } = terrarium;
+
+    // What a host sent as it was stopped was still in its history before.
+    jetstream.close();
+    jetstream.ingest(frame(1));
+    await terrarium.dispose();
+
+    const kept = await readFile(file, "utf8");
+
+    expect(kept.split("\n").filter(Boolean)).toHaveLength(2);
+    jetstream.ingest(frame(2));
+    await expect(readFile(file, "utf8")).resolves.toBe(kept);
+    await rm(dir, { recursive: true, maxRetries: 5 });
+    expect(() => {
+      jetstream.ingest(frame(3));
+    }).not.toThrow();
+    expect(jetstream.history.next).toBe(4);
+  });
 });

@@ -317,6 +317,8 @@ export interface EventLog {
   summary(query?: EventQuery): Promise<EventSummary>;
   /** Write out what hasn't been yet. */
   flush(): void;
+  /** Write out what hasn't been yet, and then never write to the file again: its directory may be removed from now on, or be another sandbox's. What's recorded after is kept in memory, to be read as before. */
+  closeFile(): void;
 }
 
 /** How many events to keep, in memory and in the file. */
@@ -448,13 +450,17 @@ export const createEventLog = (file?: string): EventLog => {
   /** Events still to be written, in the order they were kept. */
   let queued: Kept[] = [];
   let flushing: NodeJS.Immediate | undefined;
+  /** Whether the file is given up (`closeFile`): nothing is written to it again. */
+  let fileClosed = false;
+  /** Whether it has been said that the file can't be written. */
+  let unwritten = false;
   /** Lines written since the file was last written whole. */
   let written = events.length;
 
   const flush = (): void => {
     flushing = undefined;
 
-    if (file === undefined || queued.length === 0) {
+    if (file === undefined || fileClosed || queued.length === 0) {
       return;
     }
 
@@ -476,6 +482,20 @@ export const createEventLog = (file?: string): EventLog => {
     }
 
     queued = [];
+  };
+
+  /** The write that follows a burst of events, which nothing waits on, so nothing would catch it failing and it would end the process. What it didn't write stays queued for the next. */
+  const flushQueued = (): void => {
+    try {
+      flush();
+    } catch (error) {
+      if (!unwritten) {
+        unwritten = true;
+        console.error(
+          `Terrarium couldn't write to ${String(file)}, so for now the event log is only in memory. It tries again with each event, and won't say so again: ${String(error)}`
+        );
+      }
+    }
   };
 
   /** Keep an event at `seq`: after every event before it, which is at the end unless it was put together later than the events after it. */
@@ -500,10 +520,10 @@ export const createEventLog = (file?: string): EventLog => {
       events.splice(0, events.length - RETAIN);
     }
 
-    if (file !== undefined) {
+    if (file !== undefined && !fileClosed) {
       // Together, after whatever is running now: one write for a burst of events, not one each.
       queued.push(entry);
-      flushing ??= setImmediate(flush);
+      flushing ??= setImmediate(flushQueued);
     }
 
     return recorded;
@@ -601,6 +621,14 @@ export const createEventLog = (file?: string): EventLog => {
         entry.seq < before &&
         (component === undefined || involves(entry.from) || involves(entry.to))
     );
+  };
+
+  const flushNow = (): void => {
+    if (flushing) {
+      clearImmediate(flushing);
+    }
+
+    flush();
   };
 
   return {
@@ -737,12 +765,13 @@ export const createEventLog = (file?: string): EventLog => {
         }
       };
     },
-    flush() {
-      if (flushing) {
-        clearImmediate(flushing);
+    flush: flushNow,
+    closeFile() {
+      try {
+        flushNow();
+      } finally {
+        fileClosed = true;
       }
-
-      flush();
     }
   };
 };

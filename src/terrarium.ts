@@ -786,7 +786,7 @@ export const createTerrarium = async ({
 
   // What it has yet to write is written before the directory may be another sandbox's.
   directory.defer(() => {
-    events.flush();
+    events.closeFile();
   });
 
   /** Record an event in the sandbox's log. */
@@ -878,6 +878,11 @@ export const createTerrarium = async ({
     note,
     identityOf
   );
+
+  directory.defer(() => {
+    jetstream.closeFile();
+  });
+
   const local = listen
     ? {
         plc: `http://${host}:${String(ports.plc)}`,
