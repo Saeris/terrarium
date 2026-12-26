@@ -7,8 +7,8 @@ import { createServer, type Server } from "node:net";
 
 /** How many ports in a row a test is given: a sandbox's own, as `sandboxPorts` lays them out, with room for its PDSes. */
 const SIZE = 50;
-/** Where they're chosen from: below the ports Linux (from 32768) and Windows (from 49152) give outgoing connections, any of which could take one of ours between finding it free and the sandbox listening on it. */
-const LOWEST = 10_000;
+/** Where they're chosen from: below the ports Linux (from 32768) and Windows (from 49152) give outgoing connections, any of which could take one of ours between finding it free and the sandbox listening on it. And above 10080, the highest port `fetch` refuses to ask anything of ("bad port"), whatever listens there. */
+const LOWEST = 10_100;
 const HIGHEST = 32_000;
 /** How many blocks to try before saying there's none. */
 const TRIES = 100;
