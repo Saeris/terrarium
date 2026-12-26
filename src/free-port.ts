@@ -81,17 +81,22 @@ const REFUSED: ReadonlySet<number> = new Set([
 /** Whether `port` is one `fetch` and browsers refuse to connect to. A part of a sandbox there would start and never be reached: `terrarium run` couldn't ask its own sandbox whether it's up. */
 export const isRefusedPort = (port: number): boolean => REFUSED.has(port);
 
-/** Start something on a port somebody named, or one kept from an earlier run, which others may count on: it's never moved. If something else has it, the error says which port and where it comes from, `source`; so does the one for a port nothing could reach it on (`isRefusedPort`), before anything is started. */
-export const onNamedPort = async <T>(
-  port: number,
-  source: string,
-  start: (port: number) => Promise<T>
-): Promise<T> => {
+/** Fail for a port somebody named that nothing could reach what listens on (`isRefusedPort`), saying which port and where it comes from, `source`. */
+export const reachable = (port: number, source: string): void => {
   if (isRefusedPort(port)) {
     throw new Error(
       `Port ${String(port)}, which comes from ${source}, is one that \`fetch\` and browsers refuse to connect to (a "bad port" in the Fetch standard), so nothing could reach what listens there. Change it there.`
     );
   }
+};
+
+/** Start something on a port somebody named, or one kept from an earlier run, which others may count on: it's never moved. If something else has it, the error says which port and where it comes from, `source`; so does the one for a port nothing could reach it on (`reachable`), before anything is started. */
+export const onNamedPort = async <T>(
+  port: number,
+  source: string,
+  start: (port: number) => Promise<T>
+): Promise<T> => {
+  reachable(port, source);
 
   try {
     return await start(port);

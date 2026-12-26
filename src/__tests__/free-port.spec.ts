@@ -105,6 +105,28 @@ describe("a port that fetch refuses to connect to", () => {
     PROCESS_HOOK_MS
   );
 
+  // Nothing listens on the first PDS port until there's an account. Left until then, a sandbox on `--port 5980` would start, and fail only as its first account is made.
+  it(
+    "stops a sandbox whose first PDS would be on it as it starts, not when the first account is made",
+    async () => {
+      // Everything else on free ports, so nothing here is bound to a port of this test's choosing even where the sandbox does start.
+      const starting = startServer({
+        port: 0,
+        ports: { plc: 0, jetstream: 0, pds: 6000, proxy: 0 }
+      });
+
+      try {
+        await expect(starting).rejects.toThrow(refused(6000, "`ports.pds`"));
+      } finally {
+        await starting.then(
+          async (server) => server.close(),
+          () => undefined
+        );
+      }
+    },
+    PROCESS_HOOK_MS
+  );
+
   // Only the first PDS port is anybody's choice. The rest are counted up from it, and would count onto 10080 from anywhere just below.
   it(
     "is passed over as PDS ports are counted up",
