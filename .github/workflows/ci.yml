@@ -58,9 +58,9 @@ jobs:
     timeout-minutes: 20
     env:
       # Saeris/cumulus, at the commit to test against. Move it, and the console's with it, when Cumulus follows a new release of the reference host.
-      CUMULUS_COMMIT: 1a10716afe13ead52d2b8ff9dede2ee0d30ae897
-      # bluesky-social/group-host at v0.15.0, the release that commit of Cumulus follows: its console, for the tests that sign in and approve through its pages.
-      CONSOLE_COMMIT: 538c4f5cf3e0977852679e29f6ca2b3e53e52b13
+      CUMULUS_COMMIT: 34527d6bc4300caa4dc80510c9be433f61605797
+      # bluesky-social/group-host at v0.16.0, the release that commit of Cumulus follows: its console, for the tests that sign in and approve through its pages.
+      CONSOLE_COMMIT: df9a0ee1dd17a94c33bcac2296c4efd9a52478fd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,5 +112,5 @@ jobs:
           node -e '
             const { numPassedTests } = require(`${process.env.RUNNER_TEMP}/groups.json`);
             console.log(`${numPassedTests} group tests passed`);
-            process.exit(numPassedTests >= 37 ? 0 : 1);
+            process.exit(numPassedTests >= 38 ? 0 : 1);
           '
