@@ -1,4 +1,4 @@
-import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -666,6 +666,79 @@ describe("the event log of a sandbox started again from its directory", () => {
     expect(kept.every((event, at) => event.seq === mark.seq + at + 1)).toBe(
       true
     );
+  });
+});
+
+// A test's temporary `dir` is removed once its sandbox is disposed, and another sandbox may have a kept one by then. An answer's reason can still be on its way: written as it came, it failed where nothing could catch it, and a run whose every test had passed went red.
+describe("the event log of a sandbox that has been disposed", () => {
+  it("keeps what comes late to be read, and writes nothing more to a directory that's no longer its own", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "terrarium-events-over-"));
+    const terrarium = await createTerrarium({ dir });
+    const rest = Promise.withResolvers<undefined>();
+
+    terrarium.mount(
+      "slow.example.test",
+      async () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              await rest.promise;
+              controller.enqueue(new TextEncoder().encode("too late"));
+              controller.close();
+            }
+          }),
+          { status: 400 }
+        )
+    );
+
+    const response = await terrarium.fetch(
+      new Request("https://slow.example.test/")
+    );
+
+    await terrarium.dispose();
+
+    const file = join(dir, "events.jsonl");
+    const kept = await readFile(file, "utf8");
+
+    rest.resolve(undefined);
+    await expect(response.text()).resolves.toBe("too late");
+    await expect
+      .poll(async () => terrarium.events.list({ kinds: ["request"] }))
+      .toMatchObject([{ data: { url: "https://slow.example.test/" } }]);
+    // Past the write that would have followed.
+    await sleep(50);
+    await expect(readFile(file, "utf8")).resolves.toBe(kept);
+    await rm(dir, { recursive: true, maxRetries: 5 });
+  });
+
+  // A disk that's full, or a directory removed from under a sandbox still in use, costs what the file would have kept. It isn't the process's end, which would take the sandbox and the test run with it.
+  it("says once that its file can't be written, and goes on in memory", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "terrarium-events-unwritten-"));
+    const file = join(dir, "events.jsonl");
+    const log = createEventLog(file);
+    const said = vi.spyOn(console, "error").mockReturnValue(undefined);
+
+    try {
+      await rm(dir, { recursive: true, maxRetries: 5 });
+      log.mark("first");
+      await sleep(50);
+      log.mark("second");
+      await sleep(50);
+
+      expect(said.mock.calls).toEqual([
+        [expect.stringContaining(`Terrarium couldn't write to ${file}`)]
+      ]);
+      await expect(log.list()).resolves.toHaveLength(2);
+
+      // Nothing was lost to a failure that passes.
+      await mkdir(dir);
+      log.mark("third");
+      log.closeFile();
+      expect((await readFile(file, "utf8")).split("\n")).toHaveLength(4);
+    } finally {
+      said.mockRestore();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 });
 

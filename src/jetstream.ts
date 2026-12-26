@@ -101,6 +101,8 @@ export interface Jetstream extends Disposable {
   close(): void;
   /** Whether it has closed. */
   readonly closed: boolean;
+  /** Never write to its file again: its directory may be removed from now on, or be another sandbox's. Apart from `close`, which comes first: what the hosts send while they're being stopped is still written. */
+  closeFile(): void;
   /** What it can replay: every event from seq `floor` up to `next` (the seq the next event gets), which is everything since `since` (unix microseconds). Before that, events were dropped, or happened before this Jetstream started: `since` is a minute before it first started (in its file, if it has one) until it drops one, as a client starting with it may ask from a little before then. */
   readonly history: {
     readonly floor: number;
@@ -302,6 +304,8 @@ export const createJetstream = (
     end: () => void;
   }>();
   let closed = false;
+  /** Whether the file is given up (`closeFile`): nothing is written to it again. */
+  let fileClosed = false;
   const ignored = new Set<string>();
   /** Since when it has kept everything, until it drops an event. */
   const keptSince = reopened?.since ?? Date.now() * 1000 - STARTING;
@@ -368,7 +372,7 @@ export const createJetstream = (
       }
     }
 
-    if (file !== undefined) {
+    if (file !== undefined && !fileClosed) {
       // On disk before anyone hears of it: the sandbox can be stopped at any moment. Written whole again once it's twice what's kept, as the event log's is, so it never grows past that; otherwise one at a time, in order.
       if (written >= RETAIN * 2) {
         const kept = events.slice(first);
@@ -677,6 +681,9 @@ export const createJetstream = (
     [Symbol.dispose]: close,
     get closed() {
       return closed;
+    },
+    closeFile() {
+      fileClosed = true;
     },
     pause() {
       paused = true;
