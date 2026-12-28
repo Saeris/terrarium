@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 20
     env:
       # Saeris/cumulus, at the commit to test against. Move it, and the console's with it, when Cumulus follows a new release of the reference host.
-      CUMULUS_COMMIT: 34527d6bc4300caa4dc80510c9be433f61605797
+      CUMULUS_COMMIT: 186eda6dc577e74d868ebb7d071f398cae8e2b53
       # bluesky-social/group-host at v0.16.0, the release that commit of Cumulus follows: its console, for the tests that sign in and approve through its pages.
       CONSOLE_COMMIT: df9a0ee1dd17a94c33bcac2296c4efd9a52478fd
     steps:
@@ -80,6 +80,10 @@ jobs:
       - name: Build Cumulus
         working-directory: ${{ runner.temp }}
         timeout-minutes: 5
+        env:
+          # `cf build` and the Wrangler it builds with each report how they are used, unless told not to.
+          CF_SEND_TELEMETRY: "false"
+          WRANGLER_SEND_METRICS: "false"
         run: |
           git init --quiet cumulus
           cd cumulus
@@ -104,7 +108,7 @@ jobs:
       - run: vp test run src/__tests__/groups.spec.ts --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/groups.json"
         timeout-minutes: 10
         env:
-          TERRARIUM_GROUP_WORKER: '{"script":"${{ runner.temp }}/cumulus/dist/index.js","compatibilityDate":"2026-09-01","durableObjects":{"GROUP":"GroupDO","HOST":"HostDO"},"r2Buckets":["BLOBS"],"secrets":["PLC_ROTATION_KEY","SIGNING_KEY"]}'
+          TERRARIUM_GROUP_WORKER: '{"script":"${{ runner.temp }}/cumulus/.cloudflare/output/v1/workers/default/bundle/index.js","compatibilityDate":"2026-09-01","durableObjects":{"GROUP":"GroupDO","HOST":"HostDO"},"r2Buckets":["BLOBS"],"secrets":["PLC_ROTATION_KEY","SIGNING_KEY"]}'
           TERRARIUM_GROUP_CONSOLE: '["node","${{ runner.temp }}/group-host/web/build"]'
 
       # The file skips what it isn't given a host for, and a run that skipped everything would pass. So the job fails unless the tests a Worker's host and its console allow did run.
