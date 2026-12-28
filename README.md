@@ -92,7 +92,7 @@ afterAll(async () => {
 });
 ```
 
-Disposing again, or after `await using` has, waits on the first: it's done once. Once disposed, a sandbox refuses whatever it's asked to do, `createAccount`, `fetch`, `connect`, `seed` and the rest, with an error saying it has been disposed, and starts nothing. What only looks something up, `owns`, `internal`, `accounts`, `account`, `groups` and `group`, still answers, as interceptors ask it of every request, so a request to its addresses after it's gone gets that error rather than going to the network; and `events` stays readable. Everything else Terrarium hands out that has a lifetime can be let go the same way: `startServer`'s server, a Jetstream subscription, what `mount` and `route` return, a Wrangler app, a Cirrus engine, and an interception.
+Disposing again, or after `await using` has, waits on the first: it's done once. Once disposed, a sandbox refuses whatever it's asked to do, `createAccount`, `fetch`, `connect`, `seed` and the rest, with an error saying it has been disposed, and starts nothing. What only looks something up, `owns`, `internal`, `accounts`, `account`, `groups` and `group`, still answers, as interceptors ask it of every request, so a request to its addresses after it's gone gets that error rather than going to the network; and `events` stays readable. Everything else Terrarium hands out that has a lifetime can be let go the same way: `startServer`'s server, a Jetstream subscription, what `mount` and `route` return, a Wrangler or `cf` app, a Cirrus engine, and an interception.
 
 A test that fakes the clock, with `vi.useFakeTimers()`, can go on using the sandbox: its identities, its PDSes and its Jetstream don't wait on the test's timers. Put the real ones back (`vi.useRealTimers()`) before disposing of it, since Miniflare waits on them to stop.
 
@@ -484,9 +484,24 @@ const app = await startWranglerApp(terrarium, {
 await page.goto(app.url); // with route(context, terrarium)
 ```
 
+For an app configured with Cloudflare’s `cf`, the same from its `cloudflare.config.ts`: built by the project’s own `cf build`, as `cf deploy` builds it, with its bindings, Durable Objects and assets.
+
+```ts
+import { startCfApp } from "@saeris/terrarium/cf";
+
+const app = await startCfApp(terrarium, {
+  project: "apps/web", // the directory its cloudflare.config.ts is in
+  host: "app.example.internal",
+  vars: { PUBLIC_ORIGIN: "https://app.example.internal" },
+  mode: "test" // as `cf build --mode` takes it: left out, the one `cf deploy` builds in
+});
+```
+
+The secrets it declares (`bindings.secret()`) come from its `.dev.vars` or `.env` files, that mode’s first. Unlike under `cf dev` with Wrangler, whatever else is in those files is ignored: put it in `vars`, which needn’t be declared. `cf build` always writes to the project’s `.cloudflare` directory, so starting an app replaces the build there. Apps started from one project in one process take turns to build, and each keeps its own; two processes, such as test files Vitest runs side by side, can’t take turns, and shouldn’t start the same project.
+
 ### Keeping everything off the network
 
-By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To catch a test that reaches for the network, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through, except from a Worker given `outbound` or started by `startWranglerApp`, where those are refused too.
+By default, as with Mock Service Worker, what Terrarium doesn't own goes where it always did. To catch a test that reaches for the network, have every interceptor refuse the rest. A refused request gets a 502, a refused WebSocket fails, a preloaded process's refused `node:dns` TXT lookup fails with `EREFUSED`, and each refusal is printed on stderr with where it was going, because the app under test may swallow the failure. Requests to this machine (`localhost`, `127.0.0.1`), where the app under test and the sandbox's control API run, still go through, except from a Worker given `outbound` or started by `startWranglerApp` or `startCfApp`, where those are refused too.
 
 | Where                | How                                                              |
 | -------------------- | ---------------------------------------------------------------- |
@@ -496,6 +511,7 @@ By default, as with Mock Service Worker, what Terrarium doesn't own goes where i
 | `intercept`          | `intercept({ control, unowned: "refuse" })`                      |
 | Miniflare            | `outbound(terrarium, { unowned: "refuse" })`                     |
 | Wrangler             | `startWranglerApp(terrarium, { ...options, unowned: "refuse" })` |
+| `cf`                 | `startCfApp(terrarium, { ...options, unowned: "refuse" })`       |
 | A program not Node's | `terrarium run "<command>" --proxy --unowned refuse`             |
 | The sandbox's proxy  | `terrarium start --unowned refuse`                               |
 
@@ -762,7 +778,7 @@ A host that can't start fails the sandbox's start, rather than holding it: at on
 
 #### A group host that's a Worker
 
-A group host written for Cloudflare Workers runs under Miniflare instead, on the real `workerd`, as each Cirrus account does. Give Terrarium its bundle, as `wrangler deploy --dry-run --outdir <dir>` builds it, and the bindings its `wrangler.jsonc` declares, in place of a command:
+A group host written for Cloudflare Workers runs under Miniflare instead, on the real `workerd`, as each Cirrus account does. Give Terrarium its bundle, as `wrangler deploy --dry-run --outdir <dir>` builds it, or as `cf build` leaves it in `.cloudflare/output/v1/workers/default/bundle/`, and the bindings its config declares, in place of a command:
 
 ```ts
 const terrarium = await createTerrarium({
@@ -773,7 +789,7 @@ const terrarium = await createTerrarium({
       durableObjects: { GROUP: "GroupDO", HOST: "HostDO" }, // each binding, and the class the bundle exports for it
       r2Buckets: ["BLOBS"],
       secrets: ["PLC_ROTATION_KEY", "SIGNING_KEY"],
-      vars: { GROUP_FOUNDERS: "did:plc:…" } // its own, as its wrangler.jsonc's vars
+      vars: { GROUP_FOUNDERS: "did:plc:…" } // its own, as its config's variables
     },
     console: ["node", "C:/src/group-host/web/build"] // the reference's, as for a command
   }

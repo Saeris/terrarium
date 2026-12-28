@@ -13,11 +13,13 @@ import {
   it,
   vi
 } from "vite-plus/test";
+import { startCfApp } from "../cf";
 import { startCirrus } from "../engines/cirrus";
 import { startWorkerHost } from "../engines/group-host-worker";
 import { newKemKey, newKey } from "../keys";
 import { createTerrarium, type Terrarium } from "../terrarium";
 import { startWranglerApp } from "../wrangler";
+import { cfProject } from "./cf-project";
 import { PROCESS_HOOK_MS } from "./hooks";
 
 /**
@@ -127,6 +129,18 @@ describe("what Terrarium runs under Miniflare", () => {
       config: fileURLToPath(
         new URL("./fixtures/app/wrangler.jsonc", import.meta.url)
       ),
+      host: "app.example.internal"
+    });
+    const response = await terrarium.fetch(new Request(`${app.url}/env`));
+
+    expect(response.status).toBe(200);
+    await expectOffline();
+  }, 120_000);
+
+  it("starts a cf app without a request to the network", async () => {
+    await using project = await cfProject();
+    await using app = await startCfApp(terrarium, {
+      project: project.path,
       host: "app.example.internal"
     });
     const response = await terrarium.fetch(new Request(`${app.url}/env`));

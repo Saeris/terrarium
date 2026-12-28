@@ -1,0 +1,9 @@
+{
+  "name": "terrarium-fixture-cf-app",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "cf": "*",
+    "wrangler": "*"
+  }
+}
