@@ -21,9 +21,9 @@ import { keptIn, temporaryDirectory } from "../temporary";
  * A group host that is a Cloudflare Worker, run under Miniflare on the real `workerd`, as each Cirrus account is: from its built bundle and the bindings it declares, with its Durable Objects (SQLite-backed) and R2 buckets kept in the sandbox's state directory, secrets Terrarium makes for it once and keeps beside them, and the sandbox as its whole network.
  */
 
-/** A Worker group host, as its bundle and bindings describe it: what `wrangler.jsonc` says of it, for a bundle already built. */
+/** A Worker group host, as its bundle and bindings describe it: what its `wrangler.jsonc` or `cloudflare.config.ts` says of it, for a bundle already built. */
 export interface GroupHostWorker {
-  /** The bundle's entry module, as `wrangler deploy --dry-run --outdir <dir>` writes it: `<dir>/index.js`. Modules it imports are found beside it. */
+  /** The bundle's entry module, as `wrangler deploy --dry-run --outdir <dir>` writes it: `<dir>/index.js`. `cf build` puts it in the project's `.cloudflare/output/v1/workers/default/bundle/`. Modules it imports are found beside it. */
   readonly script: string;
   /** Its `compatibility_date`. */
   readonly compatibilityDate: string;
@@ -35,7 +35,7 @@ export interface GroupHostWorker {
   readonly r2Buckets?: readonly string[] | undefined;
   /** The names of the secrets it's given, each a secp256k1 private key as 64 hex digits (32 random bytes, so good for any key a host signs or MACs with): made when the sandbox first starts it, and kept with the sandbox's state, so a restart keeps the host's identity. */
   readonly secrets?: readonly string[] | undefined;
-  /** Its own variables, as its `wrangler.jsonc`'s `vars` gives them, such as `GROUP_FOUNDERS`: over the sandbox's settings for it, but never where Terrarium puts it and what it reaches (`PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `CONSOLE_URL`), nor one of its `secrets`, which it refuses to start with. */
+  /** Its own variables, as its `wrangler.jsonc`'s `vars` or its `cloudflare.config.ts`'s `env` gives them, such as `GROUP_FOUNDERS`: over the sandbox's settings for it, but never where Terrarium puts it and what it reaches (`PUBLIC_URL`, `PLC_URL`, `HANDLE_DOMAIN`, `CONSOLE_URL`), nor one of its `secrets`, which it refuses to start with. */
   readonly vars?: Readonly<Record<string, string>> | undefined;
 }
 
@@ -126,7 +126,7 @@ export const startWorkerHost = async (
 
   if (!existsSync(entry)) {
     throw new Error(
-      `The group host's Worker isn't built: ${entry} is missing. Build it (\`wrangler deploy --dry-run --outdir <dir>\`) and name its entry module.`
+      `The group host's Worker isn't built: ${entry} is missing. Build it (\`wrangler deploy --dry-run --outdir <dir>\`, or \`cf build\`, which puts it in .cloudflare/output/v1/workers/default/bundle/) and name its entry module.`
     );
   }
 

@@ -47,6 +47,10 @@
       "types": "./dist/wrangler.d.mts",
       "default": "./dist/wrangler.mjs"
     },
+    "./cf": {
+      "types": "./dist/cf.d.mts",
+      "default": "./dist/cf.mjs"
+    },
     "./register": {
       "types": "./dist/register.d.mts",
       "default": "./dist/register.mjs"
@@ -101,6 +105,7 @@
     "@atcute/password-session": "^2.0.0",
     "@atcute/space-client": "^0.1.0",
     "@atproto/pds": "0.6.1",
+    "@cloudflare/build-output-utils": "1.0.5",
     "@did-plc/lib": "1.0.0",
     "@getcirrus/pds": "0.20.2",
     "@getcirrus/space-conformance": "0.2.0",
@@ -112,13 +117,14 @@
     "@types/ws": "^8.18.2",
     "@varlock/bumpy": "^1.19.0",
     "@vitest/coverage-v8": "catalog:",
+    "cf": "1.4.0",
     "msw": "3.0.5",
     "playwright-core": "1.65.0",
     "typescript": "^6.0.3",
     "vite": "catalog:",
     "vite-plus": "catalog:",
     "vitest": "catalog:",
-    "wrangler": "4.136.1"
+    "wrangler": "4.177.0"
   },
   "resolutions": {
     "better-sqlite3": "^13.2.0",
@@ -153,6 +159,7 @@
     "@atcute/password-session": "^2.0.0",
     "@atproto/pds": "^0.6.1",
     "@modelcontextprotocol/server": "^2.4.0",
+    "cf": "^1.0.0",
     "msw": "^3.0.0",
     "playwright-core": "^1.48.0",
     "vite": "*",
@@ -173,6 +180,9 @@
       "optional": true
     },
     "@modelcontextprotocol/server": {
+      "optional": true
+    },
+    "cf": {
       "optional": true
     },
     "msw": {

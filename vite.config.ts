@@ -36,6 +36,7 @@ export default defineConfig({
       "src/playwright.ts",
       "src/miniflare.ts",
       "src/wrangler.ts",
+      "src/cf.ts",
       "src/register.ts",
       "src/vite.ts",
       "src/vitest.ts",

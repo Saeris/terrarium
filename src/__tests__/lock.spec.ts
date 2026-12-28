@@ -5,6 +5,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { setTimeout as sleep } from "node:timers/promises";
+import { waitForLock } from "../lock";
 import { startServer } from "../server";
 import { createTerrarium } from "../terrarium";
 import { sandboxPorts } from "./ports";
@@ -155,5 +157,53 @@ describe("a state directory", () => {
     await writeFile(state, "{");
     await expect(createTerrarium({ dir })).rejects.toThrow(/isn't whole/u);
     expect(existsSync(lock)).toBe(false);
+  });
+});
+
+/** Builds of one `cf` project write to one directory, and test files that start it run in processes of their own: refused, all but one would fail, and let in, one would read what another had half written. */
+describe("a lock that's waited for", () => {
+  it("is had only once the process that has it lets go", async () => {
+    const { lock } = await fresh();
+    const { pid } = await other();
+
+    await leave(lock, pid);
+
+    const waiting = waitForLock(lock);
+
+    // Long enough to have looked several times.
+    await expect(
+      Promise.race([waiting, sleep(1000, "still waiting")])
+    ).resolves.toBe("still waiting");
+    await rm(lock);
+
+    {
+      // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+      using _lock = await waiting;
+
+      await expect(readFile(lock, "utf8")).resolves.toContain(
+        String(process.pid)
+      );
+    }
+
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  // A test run stopped in the middle of a build mustn't hold up every run after it.
+  it("is taken over from a process that's gone without letting go", async () => {
+    const { lock } = await fresh();
+    const { pid, kill } = await other();
+
+    await leave(lock, pid);
+
+    const waiting = waitForLock(lock);
+
+    await kill();
+
+    // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+    using _lock = await waiting;
+
+    await expect(readFile(lock, "utf8")).resolves.toContain(
+      String(process.pid)
+    );
   });
 });

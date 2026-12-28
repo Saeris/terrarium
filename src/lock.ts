@@ -4,7 +4,7 @@ import { uptime } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as v from "valibot";
-import { codeOf } from "./files";
+import { codeOf, HELD } from "./files";
 
 /**
  * A state directory is one sandbox's at a time. Each holds all of its state in memory and writes it whole, so of two on one directory the last to save wins, and what the other made is gone with nothing said. A file in the directory names the process whose it is, made so that only one can make it, and removed when the sandbox is disposed or its process exits. One left by a process that was killed names a pid that isn't running, and is taken over.
@@ -134,9 +134,11 @@ const clear = (file: string, stale: string | undefined): void => {
   }
 };
 
-/** Take a state directory for a sandbox, or refuse, naming the process that has it. Disposing gives it up; so does this process exiting. */
-export const lockDirectory = async (dir: string): Promise<Disposable> => {
-  const file = join(dir, "sandbox.lock");
+/** Make the lock at `file`, over one nobody running holds. `whileHeld` is asked each time somebody who is has it: it throws to give up, or waits to look again. Disposing gives it up; so does this process exiting. */
+const acquire = async (
+  file: string,
+  whileHeld: (holder: Holder) => Promise<void> | void
+): Promise<Disposable> => {
   const text = JSON.stringify({
     pid: process.pid,
     started: STARTED,
@@ -149,14 +151,11 @@ export const lockDirectory = async (dir: string): Promise<Disposable> => {
     const holder = parse(there);
 
     if (holder !== undefined && running(holder)) {
-      const { pid, started } = holder;
-
-      throw new Error(
-        `Another sandbox has ${dir}: process ${String(pid)}${pid === process.pid ? ", this one" : ""}, started ${new Date(started).toISOString()}. Two on one directory would write over what each other keeps. Use that sandbox, stop it, or give this one a directory of its own. If process ${String(pid)} isn't a sandbox, delete ${file}.`
-      );
-    }
-
-    if (holder === undefined && waited < WRITING_MS) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- it's looked at again only once that's done.
+      await whileHeld(holder);
+      // Whoever has it next is given as long to write theirs.
+      waited = 0;
+    } else if (holder === undefined && waited < WRITING_MS) {
       waited += 50;
       // oxlint-disable-next-line eslint/no-await-in-loop -- it's given time to be written, or was let go of just now.
       await sleep(50);
@@ -177,4 +176,44 @@ export const lockDirectory = async (dir: string): Promise<Disposable> => {
       release(file);
     }
   };
+};
+
+/** Take a state directory for a sandbox, or refuse, naming the process that has it. Disposing gives it up; so does this process exiting. */
+export const lockDirectory = async (dir: string): Promise<Disposable> => {
+  const file = join(dir, "sandbox.lock");
+
+  return acquire(file, ({ pid, started }) => {
+    throw new Error(
+      `Another sandbox has ${dir}: process ${String(pid)}${pid === process.pid ? ", this one" : ""}, started ${new Date(started).toISOString()}. Two on one directory would write over what each other keeps. Use that sandbox, stop it, or give this one a directory of its own. If process ${String(pid)} isn't a sandbox, delete ${file}.`
+    );
+  });
+};
+
+/** Take the lock at `file`, for work that processes do one at a time: waits for as long as a process that's running has it. Disposing gives it up; so does this process exiting. */
+export const waitForLock = async (file: string): Promise<Disposable> => {
+  let refused = 0;
+  const whileHeld = async (): Promise<void> => {
+    refused = 0;
+    await sleep(50);
+  };
+
+  for (;;) {
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- tried again only once it has failed.
+      return await acquire(file, whileHeld);
+    } catch (error) {
+      // Windows refuses a file that's being deleted just then, as one is each time it's let go of. One it goes on refusing is something else.
+      if (
+        process.platform !== "win32" ||
+        !HELD.has(String(codeOf(error))) ||
+        refused >= WRITING_MS
+      ) {
+        throw error;
+      }
+    }
+
+    refused += 50;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- see above.
+    await sleep(50);
+  }
 };
