@@ -497,7 +497,7 @@ const app = await startCfApp(terrarium, {
 });
 ```
 
-The secrets it declares (`bindings.secret()`) come from its `.dev.vars` or `.env` files, that mode’s first. Unlike under `cf dev` with Wrangler, whatever else is in those files is ignored: put it in `vars`, which needn’t be declared. `cf build` always writes to the project’s `.cloudflare` directory, so starting an app replaces the build there. Apps started from one project in one process take turns to build, and each keeps its own; two processes, such as test files Vitest runs side by side, can’t take turns, and shouldn’t start the same project.
+The secrets it declares (`bindings.secret()`) come from its `.dev.vars` or `.env` files, that mode’s first. Unlike under `cf dev` with Wrangler, whatever else is in those files is ignored: put it in `vars`, which needn’t be declared. `cf build` always writes to the project’s `.cloudflare` directory, so starting an app replaces the build there. Apps started from one project take turns to build, even from separate processes, such as test files Vitest runs side by side, and each keeps its own. A `cf build` or `cf dev` you run by hand doesn’t wait its turn: don’t run one in the project meanwhile.
 
 ### Keeping everything off the network
 

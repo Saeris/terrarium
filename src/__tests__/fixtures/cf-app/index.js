@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/no-undef -- a Worker's globals (fetch, URL, Response, WebAssembly), which this linter's environment doesn't declare */
+/* oxlint-disable eslint/no-undef, import/no-default-export, import/no-anonymous-default-export -- a Worker's globals (fetch, URL, Response, WebAssembly), which this linter's environment doesn't declare, and its handlers, which are its module's default export */
 // Reads an account the way any ATProto app does: its DID at plc.directory, then the PDS that names.
 // Its other modules are kinds `cf build` writes beside the bundle rather than into it, and lists in its manifest: `answer.wasm` is `(module (func (export "answer") (result i32) i32.const 42))`, compiled.
 import { DurableObject } from "cloudflare:workers";

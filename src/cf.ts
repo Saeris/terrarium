@@ -1,7 +1,7 @@
 import type * as BuildOutputUtils from "@cloudflare/build-output-utils";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, readFile } from "node:fs/promises";
+import { cp, mkdir, readFile } from "node:fs/promises";
 import { createRequire, findPackageJSON } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +9,7 @@ import { parseEnv, promisify } from "node:util";
 import { Miniflare, resolveLocalBindings, type WorkerOptions } from "miniflare";
 import { codeOf } from "./files";
 import { once } from "./lifetime";
+import { waitForLock } from "./lock";
 import { mount, outbound, type OutboundOptions } from "./miniflare";
 import { temporaryDirectory } from "./temporary";
 import type { Terrarium } from "./terrarium";
@@ -24,7 +25,7 @@ import type { Terrarium } from "./terrarium";
  *
  * `.internal` for an app that's an OAuth client: atproto's OAuth libraries won't accept a client at `.test`.
  *
- * `cf build` writes to the project's own `.cloudflare` directory, and has no setting for another: starting an app replaces the build that was there. Apps started from one project in one process take turns to build, and each keeps what it was built as, whatever is built after it. Two processes can't take turns, and may read each other's half-written build: test files that Vitest runs side by side, say, shouldn't start the same project.
+ * `cf build` writes to the project's own `.cloudflare` directory, and has no setting for another: starting an app replaces the build that was there. Apps started from one project take turns to build, those that other processes start included, such as test files Vitest runs side by side, and each keeps what it was built as, whatever is built after it. What orders processes is a file in that directory, `terrarium.lock`, naming the one that's building. A `cf build` or `cf dev` run by hand takes no notice of it, so shouldn't be started in the project meanwhile.
  *
  * The secrets the config declares (`bindings.secret()`) are read as `cf dev` reads them, for the mode the app is built in: from `.dev.vars.<mode>`, or else `.dev.vars`, or, with neither, from this process's environment and then `.env.<mode>.local`, `.env.<mode>`, `.env.local` and `.env`. One that's nowhere is left out, with a warning. Two things `cf dev` may do aren't done here: anything in those files that the config doesn't declare as a secret is ignored, where `cf dev` through Wrangler also puts it over the config's variables, and gives the Worker all of it when the config declares no secrets; and a `$NAME` inside a `.env` value is left as it is. What the Worker needs beyond that goes in `vars`.
  */
@@ -52,7 +53,7 @@ type WorkerConfig = WorkerOptions["config"];
 
 const run = promisify(execFile);
 
-/** Each project's last build, under way or done. */
+/** Each project's last build in this process, under way or done. */
 const builds = new Map<string, Promise<unknown>>();
 
 /** Do `work` once whatever was asked of the same project before it has ended, well or not. */
@@ -88,6 +89,14 @@ const build = async (
   if (!existsSync(config)) {
     throw new Error(`There's no cloudflare.config.ts in ${project}.`);
   }
+
+  const output = join(project, ".cloudflare");
+
+  await mkdir(output, { recursive: true });
+
+  // Other processes' turns: held until what's needed of the build is taken. A build replaces only what's its own in there.
+  // oxlint-disable-next-line eslint/no-unused-vars -- held for its scope, which is what `using` is for.
+  using _turn = await waitForLock(join(output, "terrarium.lock"));
 
   // cf resolved from the app, so it's built with the version it deploys with, and its build read by the reader that version uses, found through its manifest since it exports nothing to `require`.
   const cf = createRequire(config).resolve("cf/package.json");

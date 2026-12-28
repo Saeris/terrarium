@@ -57,7 +57,7 @@ const waiting = new Map<string, Waiting>();
 const latest = new Map<string, Promise<void>>();
 
 /** What Windows says of a rename while another process has one of its files open, as a virus scanner or the search indexer does for a moment after a file is written. */
-const HELD = new Set(["EPERM", "EACCES", "EBUSY"]);
+export const HELD = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 /** What went wrong, as the system names it: `ENOENT`. */
 export const codeOf = (error: unknown): unknown =>

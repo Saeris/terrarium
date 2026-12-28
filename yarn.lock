@@ -3939,7 +3939,6 @@ __metadata:
     "@atcute/oauth-node-client": ^3.0.0
     "@atcute/password-session": ^2.0.0
     "@atproto/pds": ^0.6.1
-    "@cloudflare/build-output-utils": ^1.0.0
     "@modelcontextprotocol/server": ^2.4.0
     cf: ^1.0.0
     msw: ^3.0.0
@@ -3958,8 +3957,6 @@ __metadata:
     "@atcute/password-session":
       optional: true
     "@atproto/pds":
-      optional: true
-    "@cloudflare/build-output-utils":
       optional: true
     "@modelcontextprotocol/server":
       optional: true

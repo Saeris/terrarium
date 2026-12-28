@@ -1,5 +1,9 @@
-import { readdir, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { startCfApp, type CfApp } from "../cf";
 import { temporaryDirectory } from "../temporary";
@@ -124,6 +128,53 @@ describe("a cf app in the sandbox", () => {
               : "from cloudflare.config.ts"
         }))
       );
+    },
+    BUILDS_MS
+  );
+
+  it(
+    "waits to build while another process builds the project",
+    async () => {
+      // Vitest runs each test file in a process of its own: two that start one project would otherwise read each other's half-written builds, on a busy machine and hardly ever on a quiet one.
+      await using shared = await cfProject();
+      const output = join(shared.path, ".cloudflare");
+      const lock = join(output, "terrarium.lock");
+      const builder = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1000)"],
+        { stdio: "ignore" }
+      );
+
+      try {
+        await once(builder, "spawn");
+        await mkdir(output);
+        await writeFile(
+          lock,
+          JSON.stringify({ pid: builder.pid, started: Date.now() })
+        );
+
+        const starting = startCfApp(terrarium, {
+          project: shared.path,
+          host: "waits.example.internal"
+        });
+
+        // Longer than a build takes.
+        await expect(
+          Promise.race([starting, sleep(5000, "still waiting")])
+        ).resolves.toBe("still waiting");
+        expect(existsSync(join(output, "output"))).toBe(false);
+        await rm(lock);
+
+        await using started = await starting;
+
+        await expect(get(`${started.url}/env`)).resolves.toMatchObject({
+          greeting: "from cloudflare.config.ts"
+        });
+        // Let go of once it's built, not once the app is disposed: the next file's turn doesn't wait for this one's tests.
+        expect(existsSync(lock)).toBe(false);
+      } finally {
+        builder.kill("SIGKILL");
+      }
     },
     BUILDS_MS
   );

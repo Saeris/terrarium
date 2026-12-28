@@ -37,5 +37,5 @@ coverage/
 # Terrarium state (keys and passwords for local test accounts)
 .terrarium/
 
-# What `cf build` writes in a project, the tests' own among them
+# What `cf build` writes in a project, should one be built in place
 .cloudflare/
